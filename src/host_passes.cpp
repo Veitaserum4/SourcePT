@@ -16,6 +16,8 @@
 #include <windows.h>
 #include <algorithm>
 #include <cmath>
+#include <cstdarg>
+#include <cstddef>
 #include <cstdlib>
 #include <cstring>
 #include <memory>
@@ -150,12 +152,44 @@ struct Statistics {
   uint32_t enginePost = 0; // Source's bloom / HDR passes dropped
   uint32_t always = 0, alwaysRefused = 0, alwaysTarget = 0; // recordAlways: recorded, not, a render target sampled
 } g_stats;
+// Why the last draw was refused for want of data (dumpStatistics).
+char g_noDataWhy[224] = "";
+#if defined(__GNUC__)
+__attribute__((format(printf, 1, 2)))
+#endif
+void noData(const char *format, ...) {
+  ++g_stats.noData;
+  char reason[160];
+  va_list arguments;
+  va_start(arguments, format);
+  vsnprintf(reason, sizeof(reason), format, arguments);
+  va_end(arguments);
+  snprintf(g_noDataWhy, sizeof(g_noDataWhy), "%s: %s", engine_materials::currentName(), reason);
+}
 
 // The proxy's own shaders (src/shaders): the view-depth pass.
 #include "host_depth.vert.inc"
 #include "host_depth.frag.inc"
 #include "host_frame_depth.frag.inc"
+#include "host_scene_depth.frag.inc"
 remixapi_HostShaderHandleEXT g_depthVertex = 0, g_depthFragment = 0, g_frameDepthFragment = 0;
+// The frame-depth fill from the scene's own depth buffer
+// (REMIXAPI_HOST_TARGET_SCENE_DEPTH_EXT, at the frame's size) rather than the
+// tracer's view depth (its render resolution, which under an upscaler meets
+// the scene in steps several pixels wide). That buffer is in the projection
+// the runtime drew the frame with, not always the one the proxy handed it:
+// while the view model is path-traced the runtime moves the world camera's
+// near plane in to the view model's (Garry's Mod: 3 to 0.5), and converted
+// with the proxy's own projection the scene came out six times farther than
+// it is, an addon's water drawn over the roof the player stands on. So the
+// runtime gives the fill pass the frame's terms itself
+// (REMIXAPI_HOST_PASS_SCENE_DEPTH_TERMS_EXT), and the fill is taken from the
+// scene's depth only by a runtime that says it does (its statistics'
+// passFlags); otherwise, or with OPENREMIX_PROXY_HOST_SCENE_DEPTH=0, from the
+// view depth as before.
+remixapi_HostShaderHandleEXT g_sceneDepthFragment = 0;
+bool g_sceneDepth = false;
+uint32_t g_sceneDepthFills = 0, g_viewDepthFills = 0; // since the last dump
 bool g_depthShadersFailed = false;
 // The last clear colour of each render-target texture (ARGB): what the
 // engine's depth pass leaves where nothing is drawn.
@@ -288,6 +322,18 @@ bool depthShaders() {
     g_depthShadersFailed = true;
     return false;
   }
+  char value[8] = {};
+  remixapi_HostPassStatisticsEXT runtime = {};
+  runtime.structSize = sizeof(runtime);
+  g_sceneDepth = g_statistics && g_statistics(&runtime) == REMIXAPI_ERROR_CODE_SUCCESS &&
+                 runtime.structSize >= offsetof(remixapi_HostPassStatisticsEXT, passFlags) + sizeof(runtime.passFlags) &&
+                 (runtime.passFlags & REMIXAPI_HOST_PASS_SCENE_DEPTH_TERMS_EXT) != 0 &&
+                 !(GetEnvironmentVariableA("OPENREMIX_PROXY_HOST_SCENE_DEPTH", value, sizeof(value)) && value[0] == '0');
+  info.code = host_scene_depth_frag;
+  info.codeBytes = sizeof(host_scene_depth_frag);
+  info.pushConstantBytes = 16;
+  if (g_sceneDepth && g_registerShader(&info, &g_sceneDepthFragment) != REMIXAPI_ERROR_CODE_SUCCESS)
+    g_sceneDepth = false; // the view depth stands in
   return true;
 }
 
@@ -375,7 +421,8 @@ std::vector<Pass> g_passes;
 bool g_sentLast = false; // the last submission had passes
 
 // A full-screen pass of the proxy's own shaders (the view-depth passes).
-Pass fullScreen(remixapi_HostShaderHandleEXT fragment, const float push[2], const char *name) {
+Pass fullScreen(remixapi_HostShaderHandleEXT fragment, const float *push, const char *name, uint32_t pushFloats = 2,
+                remixapi_HostTargetHandleEXT sampled = REMIXAPI_HOST_TARGET_VIEW_DEPTH_EXT) {
   Pass pass;
   auto &info = pass.info;
   info.kind = REMIXAPI_HOST_PASS_DRAW_EXT;
@@ -387,8 +434,8 @@ Pass fullScreen(remixapi_HostShaderHandleEXT fragment, const float push[2], cons
   pass.vertexBindings.push_back({nullptr, sizeof(triangle), 8});
   pass.attributes.push_back({0, 0, kFormatR32G32Sfloat, 0});
   pass.indices = {0, 1, 2};
-  pass.samplers.push_back({0, REMIXAPI_HOST_TARGET_VIEW_DEPTH_EXT, 0, 1, 1});
-  pass.push.assign(reinterpret_cast<const uint8_t *>(push), reinterpret_cast<const uint8_t *>(push) + 8);
+  pass.samplers.push_back({0, sampled, 0, 1, 1});
+  pass.push.assign(reinterpret_cast<const uint8_t *>(push), reinterpret_cast<const uint8_t *>(push) + pushFloats * 4);
   info.srcColorBlend = info.srcAlphaBlend = 1; // ONE (no blending)
   info.colorWriteMask = 0xf;
   pass.name = name;
@@ -543,7 +590,7 @@ static bool record(const remix::Draw &d, const float projection[16], bool always
   auto &info = pass.info;
   info.kind = REMIXAPI_HOST_PASS_DRAW_EXT;
   if (!fill(info, d.target)) {
-    ++g_stats.noData;
+    noData("target %p is no render-target texture", d.target);
     return false;
   }
   info.vertexShader = vs->handle;
@@ -563,7 +610,8 @@ static bool record(const remix::Draw &d, const float projection[16], bool always
   const uint32_t indexBytes = d.indices.is32 ? 4 : 2;
   if (!d.indices.data || uint64_t(d.startIndex + indexCount) * indexBytes > d.indices.size || !d.numVertices ||
       indexCount > (1u << 20)) {
-    ++g_stats.noData;
+    noData("indices: data %d, start %u count %u of %u bytes (%u-bit), vertices %u", int(d.indices.data != nullptr),
+           d.startIndex, indexCount, unsigned(d.indices.size), indexBytes * 8, d.numVertices);
     return false;
   }
   pass.indices.resize(indexCount);
@@ -590,10 +638,13 @@ static bool record(const remix::Draw &d, const float projection[16], bool always
     const uint32_t location = input->location;
     if (bindingOf[e->Stream] < 0) {
       const auto &s = d.streams[e->Stream];
-      // An engine overlay's (recordAlways) stream every vertex reads alike
-      // (stride 0), or one the proxy has no copy of that holds only flex
-      // deltas (POSITION1, NORMAL1: studio models' morph stream, zeros when
-      // the model is not flexed): one element per vertex, replicated or zero.
+      // A stream every vertex reads alike (stride 0), or one the proxy has
+      // no copy of that holds only flex deltas (POSITION1, NORMAL1: studio
+      // models' morph stream, zeros when the model is not flexed): one
+      // element per vertex, replicated or zero. Not only engine overlays
+      // (recordAlways): the engine binds that stream with stride 0 under any
+      // mesh whose shader declares the deltas, an addon's own shader on a Lua
+      // mesh or the UI's among them, and such draws were refused.
       uint32_t span = 0;
       bool deltasOnly = true;
       for (const D3DVERTEXELEMENT9 *o = d.elements; o->Stream != 0xFF; ++o)
@@ -601,12 +652,12 @@ static bool record(const remix::Draw &d, const float projection[16], bool always
           span = std::max<uint32_t>(span, o->Offset + elementBytes(o->Type));
           deltasOnly &= (o->Usage == D3DDECLUSAGE_POSITION || o->Usage == D3DDECLUSAGE_NORMAL) && o->UsageIndex > 0;
         }
-      const bool constant = always && span && ((s.data && !s.stride && uint64_t(s.offset) + span <= s.size) ||
-                                               (!s.data && deltasOnly));
+      const bool constant = span && ((s.data && !s.stride && uint64_t(s.offset) + span <= s.size) ||
+                                     (!s.data && deltasOnly));
       if (constant) {
         span = (span + 3) & ~3u;
         if (uint64_t(d.numVertices) * span > (16u << 20)) {
-          ++g_stats.noData;
+          noData("stream %u: %u constant vertices of %u bytes", unsigned(e->Stream), d.numVertices, span);
           return false;
         }
         bindingOf[e->Stream] = int(pass.vertexData.size());
@@ -620,7 +671,10 @@ static bool record(const remix::Draw &d, const float projection[16], bool always
         const uint64_t first = uint64_t(s.offset) + uint64_t(int64_t(d.baseVertex) + d.minIndex) * s.stride;
         const uint64_t bytes = uint64_t(d.numVertices) * s.stride;
         if (!s.data || !s.stride || first + bytes > s.size || bytes > (16u << 20)) {
-          ++g_stats.noData;
+          noData("stream %u for usage %u.%u: data %d stride %u, vertices %llu..+%u (base %d min %u) of %u bytes",
+                 unsigned(e->Stream), unsigned(e->Usage), unsigned(e->UsageIndex), int(s.data != nullptr), s.stride,
+                 (unsigned long long)(s.stride ? first / s.stride : 0), d.numVertices, d.baseVertex, d.minIndex,
+                 unsigned(s.size));
           if (always && g_dump)
             fprintf(g_dump, "host skip %s: stream %u without data (stride %u size %u)\n",
                     engine_materials::currentName(), unsigned(e->Stream), s.stride, s.size);
@@ -634,7 +688,7 @@ static bool record(const remix::Draw &d, const float projection[16], bool always
     pass.attributes.push_back({location, uint32_t(bindingOf[e->Stream]), format, e->Offset});
   }
   if (pass.attributes.empty()) {
-    ++g_stats.noData;
+    noData("no vertex element feeds the shader's %u inputs", unsigned(vs->inputs.size()));
     return false;
   }
   // Samplers: the frame's copies and the host's targets only (a plain texture
@@ -958,17 +1012,17 @@ void submit(FILE *dump) {
   std::vector<uint32_t> flags;
   flags.reserve(g_passes.size() + 4);
   bool anyFlags = false;
-  auto push = [&](const remixapi_HostPassEXT &info, bool always) {
+  auto push = [&](const remixapi_HostPassEXT &info, bool always, uint32_t more = 0) {
     list.push_back(info);
-    flags.push_back(always ? REMIXAPI_HOST_PASS_ALWAYS_EXT : 0u);
-    anyFlags |= always;
+    flags.push_back((always ? REMIXAPI_HOST_PASS_ALWAYS_EXT : 0u) | more);
+    anyFlags |= always || more;
   };
   // The frame-depth fill passes, whose data `list` points into: one at the
   // first depth-tested draw, another where a draw wants the depth pushed
   // back by a different factor (Pass::depthScale).
   std::vector<Pass> fills;
   fills.reserve(4);
-  bool frameDepthFilled = false;
+  bool frameDepthFilled = false, usedSceneDepth = false;
   float filledScale = 1;
   for (auto &pass : g_passes) {
     auto &info = pass.info;
@@ -1009,8 +1063,15 @@ void submit(FILE *dump) {
       if (!depthShaders()) {
         info.depth = 0; // drawn without the test
       } else {
-        const float terms[2] = {pass.projection[0], pass.projection[1] / pass.depthScale};
-        Pass fillPass = fullScreen(g_frameDepthFragment, terms, "(frame depth)");
+        // From the scene's own depth buffer where the runtime gives its
+        // terms (it writes them over the two zeros): the frame's resolution.
+        const float terms[4] = {pass.projection[0], pass.projection[1] / pass.depthScale, 0, 0};
+        const bool scene = g_sceneDepth && g_sceneDepthFragment;
+        usedSceneDepth |= scene;
+        ++(scene ? g_sceneDepthFills : g_viewDepthFills);
+        Pass fillPass = scene ? fullScreen(g_sceneDepthFragment, terms, "(frame depth, scene)", 4,
+                                           REMIXAPI_HOST_TARGET_SCENE_DEPTH_EXT)
+                              : fullScreen(g_frameDepthFragment, terms, "(frame depth)");
         fillPass.info.target = REMIXAPI_HOST_TARGET_FRAME_DEPTH_EXT;
         fillPass.info.depth = (uint32_t(VK_COMPARE_OP_ALWAYS) + 1) | REMIXAPI_HOST_DEPTH_WRITE_EXT;
         fillPass.info.colorWriteMask = 0;
@@ -1028,7 +1089,7 @@ void submit(FILE *dump) {
         fi.attributeCount = 1;
         fi.indices = fillPass.indices.data();
         fi.indexCount = 3;
-        push(fi, pass.always);
+        push(fi, pass.always, scene ? REMIXAPI_HOST_PASS_SCENE_DEPTH_TERMS_EXT : 0u);
         fills.push_back(std::move(fillPass)); // keeps the data alive until submitted
         frameDepthFilled = true;
         filledScale = pass.depthScale;
@@ -1120,7 +1181,12 @@ void submit(FILE *dump) {
     passFlags.flagCount = uint32_t(flags.size());
     submission.pNext = &passFlags;
   }
-  g_submit(&submission);
+  if (g_submit(&submission) != REMIXAPI_ERROR_CODE_SUCCESS && usedSceneDepth) {
+    // A runtime that refuses the list after all: this frame's passes are
+    // lost, the next ones fill from the view depth.
+    g_sceneDepth = false;
+    ++g_stats.dropped;
+  }
   sentLast = !list.empty();
   g_passes.clear();
   if (g_frame % 600 == 0) {
@@ -1140,6 +1206,13 @@ void dumpStatistics(FILE *out) {
           g_enabled ? "on" : available() ? "off: Pass-through game shaders setting" : "unavailable", g_stats.draws,
           g_stats.depth, g_stats.copies, g_stats.clears, g_stats.pruned, g_stats.uploads, g_stats.dropped, g_stats.enginePost, g_stats.compiled, g_stats.failed, g_stats.noShader, g_stats.plainTexture, g_stats.noData,
           g_stats.badPrimitive, g_stats.always, g_stats.alwaysRefused, g_stats.alwaysTarget);
+  fprintf(out, "   frame depth fills: %u from the scene's depth buffer (frame resolution%s), %u from the view depth "
+               "(render resolution; OPENREMIX_PROXY_HOST_SCENE_DEPTH)\n",
+          g_sceneDepthFills, g_sceneDepth ? "" : "; now off", g_viewDepthFills);
+  g_sceneDepthFills = g_viewDepthFills = 0;
+  if (g_noDataWhy[0])
+    fprintf(out, "   last draw refused for want of data: %s\n", g_noDataWhy);
+  g_noDataWhy[0] = 0;
   remixapi_HostPassStatisticsEXT runtime = {};
   runtime.structSize = sizeof(runtime);
   if (g_statistics && g_statistics(&runtime) == REMIXAPI_ERROR_CODE_SUCCESS)

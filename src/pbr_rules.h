@@ -71,8 +71,13 @@ Material convert(const Inputs &in);
 bool mwbBase(const std::string &base);
 // The shader is one convert() takes (the lit surface shaders); lowercase.
 bool capable(const std::string &shader);
+// ExoPBR's shader: screenspace_general_8tex (with its ExoPBR proxy, which the
+// engine's material does not show). Not the plain screenspace_general: every
+// material of either shader has $texture1 and $texture2, so an addon's own
+// effect shader (Flood the world's water) counted as a PBR model material and
+// was drawn as scene geometry instead of with its shaders.
 inline bool isScreenspacePbr(const std::string &shader) {
-  return shader.rfind("screenspace_general", 0) == 0;
+  return shader.rfind("screenspace_general_8tex", 0) == 0;
 }
 
 // OPENREMIX_PROXY_PBR=0 turns the conversion off.

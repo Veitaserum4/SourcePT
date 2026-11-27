@@ -459,8 +459,17 @@ const void *g_renderTargetTexture = nullptr;
 // rasterizes nothing else: their 2D draws are let through, and when the
 // target is left its image is read back, reduced to at most kReadSize a side
 // (a readback costs about 1.3 ms per MiB here, and the upload more).
-// A target that receives 3D or depth-tested draws is a scene view (water
-// reflection, shadows) and is left alone for good.
+// A target that receives 3D draws, or draws that write a depth buffer, is a
+// scene view (water reflection, shadows) and is left alone for good. A 2D
+// draw that only tests depth is not one: a screen an addon draws with a
+// material that lacks $ignorez (GPhone's display, drawn through UnlitGeneric
+// with $vertexalpha into a target without a depth buffer) was taken for a
+// scene view and never read, its model left untextured.
+//
+// A target sampled by a draw rasterized into one of these is wanted too (a
+// screen composed from another target, the phone's content drawn first into
+// a target of its own), for kChainFrames after: it is drawn only as often as
+// the screen is.
 //
 // The readback is deferred: leaving the target only issues the copy into the
 // texture's own system-memory surface (and has D3D submit it); the surface is
@@ -472,10 +481,12 @@ const void *g_renderTargetTexture = nullptr;
 // used to be read in frame N and applied after its Present).
 // OPENREMIX_PROXY_TARGET_READ_DEFER=0 locks at once, as before.
 namespace targetread {
-constexpr uint32_t kReadSize = 256, kMaxSize = 1024, kWantedFrames = 30;
+constexpr uint32_t kReadSize = 256, kMaxSize = 1024, kWantedFrames = 30, kChainFrames = 600;
 struct Live {
   bool scene = false, dirty = false;
-  uint64_t wanted = 0; // g_d3dFrame of the last request
+  bool requested = false, chained = false;
+  uint64_t wanted = 0;  // g_d3dFrame of the scene's last request
+  uint64_t sampled = 0; // g_d3dFrame of the last rasterized draw sampling it
   // The copy issued and not yet read: into `system`, in frame `issued`.
   IDirect3DSurface9 *system = nullptr;
   uint32_t width = 0, height = 0;
@@ -509,7 +520,7 @@ void release() {
   for (auto &[texture, live] : g_live)
     drop(live);
 }
-bool draw();
+bool draw(IDirect3DDevice9 *dev);
 void leave(IDirect3DDevice9 *dev, IDirect3DSurface9 *surface);
 void present();
 } // namespace targetread
@@ -2128,18 +2139,38 @@ void finish(IDirect3DDevice9 *dev) {
 }
 } // namespace skycap
 
+void wantTargetContents(const void *texture, bool chained);
+
 namespace targetread {
 // The draw into the bound render-target texture is to be rasterized.
-bool draw() {
+bool draw(IDirect3DDevice9 *dev) {
   auto it = g_live.find(g_renderTargetTexture);
-  if (it == g_live.end() || it->second.scene || g_d3dFrame - it->second.wanted > kWantedFrames)
+  if (it == g_live.end() || it->second.scene)
     return false;
-  if (g_renderStates[D3DRS_ZENABLE] || remix::drawIsPerspective()) {
+  const Live &live = it->second;
+  if (!(live.requested && g_d3dFrame - live.wanted <= kWantedFrames) &&
+      !(live.chained && g_d3dFrame - live.sampled <= kChainFrames))
+    return false;
+  bool scene = remix::drawIsPerspective();
+  if (!scene && g_renderStates[D3DRS_ZENABLE] && g_renderStates[D3DRS_ZWRITEENABLE]) {
+    // Writing depth: only with a depth buffer bound (a target made without
+    // one has none, whatever the material's depth state).
+    IDirect3DSurface9 *depth = nullptr;
+    if (SUCCEEDED(dev->GetDepthStencilSurface(&depth)) && depth) {
+      depth->Release();
+      scene = true;
+    }
+  }
+  if (scene) {
     it->second.scene = true;
     return false;
   }
   it->second.dirty = true;
   ++g_draws;
+  // The render-target textures this draw samples are wanted with it.
+  for (uint32_t stage = 0, bits = g_textureTargets; bits; ++stage, bits >>= 1)
+    if ((bits & 1) && g_textures[stage] != g_renderTargetTexture)
+      wantTargetContents(g_textures[stage], true);
   return true;
 }
 
@@ -2173,7 +2204,9 @@ void leave(IDirect3DDevice9 *dev, IDirect3DSurface9 *surface) {
     return;
   Live &live = it->second;
   live.dirty = false;
-  if (live.scene)
+  // Read for the scene only: a target that is merely composed into another
+  // is drawn, not read.
+  if (live.scene || !(live.requested && g_d3dFrame - live.wanted <= kWantedFrames))
     return;
   const TargetTexture &target = g_targetTextures[texture];
   const uint32_t width = std::min(target.width, kReadSize), height = std::min(target.height, kReadSize);
@@ -2247,7 +2280,7 @@ void present() {
 }
 } // namespace targetread
 
-void wantTargetContents(const void *texture) {
+void wantTargetContents(const void *texture, bool chained) {
   auto target = g_targetTextures.find(texture);
   if (target == g_targetTextures.end() || target->second.width > targetread::kMaxSize ||
       target->second.height > targetread::kMaxSize ||
@@ -2259,7 +2292,13 @@ void wantTargetContents(const void *texture) {
       return;
     it = targetread::g_live.emplace(texture, targetread::Live{}).first;
   }
-  it->second.wanted = g_d3dFrame;
+  if (chained) {
+    it->second.chained = true;
+    it->second.sampled = g_d3dFrame;
+  } else {
+    it->second.requested = true;
+    it->second.wanted = g_d3dFrame;
+  }
 }
 
 HRESULT STDMETHODCALLTYPE drawIndexedPrimitive(IDirect3DDevice9 *dev, D3DPRIMITIVETYPE type, INT baseVertex,
@@ -2275,7 +2314,7 @@ HRESULT STDMETHODCALLTYPE drawIndexedPrimitive(IDirect3DDevice9 *dev, D3DPRIMITI
       char v[8] = {};
       return GetEnvironmentVariableA("OPENREMIX_PROXY_D3D_DRAWS", v, sizeof(v)) && v[0] == '1';
     }();
-    if (!keep && g_renderTargetTexture && targetread::draw())
+    if (!keep && g_renderTargetTexture && targetread::draw(dev))
       return g_drawIndexedPrimitive(dev, type, baseVertex, minIndex, numVertices, startIndex, primCount);
     if (!keep) {
       // D3D9 keeps only depth, for the game's occlusion queries (sun glow
@@ -2572,7 +2611,7 @@ std::shared_ptr<const std::vector<uint32_t>> shaderCode(const void *shader) {
   auto it = g_shaderCode.find(shader);
   return it == g_shaderCode.end() ? nullptr : it->second;
 }
-void requestTargetContents(const void *texture) { wantTargetContents(texture); }
+void requestTargetContents(const void *texture) { wantTargetContents(texture, false); }
 uint32_t volumeVersion(const void *texture) {
   std::lock_guard<std::mutex> lock(g_volumeMutex);
   const auto it = g_volumeCopies.find(texture);

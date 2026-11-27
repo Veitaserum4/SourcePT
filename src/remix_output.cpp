@@ -115,6 +115,7 @@ struct Stats {
   // PBR conversions (pbr_rules): draws with one, and why some stayed diffuse.
   std::atomic<uint32_t> waterBottomsDropped{0};
   std::atomic<uint32_t> underwaterFrames{0}, refractOverlaysDropped{0}, windowImpostersDropped{0};
+  std::atomic<uint32_t> customShaderDropped{0}; // screenspace_general geometry not replayed
   std::atomic<uint32_t> glowDraws{0}, glowSources{0};
   std::atomic<uint32_t> pbrDraws{0}, pbrNormalDraws{0}, pbrMapDraws{0}, pbrMetalDraws{0}, pbrNotBase{0}, pbrMapsMissing{0}, pbrCreated{0};
   // Flexed draws (facial animation, see flexScale): rebuilt this frame, flex
@@ -6366,24 +6367,48 @@ void onDraw(const Draw &d) {
   // So are the draws of screenspace_general materials (addons' own shaders)
   // whatever their projection: a sky dome drawn against a depth buffer, say.
   const auto &material = engine_materials::bound();
-  if (hostpass::wants(d)) {
+  const bool screenspace = material.known && nameStarts(material.shader, "screenspace_general");
+  const bool isExoModel = screenspace && (material.isModel || engine_materials::current().pbr.active);
+  const bool custom = screenspace && !isExoModel;
+  // Distortion drawn on geometry rebuilt every frame (heat haze: sprites/
+  // heatwave, particle/warp4_warp): replayed as a host pass, or dropped.
+  const bool refractShader = material.known && nameStarts(material.shader, "refract");
+  [[maybe_unused]] bool refractSprite = false;
+  if (refractShader) {
+    const auto *position = findElement(d.elements, D3DDECLUSAGE_POSITION, 0);
+    refractSprite = d.indices.dynamic || (position && position->Stream < 4 && d.streams[position->Stream].dynamic);
+  }
+  if (custom || hostpass::wants(d)) {
     float projection[16];
     getMatrix(kMatrixProjection, projection);
     const bool perspective = std::fabs(std::fabs(projection[11]) - 1.0f) < 1e-3f && std::fabs(projection[15]) < 1e-3f;
-    const bool screenspace = material.known && nameStarts(material.shader, "screenspace_general");
-    const bool isExoModel = screenspace && (material.isModel || engine_materials::current().pbr.active);
-    const bool custom = screenspace && !isExoModel;
+    // Distortion (heat haze; refracting glass): the Refract shader samples
+    // the frame the engine copied (_rt_PowerOfTwoFB), which as a host copy is
+    // the path-traced frame, so the game's own shader bends it, tested
+    // against the runtime's depth. Entropy : Zero 2: every Refract draw; the
+    // other games: the sprites only (their glass is a path-traced material,
+    // bsp_world's loadRefract).
 #if defined(PROXY_GAME_EZ2)
-    // Distortion (heat haze, particle/warp4_warp; refracting glass): the
-    // Refract shader samples the frame the engine copied (_rt_PowerOfTwoFB),
-    // which as a host copy is the path-traced frame, so the game's own shader
-    // bends it, tested against the runtime's depth.
-    const bool refract = material.known && nameStarts(material.shader, "refract") && d.textureTargets;
+    const bool refract = refractShader && d.textureTargets;
 #else
-    const bool refract = false;
+    const bool refract = refractSprite && d.textureTargets;
 #endif
-    if ((!perspective || custom || refract) && hostpass::recordDraw(d, projection))
+    if (hostpass::wants(d) && (!perspective || custom || refract) && hostpass::recordDraw(d, projection))
       return;
+    // A screenspace_general material's own shaders on scene geometry (an
+    // addon's water: Flood the world draws a flat grid its vertex shader
+    // raises into waves) that is not replayed, the setting off or the draw
+    // refused: the mesh means nothing without its shaders. Taken as an
+    // instance it was a white sheet across the map. Dropped.
+    // OPENREMIX_PROXY_CUSTOM_SHADER_GEOMETRY=1 draws it as before.
+    static const bool keepCustom = [] {
+      char v[8] = {};
+      return GetEnvironmentVariableA("OPENREMIX_PROXY_CUSTOM_SHADER_GEOMETRY", v, sizeof(v)) && v[0] == '1';
+    }();
+    if (custom && perspective && d.mainTarget && !keepCustom) {
+      ++g_stats.customShaderDropped;
+      return;
+    }
   }
   // A screen camera's view (render.RenderView, a point_camera): its scene
   // draws are taken like the main view's (role Screen), so what only that
@@ -6688,15 +6713,23 @@ void onDraw(const Draw &d) {
     g_cameraSpace.valid = true;
   }
   const bool dynamicDraw = ps.dynamic || d.indices.dynamic;
-#if defined(PROXY_GAME_EZ2)
-  // Heat haze and other moving distortion (particle/warp4_warp: the Refract
-  // shader on a dynamic sprite) refracts a copy of the frame behind it, which
-  // the runtime does not have: drawn, its normal map showed as a coloured
-  // blob. Static Refract surfaces (glass) stay.
-  if (dynamicDraw && engine_materials::bound().known && nameStarts(engine_materials::bound().shader, "refract")) {
+  // Heat haze and other moving distortion (sprites/heatwave, particle/
+  // warp4_warp: the Refract shader on a dynamic sprite) refracts a copy of
+  // the frame behind it, which the runtime does not have unless the draw was
+  // replayed as a host pass (above): drawn, its normal map showed as a
+  // coloured blob (Entropy : Zero 2), or the sprite as a white square, the
+  // shader's sampler 0 being unused (Garry's Mod: M9K's muzzle flashes, which
+  // add a heat haze particle to each shot). Static Refract surfaces (glass)
+  // stay. OPENREMIX_PROXY_REFRACT_SPRITES=1 draws them as before.
+  static const bool keepRefractSprites = [] {
+    char v[8] = {};
+    return GetEnvironmentVariableA("OPENREMIX_PROXY_REFRACT_SPRITES", v, sizeof(v)) && v[0] == '1';
+  }();
+  if (dynamicDraw && refractShader && !keepRefractSprites) {
     ++g_stats.refractOverlaysDropped;
     return;
   }
+#if defined(PROXY_GAME_EZ2)
   // Window imposters (dev/dev_windowportal, the WindowImposter shader): a
   // func_areaportalwindow's stand-in for the room behind a doorway, a cubemap
   // drawn over the opening. The path tracer has the room itself; drawn, the
@@ -10852,12 +10885,13 @@ void dumpStatistics(FILE *out) {
             g_stats.emissiveFailed.exchange(0), g_stats.emissiveNoTexture.exchange(0) / f,
             g_stats.emissiveMaskNoHash.exchange(0) / f, g_stats.emissiveMaskNotUploaded.exchange(0) / f);
     fprintf(out,
-            "   under water (bsp water leaves at the eye; OPENREMIX_PROXY_UNDERWATER): %.0f%% of frames | flat Refract "
-            "screen effects dropped per frame %.1f | window imposters and faded-out brushes dropped %.1f | entity glow "
+            "   under water (bsp water leaves at the eye; OPENREMIX_PROXY_UNDERWATER): %.0f%% of frames | Refract "
+            "screen effects and sprites dropped per frame %.1f | screenspace_general geometry not replayed, dropped "
+            "%.1f (OPENREMIX_PROXY_CUSTOM_SHADER_GEOMETRY) | window imposters and faded-out brushes dropped %.1f | entity glow "
             "draws %.1f, taken as halo sources %.1f | water bottom materials ($abovewater 0) dropped above water %.1f "
             "(OPENREMIX_PROXY_WATER_BOTTOMS)\n",
             100.0 * g_stats.underwaterFrames.exchange(0) / std::max(1.0, f), g_stats.refractOverlaysDropped.exchange(0) / f,
-            g_stats.windowImpostersDropped.exchange(0) / f, g_stats.glowDraws.exchange(0) / f,
+            g_stats.customShaderDropped.exchange(0) / f, g_stats.windowImpostersDropped.exchange(0) / f, g_stats.glowDraws.exchange(0) / f,
             g_stats.glowSources.exchange(0) / f, g_stats.waterBottomsDropped.exchange(0) / f);
     fprintf(out,
             "   PBR conversions (pbr_rules; OPENREMIX_PROXY_PBR=%d) per frame: %.1f draws, with a normal map %.1f, a "

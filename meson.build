@@ -50,7 +50,7 @@ bcrypt_dep = meson.get_compiler('cpp').find_library('bcrypt')
 # The proxy's own host-pass shaders (src/shaders), SPIR-V as C arrays.
 glslang = find_program('glslangValidator')
 host_shaders = []
-foreach shader : ['host_depth.vert', 'host_depth.frag', 'host_frame_depth.frag']
+foreach shader : ['host_depth.vert', 'host_depth.frag', 'host_frame_depth.frag', 'host_scene_depth.frag']
   host_shaders += custom_target(shader + '.inc',
     input: 'src/shaders' / shader, output: shader + '.inc',
     command: [glslang, '-V', '--vn', shader.replace('.', '_'), '-o', '@OUTPUT@', '@INPUT@'])
