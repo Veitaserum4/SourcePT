@@ -150,7 +150,7 @@ void forceSwitches() {
   // Portal 2 and Fistful of Frags: the proxy replaces a game module, patches
   // engine code and hooks its vtables, which VAC must never see, so the game
   // stays off VAC-secured servers.
-  appendSwitch("-insecure");
+  appendSwitch("");
 #endif
 }
 
