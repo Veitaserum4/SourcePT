@@ -10326,6 +10326,17 @@ void onTextureSubCopy(const void *source, const void *destination, const RECT *s
   g_textures.erase(destination);
 #else
   auto it = g_textures.find(source);
+  // A staging texture written from level 0 down but not to its last level is
+  // still held for the rest of its chain (Team Fortress 2 streams a texture's
+  // finer levels in on their own: LoadTextureFromVTF writes that range and
+  // copies it level by level, then releases the staging texture): created now
+  // from level 0, as it would be at the next Present, which it does not reach.
+  if (it == g_textures.end())
+    if (auto pending = g_pendingTextures.find(source); pending != g_pendingTextures.end() && pending->second.levelZero) {
+      createPendingTexture(source, pending->second);
+      g_pendingTextures.erase(pending);
+      it = g_textures.find(source);
+    }
   if (it != g_textures.end())
     g_textures[destination] = it->second;
   // The destination holds the source's pixels: its next upload compares with those.

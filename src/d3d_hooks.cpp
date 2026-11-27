@@ -41,6 +41,17 @@ constexpr bool kEz2 = true;
 #else
 constexpr bool kEz2 = false;
 #endif
+// Texture writes that reach D3D as UpdateSurface from a system-memory surface
+// (updateSurface below). Team Fortress 2 x64: its shader API writes textures it
+// cannot lock (TexImage2D, TexSubImage2D: the font pages' glyphs) into a
+// temporary system-memory surface the size of the rectangle and copies that to
+// the level at a destination point (BlitTextureBits, shaderapidx9.dll of Oct
+// 2026); nothing is locked on the texture itself.
+#if defined(PROXY_GAME_EZ2) || defined(PROXY_GAME_TF2)
+constexpr bool kSurfaceUploads = true;
+#else
+constexpr bool kSurfaceUploads = false;
+#endif
 
 // Vtable slots.
 enum : unsigned {
@@ -1168,7 +1179,7 @@ HRESULT STDMETHODCALLTYPE createTexture(IDirect3DDevice9 *dev, UINT width, UINT 
 
 HRESULT STDMETHODCALLTYPE updateSurface(IDirect3DDevice9 *dev, IDirect3DSurface9 *src, const RECT *srcRect,
                                         IDirect3DSurface9 *dst, const POINT *dstPoint) {
-  if (!kEz2) {
+  if (!kSurfaceUploads) {
     if (!srcRect && !dstPoint && src && dst) {
       IDirect3DTexture9 *from = levelZeroTexture(src), *to = levelZeroTexture(dst);
       if (from && to)
@@ -1224,9 +1235,10 @@ HRESULT STDMETHODCALLTYPE updateSurface(IDirect3DDevice9 *dev, IDirect3DSurface9
                                           static_cast<const uint8_t *>(locked.pBits), locked.Pitch);
             src->UnlockRect();
             uploaded = true;
+            ++g_stats.partialTextureLocks;
           }
         }
-        if (!uploaded && from && srcLevel == 0) {
+        if (kEz2 && !uploaded && from && srcLevel == 0) {
           remix::onTextureSubCopy(from, to, srcRect, dstPoint);
         }
       }
