@@ -127,6 +127,7 @@ struct Stats {
   std::atomic<uint32_t> eyes{0}, eyeIrises{0}, eyeRefracts{0}, eyesByShader{0};
   // Rope draws (the Cable shader): with their base texture found by name, and without.
   std::atomic<uint32_t> cableDraws{0}, cableNoBase{0}, mirrorDraws{0}, refractGlassDraws{0};
+  std::atomic<uint32_t> panelLayers{0}; // flat blended draws stacked toward the eye (see onDraw)
   // Rope draws left out: the engine's solid pass under the rope (cableBackPass).
   std::atomic<uint32_t> cableBack{0};
   // ParticleSphere draws: coloured by their vertices, not their normal map.
@@ -1008,6 +1009,12 @@ std::vector<remixapi_ScreenCameraEXT> screenCameras() {
   return out;
 }
 
+// A texture the game rewrites a rectangle at a time (a Chromium page: an
+// in-world browser's, a media player's video) and the scene shows: see
+// refreshPartialTexture, below the render-target contents.
+void refreshPartialTexture(const void *texture);
+std::unordered_set<const void *> g_partialStale; // written in part since the scene took them (g_textureLock)
+
 remixapi_MaterialHandle materialFor(const void *texture, float skyBrightness = 0, bool nearest = false) {
   if (const int slot = screenSlot(texture); slot >= 0) {
     d3d::noteSceneSample(texture); // stays a screen camera's (d3d::nativeTarget)
@@ -1018,6 +1025,7 @@ remixapi_MaterialHandle materialFor(const void *texture, float skyBrightness = 0
   auto t = findOrRealizeTexture(texture);
   return t ? ensureMaterial(*t, skyBrightness, nearest) : nullptr;
 #else
+  refreshPartialTexture(texture);
   auto it = g_textures.find(texture);
   return it == g_textures.end() ? nullptr : ensureMaterial(*it->second, skyBrightness, nearest);
 #endif
@@ -1626,15 +1634,32 @@ remixapi_MaterialHandle materialFor(const void *texture, const engine_materials:
   // (Entropy : Zero 2's ez2_c1_3) took 35 ms of every frame that way.
   const bool lights = emissiveLights(s, false) && (!skinned || emissiveLightsMode() >= 3);
 #else
-  const bool lights = emissiveLights(s, false);
+  bool lights = emissiveLights(s, false);
 #endif
   std::lock_guard<std::recursive_mutex> lock(g_textureLock);
+#if !defined(PROXY_GAME_EZ2)
+  // A Chromium page shown in the world (a media player's screen, an in-world
+  // browser: Garry's Mod draws a page's material with g_premultiplied) lights
+  // the scene as the screen it is: a few emitters, whose picture changes.
+  // Other unlit surfaces only do with OPENREMIX_PROXY_EMISSIVE_LIGHTS=3 (by
+  // the texture alone, one written a rectangle at a time, the font pages
+  // counted too, and every text drawn in the world was a light).
+  // OPENREMIX_PROXY_PAGE_LIGHTS=0: pages glow without lighting.
+  static const bool pagesLight = [] {
+    char v[8] = {};
+    return emissiveLightsMode() > 0 && !(GetEnvironmentVariableA("OPENREMIX_PROXY_PAGE_LIGHTS", v, sizeof(v)) && v[0] == '0');
+  }();
+  if (pagesLight && !lights && s.mode == Shading::Unlit && engine_materials::bound().known &&
+      _strnicmp(engine_materials::bound().shader, "g_premultiplied", 15) == 0)
+    lights = true;
+#endif
 #if defined(PROXY_GAME_EZ2)
   auto t = findOrRealizeTexture(texture);
   if (!t)
     return nullptr;
   const PbrMaps maps = pbrMapsFor(*t, s, false);
 #else
+  refreshPartialTexture(texture);
   auto it = g_textures.find(texture);
   if (it == g_textures.end())
     return nullptr;
@@ -2814,6 +2839,17 @@ float g_liftVertexCap = 0.3f; // at most this much of it
 // channel is full (render thread; set by onDraw for lit Lua meshes, whose
 // colours carry baked shading the path tracer replaces).
 bool g_hueColors = false;
+// buildMesh: the draw is a Chromium page's quad that lights the scene (onDraw):
+// built as a grid of kPageGrid cells. The runtime gives each emissive triangle
+// one colour, its picture's mean over the triangle, and never reads the
+// picture for a lighting ray: as two triangles a page lit the room with the
+// mean of its whole picture (a test card: near white), from all of its quad,
+// the transparent margin Garry's Mod pads a page's texture to a power of two
+// with included, which lies past the screen it is drawn on. As a grid each
+// cell lights with its own part of the picture and the margin's cells, which
+// show nothing, light nothing.
+bool g_pageGrid = false;
+constexpr uint32_t kPageGridX = 16, kPageGridY = 9;
 // `normalOffset` lifts the surface off its receiver (decals, see onDraw; below 0 lowers it):
 // along the vertex normals, or without them (DecalModulate's vertices are a
 // position and a texture coordinate) along the summed face normals, e1 x e2
@@ -3271,6 +3307,66 @@ remixapi_MeshHandle buildMesh(const Draw &d, uint64_t hash, uint32_t bonesPerVer
     }
     if (usedFaceNormals)
       *usedFaceNormals = anyFace;
+  }
+
+  if (g_pageGrid && !bonesPerVertex && vertices.size() == 4 && indices.size() == 6) {
+    // The quad's corners in the order of its outline: the two vertices both
+    // triangles use are a diagonal's.
+    uint32_t uses[4] = {};
+    for (uint32_t index : indices)
+      if (index < 4)
+        ++uses[index];
+    int first = -1;
+    for (int k = 0; k < 3; ++k)
+      if (indices[size_t(k)] < 4 && uses[indices[size_t(k)]] == 1)
+        first = k;
+    uint32_t other = 4;
+    for (uint32_t v = 0; v < 4; ++v)
+      if (uses[v] == 1 && (first < 0 || v != indices[size_t(first)]))
+        other = v;
+    if (first >= 0 && other < 4 && uses[indices[size_t((first + 1) % 3)]] == 2 && uses[indices[size_t((first + 2) % 3)]] == 2) {
+      const remixapi_HardcodedVertex corner[4] = {vertices[indices[size_t(first)]], vertices[indices[size_t((first + 1) % 3)]],
+                                                  vertices[other], vertices[indices[size_t((first + 2) % 3)]]};
+      std::vector<remixapi_HardcodedVertex> grid;
+      std::vector<uint32_t> gridIndices;
+      grid.reserve((kPageGridX + 1) * (kPageGridY + 1));
+      gridIndices.reserve(kPageGridX * kPageGridY * 6);
+      for (uint32_t y = 0; y <= kPageGridY; ++y)
+        for (uint32_t x = 0; x <= kPageGridX; ++x) {
+          const float s = float(x) / kPageGridX, t = float(y) / kPageGridY;
+          const float w[4] = {(1 - s) * (1 - t), s * (1 - t), s * t, (1 - s) * t};
+          remixapi_HardcodedVertex v = corner[0];
+          for (int c = 0; c < 3; ++c) {
+            v.position[c] = v.normal[c] = 0;
+            for (int k = 0; k < 4; ++k) {
+              v.position[c] += w[k] * corner[k].position[c];
+              v.normal[c] += w[k] * corner[k].normal[c];
+            }
+          }
+          for (int c = 0; c < 2; ++c) {
+            v.texcoord[c] = 0;
+            for (int k = 0; k < 4; ++k)
+              v.texcoord[c] += w[k] * corner[k].texcoord[c];
+          }
+          uint32_t color = 0;
+          for (int c = 0; c < 4; ++c) {
+            float channel = 0;
+            for (int k = 0; k < 4; ++k)
+              channel += w[k] * float((corner[k].color >> (8 * c)) & 0xff);
+            color |= uint32_t(std::clamp(channel + 0.5f, 0.f, 255.f)) << (8 * c);
+          }
+          v.color = color;
+          grid.push_back(v);
+        }
+      for (uint32_t y = 0; y < kPageGridY; ++y)
+        for (uint32_t x = 0; x < kPageGridX; ++x) {
+          const uint32_t a = y * (kPageGridX + 1) + x, b = a + 1, c = a + kPageGridX + 2, e = a + kPageGridX + 1;
+          for (uint32_t index : {a, b, e, b, c, e})
+            gridIndices.push_back(index);
+        }
+      vertices = std::move(grid);
+      indices = std::move(gridIndices);
+    }
   }
 
   remixapi_MeshInfoSurfaceTriangles surface = {};
@@ -7041,6 +7137,17 @@ void onDraw(const Draw &d) {
     explicit HueScope(bool on) { g_hueColors = on; }
     ~HueScope() { g_hueColors = false; }
   } hueScope(hueColors);
+  // A Chromium page that lights the scene (see materialFor): its quad as a
+  // grid (g_pageGrid). OPENREMIX_PROXY_PAGE_LIGHTS=0: neither.
+  static const bool pageGrids = [] {
+    char v[8] = {};
+    return emissiveLightsMode() > 0 && !(GetEnvironmentVariableA("OPENREMIX_PROXY_PAGE_LIGHTS", v, sizeof(v)) && v[0] == '0');
+  }();
+  struct PageScope {
+    explicit PageScope(bool on) { g_pageGrid = on; }
+    ~PageScope() { g_pageGrid = false; }
+  } pageScope(pageGrids && shading.mode == engine_materials::Shading::Unlit && bound.known && !lifted && !skinnedDraw &&
+              d.numVertices == 4 && _strnicmp(bound.shader, "g_premultiplied", 15) == 0);
   if (decalKind == kDecalMod2x && decalMaterial && bound.vertexColor && bound.vertexAlpha)
     ++g_stats.decalModulateFade;
   // Decals over decals: all at one height they were coplanar, and which one a
@@ -7126,7 +7233,7 @@ void onDraw(const Draw &d) {
   const auto meshName = [&](uint64_t geometryName) {
     uint64_t h = geometryName ^ (lifted ? 0xdeca1deca1deca1ull : 0) ^ (unlitColors ? 0xc0105c0105c0105ull : 0) ^
                  (decalColors ? 0x0decac0105c0105ull : 0) ^ (hueColors ? 0x4e0c0105c0105ull : 0) ^
-                  (lifted && windingSign > 0 ? 0x5197000000000000ull : 0);
+                  (lifted && windingSign > 0 ? 0x5197000000000000ull : 0) ^ (g_pageGrid ? 0x9a6e091d9a6e091dull : 0);
   if (g_screenUv)
       h = fnv(g_screenUv, 8 * sizeof(float), h);
     if (g_ffUv)
@@ -7676,6 +7783,42 @@ void onDraw(const Draw &d) {
     else
       for (auto &bone : inst.bones)
         premultiply(cameraToWorld, bone.matrix);
+  }
+  // Panels drawn in the world (cam.Start3D2D and the surface library: a
+  // screen's black backing, the picture over it, the text over that) lie in
+  // one plane, and the game shows them in the order it draws them: each
+  // passes the depth test at equal depth and covers the one before. Traced,
+  // which of two coplanar sheets a ray meets first is arbitrary: a media
+  // player's screen showed its black backing or flickered between the two.
+  // Each such draw of the frame (blended, rebuilt every frame, vertices
+  // without normals, not a particle or a decal) sits a little farther out of
+  // its plane on the eye's side than the one before, up to a cap. The plane
+  // is the model matrix's xy (2D coordinates under the 3D2D matrix).
+  // OPENREMIX_PROXY_PANEL_STACK=0: all in their plane.
+  static const bool stackPanels = [] {
+    char v[8] = {};
+    return !(GetEnvironmentVariableA("OPENREMIX_PROXY_PANEL_STACK", v, sizeof(v)) && v[0] == '0');
+  }();
+  if (stackPanels && d.blend && dynamicDraw && !skinnedDraw && !lifted && inst.bones.empty() && drawIsPerspective() &&
+      d.mainTarget && !findElement(d.elements, D3DDECLUSAGE_NORMAL, 0)) {
+    constexpr float kPanelStep = 0.01f, kPanelRise = 1.0f; // game units
+    static uint64_t stackFrame = ~0ull;
+    static uint32_t stacked = 0;
+    if (stackFrame != g_frame) {
+      stackFrame = g_frame;
+      stacked = 0;
+    }
+    float normal[3] = {inst.transform[0][2], inst.transform[1][2], inst.transform[2][2]};
+    const float length = std::sqrt(normal[0] * normal[0] + normal[1] * normal[1] + normal[2] * normal[2]);
+    if (length > 1e-6f) {
+      float facing = 0;
+      for (int i = 0; i < 3; ++i)
+        facing += normal[i] * (eye[i] - inst.transform[i][3]);
+      const float rise = std::min(float(++stacked) * kPanelStep, kPanelRise) * (facing < 0 ? -1.f : 1.f) / length;
+      for (int i = 0; i < 3; ++i)
+        inst.transform[i][3] += normal[i] * rise;
+      ++g_stats.panelLayers;
+    }
   }
   // EyeRefract (Episode Two and later models, Black Mesa's): sampler 0 is the
   // cornea's normal map, which as albedo gave the eye every colour of a
@@ -10035,6 +10178,9 @@ void onTexturePartialUpload(const void *texture, uint32_t width, uint32_t height
   ++cpu->version;
 #if defined(PROXY_GAME_EZ2)
   g_textures.erase(texture);
+#else
+  if (g_partialStale.size() < 256 || g_partialStale.count(texture))
+    g_partialStale.insert(texture);
 #endif
 }
 
@@ -10118,6 +10264,47 @@ void onTargetPixels(const void *texture, uint32_t width, uint32_t height, D3DFOR
     }
   g_targetPixels.push_back(std::move(t));
 }
+
+// Writes to part of a texture reach its CPU copy (onTexturePartialUpload),
+// which the UI draws from. The scene's record of the texture was made of its
+// first whole upload and stayed that: a Chromium page drawn in the world
+// (cam.Start3D2D: Media Player's screen) showed the page as it first painted,
+// its video a black rectangle for good. A texture written that way since the
+// scene last took it becomes a dynamic record, as a render target's contents
+// are, rewritten in place from the copy each time a scene draw asks for its
+// material. Render thread; the caller holds g_textureLock.
+uint32_t g_partialRefreshes = 0; // since the last dump
+namespace {
+void refreshPartialTexture(const void *texture) {
+  if (g_partialStale.empty() || !g_partialStale.erase(texture) || !g_ready)
+    return;
+  const auto copy = g_cpuTextures.find(texture);
+  if (copy == g_cpuTextures.end() || !copy->second ||
+      (copy->second->format != D3DFMT_A8R8G8B8 && copy->second->format != D3DFMT_X8R8G8B8) ||
+      copy->second->data.size() != size_t(copy->second->width) * copy->second->height * 4)
+    return;
+  const CpuTexture &cpu = *copy->second;
+  ++g_partialRefreshes;
+  TargetPixels t = {texture, cpu.width, cpu.height, cpu.format, cpu.data};
+  if (cpu.format == D3DFMT_X8R8G8B8)
+    for (size_t i = 3; i < t.pixels.size(); i += 4)
+      t.pixels[i] = 0xff;
+  const auto record = g_textures.find(texture);
+  if (const auto update = targetUpdateEntry();
+      update && record != g_textures.end() && record->second->dynamic && record->second->width == cpu.width &&
+      record->second->height == cpu.height &&
+      update(record->second->texture, 0, 0, cpu.width, cpu.height, REMIXAPI_FORMAT_B8G8R8A8_SRGB, t.pixels.data(),
+             cpu.width * 4) == REMIXAPI_ERROR_CODE_SUCCESS)
+    return;
+  // Its dynamic record is made after Present (applyTargetPixels).
+  for (auto &queued : g_targetPixels)
+    if (queued.texture == texture) {
+      queued = std::move(t);
+      return;
+    }
+  g_targetPixels.push_back(std::move(t));
+}
+} // namespace
 
 // A new dynamic record for a render-target texture's first image (or its
 // first of a new size). Returns false when the runtime refused it.
@@ -10370,6 +10557,7 @@ void onTextureReleased(const void *texture) {
   g_userMemoryTextures.erase(texture);
 #endif
   g_textures.erase(texture);
+  g_partialStale.erase(texture);
   g_lastUploads.erase(texture);
   g_pendingTextures.erase(texture);
   auto cpu = g_cpuTextures.find(texture);
@@ -10979,6 +11167,12 @@ void dumpStatistics(FILE *out) {
                "path-traced glass %.1f\n",
           g_stats.cableDraws.exchange(0) / f, g_stats.cableNoBase.exchange(0) / f, g_stats.mirrorDraws.exchange(0) / f,
           g_stats.refractGlassDraws.exchange(0) / f);
+  fprintf(out, "   textures written a rectangle at a time (Chromium pages) refreshed for the scene since the last dump: %u\n",
+          g_partialRefreshes);
+  g_partialRefreshes = 0;
+  fprintf(out, "   flat blended draws (3D2D panels) stacked toward the eye in draw order per frame: %.1f "
+               "(OPENREMIX_PROXY_PANEL_STACK)\n",
+          g_stats.panelLayers.exchange(0) / f);
   fprintf(out, "   wireframe draws (D3DFILL_WIREFRAME, raster-only lines) per frame: %.1f\n",
           g_stats.wireframeDraws.exchange(0) / f);
   fprintf(out, "   flexed draws per frame (faces with flex deltas this frame): %.1f, meshes refreshed in place %.1f (%zu flex meshes live) | flex stream bound with scale 0: %.1f, with cFlexScale not named by the shader (c%u assumed): %.1f\n",

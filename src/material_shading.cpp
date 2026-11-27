@@ -16,7 +16,11 @@ Shading::Mode shaderMode(const char *shaderName) {
     // The shader or one of its hardware fallbacks ("unlitgeneric_dx8").
     return name.compare(0, n, prefix) == 0 && (name.size() == n || name[n] == '_');
   };
-  if (is("unlitgeneric") || is("unlittwotexture") || is("monitorscreen") || is("sprite"))
+  // g_premultiplied: Garry's Mod's unlit shader for premultiplied pictures (a
+  // Chromium page's material, GetHTMLMaterial). Taken for a lit surface, a
+  // page drawn in the world was shaded by the room's light instead of showing
+  // as a screen does.
+  if (is("unlitgeneric") || is("unlittwotexture") || is("monitorscreen") || is("sprite") || is("g_premultiplied"))
     return Shading::Unlit;
   if (is("vertexlitgeneric") || is("lightmappedgeneric"))
     return Shading::SelfIllumBaseAlpha;
