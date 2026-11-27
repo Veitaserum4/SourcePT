@@ -144,6 +144,10 @@ void openremix_worldListsBegin() {
   const auto patchStarted = profile ? WorldListClock::now() : WorldListClock::time_point{};
   proxy::engine_patches::beginWorldLists();
   if (profile) worldPatchMicroseconds = microseconds(WorldListClock::now() - patchStarted);
+  // A view into an addon's render target: D3D rasterizes it (ordered with
+  // the view's draws when the material system queues rendering).
+  if (const int native = proxy::engine_nocull::addonTargetView())
+    proxy::engine::marker(native == 1 ? "openremix:native_view 1" : "openremix:native_view 2");
   proxy::engine::marker("openremix:world_lists 1");
 }
 void openremix_worldListsEnd() {

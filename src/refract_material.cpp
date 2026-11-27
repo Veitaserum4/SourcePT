@@ -113,14 +113,24 @@ bool describe(const Values &values, const Values &proxies, Description &output, 
   }
   if (proxies.count("animatedtexture.animatedtexturevar")) {
     const auto target = lower(get(proxies, "animatedtexture.animatedtexturevar"));
-    if ((target != "$normalmap" && target != "$dudvmap") ||
-        lower(get(proxies, "animatedtexture.animatedtextureframenumvar")) != "$bumpframe")
-      return fail("AnimatedTexture target/frame variable");
-    result.animatedTexture = lower(get(values, target.c_str()));
-    if (result.animatedTexture.empty() || result.normalTexture.empty() ||
-        !number(get(proxies, "animatedtexture.animatedtextureframerate"), result.framesPerSecond) ||
-        result.framesPerSecond < 0)
-      return fail("AnimatedTexture source/rate");
+    if (target == "$refracttinttexture") {
+      // Whatever its frame variable ($bumpframe in shader1): see tintAnimated.
+      if (result.tintTexture.empty())
+        return fail("AnimatedTexture tint without a tint texture");
+      result.tintAnimated = true;
+      if (!number(get(proxies, "animatedtexture.animatedtextureframerate"), result.tintFramesPerSecond) ||
+          result.tintFramesPerSecond < 0)
+        result.tintFramesPerSecond = 0;
+    } else {
+      if ((target != "$normalmap" && target != "$dudvmap") ||
+          lower(get(proxies, "animatedtexture.animatedtextureframenumvar")) != "$bumpframe")
+        return fail("AnimatedTexture target/frame variable");
+      result.animatedTexture = lower(get(values, target.c_str()));
+      if (result.animatedTexture.empty() || result.normalTexture.empty() ||
+          !number(get(proxies, "animatedtexture.animatedtextureframerate"), result.framesPerSecond) ||
+          result.framesPerSecond < 0)
+        return fail("AnimatedTexture source/rate");
+    }
   } else if (proxies.count("animatedtexture.animatedtextureframenumvar") ||
              proxies.count("animatedtexture.animatedtextureframerate")) {
     return fail("AnimatedTexture missing target");

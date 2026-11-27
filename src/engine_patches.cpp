@@ -1,4 +1,6 @@
 #include "engine_patches.h"
+
+#include "engine_nocull.h"
 #include "bsp_world.h"
 
 #include <windows.h>
@@ -280,6 +282,10 @@ bool redundant() {
   return bsp::skyTracedReach() > 0 || !bsp::skyCamera(origin, scale);
 }
 
+// In a view the game rasterizes itself (an addon's render target,
+// engine_nocull::addonTargetView) the engine draws everything.
+bool skipStatic() { return redundant() && proxy::engine_nocull::addonTargetView() == 0; }
+
 // CStaticProp's IClientRenderable: GetRenderOrigin (slot 1) and
 // RenderableToWorldTransform (slot 34) return members, `lea rax,[rcx+d8]; ret`.
 // Read from the code, so a changed layout is noticed instead of misread.
@@ -335,7 +341,7 @@ void drawMarked(void *self, void **props, int count, uintptr_t shadowDepth, uint
 
 void drawStaticProps(void *self, void **props, int count, uintptr_t shadowDepth, uintptr_t wireframe) {
   if ((shadowDepth & 0xff) || count <= 0 || !props || g_propFilterBroken.load(std::memory_order_relaxed) ||
-      !redundant()) {
+      !skipStatic()) {
     drawMarked(self, props, count, shadowDepth, wireframe);
     return;
   }
@@ -433,7 +439,7 @@ extern "C" {
 void *openremix_renderOverlaysOriginal = nullptr;
 int openremix_skipOverlays() {
   using namespace proxy::engine_patches;
-  const bool skip = redundant() && proxy::bsp::overlaysActive();
+  const bool skip = skipStatic() && proxy::bsp::overlaysActive();
   ++(skip ? g_stats.overlaysSkipped : g_stats.overlaysPassed);
   return skip;
 }
@@ -542,7 +548,7 @@ bool install() {
 void beginWorldLists() {
   if (!g_ready.load(std::memory_order_acquire))
     return;
-  const bool skip = redundant();
+  const bool skip = skipStatic();
   g_stats.views.fetch_add(1, std::memory_order_relaxed);
   if (skip)
     g_stats.skippedViews.fetch_add(1, std::memory_order_relaxed);

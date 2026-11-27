@@ -1003,6 +1003,16 @@ struct SurfaceNormal {
   int shown = 0;
 };
 
+// A Refract sheet's tint whose frames are played (loadRefract): a dynamic
+// texture, its frames as the bytes it is updated with.
+struct AnimatedTint {
+  remixapi_TextureHandle texture = nullptr;
+  uint32_t width = 0, height = 0;
+  std::vector<std::vector<uint8_t>> frames; // RGBA8, sRGB-encoded transmittance
+  float fps = 0;
+  int shown = -1;
+};
+
 // A brush entity's model (a submodel of the map, "*N"): its opaque faces in
 // model space, a group (one mesh) per draw state: {noCull, alphaRef + 1 or
 // 0 without alpha test, categories}.
@@ -1027,6 +1037,7 @@ struct World {
   const remixapi_Interface *api = nullptr;
   std::vector<std::unique_ptr<SurfaceNormal>> surfaceNormals; // shared by source name and playback rate
   std::vector<remixapi_TextureHandle> opticalTints;
+  std::vector<AnimatedTint> animatedTints; // their textures are in opticalTints
   std::string map;
   std::vector<Material> materials;
   std::vector<uint32_t> bakeMaterials;
@@ -1808,6 +1819,8 @@ SurfaceNormal *surfaceNormal(const std::string &name, float fps) {
   return made;
 }
 
+uint32_t g_tintUpdates = 0; // animated Refract tints' frames shown since the last dump
+
 // Animated surface normals show the frame of the time (submit, every frame).
 void animateSurfaceNormals() {
   static const auto update = reinterpret_cast<PFN_remixapi_UpdateTextureEXT>(
@@ -1824,6 +1837,20 @@ void animateSurfaceNormals() {
     if (update(normal->texture, 0, 0, normal->width, normal->height, REMIXAPI_FORMAT_R8G8B8A8_UNORM, pixels.data(),
                normal->width * 4) == REMIXAPI_ERROR_CODE_SUCCESS)
       normal->shown = frame;
+  }
+  // Refract sheets' animated tints, likewise.
+  for (auto &tint : g_world.animatedTints) {
+    if (!update || !tint.texture || tint.frames.size() < 2)
+      continue;
+    const int frame = int(uint64_t(seconds * tint.fps) % tint.frames.size());
+    if (frame == tint.shown)
+      continue;
+    const auto &pixels = tint.frames[size_t(frame)];
+    if (update(tint.texture, 0, 0, tint.width, tint.height, REMIXAPI_FORMAT_R8G8B8A8_UNORM, pixels.data(),
+               tint.width * 4) == REMIXAPI_ERROR_CODE_SUCCESS) {
+      tint.shown = frame;
+      ++g_tintUpdates;
+    }
   }
 }
 
@@ -1909,8 +1936,7 @@ void loadRefract(const KeyValues &kv, const std::string &identity, Material &mat
       !frameCount(description.animatedTexture, resources.proxyFrames) ||
       !frameCount(description.tintTexture, resources.tintFrames))
     return;
-  if (resources.tintFrames != 1 || (!description.animatedTexture.empty() &&
-      resources.normalFrames != resources.proxyFrames)) {
+  if (!description.animatedTexture.empty() && resources.normalFrames != resources.proxyFrames) {
     material.importFailure = "Refract animation frame counts are unsupported";
     return;
   }
@@ -1925,15 +1951,73 @@ void loadRefract(const KeyValues &kv, const std::string &identity, Material &mat
     resources.normal = normalPath;
   }
   remixapi_TextureHandle tint = nullptr;
+  AnimatedTint animatedTint; // registered once the material is made
   if (!description.tintTexture.empty()) {
     uint32_t width = 0, height = 0;
     std::vector<std::vector<uint8_t>> frames;
     const char *failure = vtfFrames(description.tintTexture, width, height, frames);
+    // An animated tint (a shield's noise, played by an AnimatedTexture
+    // proxy): its frames are played in a dynamic texture (animatedTint,
+    // below) that starts as their average, which is also all a tint gets
+    // whose frames are not played (animation frozen, no rate).
+    std::vector<std::vector<uint8_t>> played;
+    // The proxy's rate; the normal's where two AnimatedTexture blocks left
+    // only the last one's keys (shader4: both 29).
+    const float tintRate = g_world.options.freezeAnimation ? 0
+                           : description.tintFramesPerSecond > 0 ? description.tintFramesPerSecond
+                           : description.framesPerSecond > 0 ? description.framesPerSecond
+                           : description.tintAnimated ? 30.f : 0;
+    if (!failure && frames.size() > 1 && tintRate > 0)
+      played = frames;
+    if (!failure && frames.size() > 1) {
+      std::vector<uint32_t> sum(frames[0].size());
+      bool same = true;
+      for (const auto &frame : frames) {
+        same = same && frame.size() == sum.size();
+        for (size_t i = 0; same && i < sum.size(); ++i)
+          sum[i] += frame[i];
+      }
+      if (same) {
+        const uint32_t count = uint32_t(frames.size());
+        for (size_t i = 0; i < sum.size(); ++i)
+          frames[0][i] = uint8_t((sum[i] + count / 2) / count);
+        frames.resize(1);
+        resources.tintFrames = 1;
+      }
+    }
     std::vector<float> pixels;
     if (failure || frames.size() != 1 || !refract::passiveTint(frames[0], description.tint, pixels)) {
       material.importFailure = "Refract tint conversion failed: " + description.tintTexture;
       return;
     }
+    // The transmittance (linear) as the bytes of an sRGB texture: what a
+    // dynamic texture is made of and updated with.
+    auto encode = [](const std::vector<float> &linear) {
+      std::vector<uint8_t> bytes(linear.size());
+      for (size_t i = 0; i < linear.size(); ++i) {
+        const float v = std::clamp(linear[i], 0.f, 1.f);
+        const float e = i % 4 == 3 ? v : v <= 0.0031308f ? 12.92f * v : 1.055f * std::pow(v, 1 / 2.4f) - 0.055f;
+        bytes[i] = uint8_t(e * 255 + 0.5f);
+      }
+      return bytes;
+    };
+    std::vector<uint8_t> first;
+    if (resources.tintFrames == 1 && played.size() > 1) {
+      first = encode(pixels);
+      for (auto &frame : played) {
+        std::vector<float> linear;
+        if (frame.size() != frames[0].size() || !refract::passiveTint(frame, description.tint, linear)) {
+          played.clear();
+          break;
+        }
+        frame = encode(linear);
+      }
+    } else {
+      played.clear();
+    }
+    remixapi_TextureInfoDynamicEXT dynamic{};
+    dynamic.sType = REMIXAPI_STRUCT_TYPE_TEXTURE_DYNAMIC_EXT;
+    dynamic.dynamic = 1;
     remixapi_TextureInfo info{};
     info.sType = REMIXAPI_STRUCT_TYPE_TEXTURE_INFO;
     info.hash = XXH3_64bits_withSeed(pixels.data(), pixels.size() * sizeof(float), resources.hash) | 1;
@@ -1943,6 +2027,17 @@ void loadRefract(const KeyValues &kv, const std::string &identity, Material &mat
     info.format = REMIXAPI_FORMAT_R32G32B32A32_SFLOAT_EXT;
     info.data = pixels.data();
     info.dataSize = pixels.size() * sizeof(float);
+    if (!played.empty()) {
+      info.pNext = &dynamic;
+      info.hash = XXH3_64bits_withSeed(&tintRate, sizeof(tintRate), info.hash) | 1;
+      info.format = REMIXAPI_FORMAT_R8G8B8A8_SRGB;
+      info.data = first.data();
+      info.dataSize = first.size();
+      animatedTint.width = width;
+      animatedTint.height = height;
+      animatedTint.fps = tintRate;
+      animatedTint.frames = std::move(played);
+    }
     if (g_world.api->CreateTexture(&info, &tint) != REMIXAPI_ERROR_CODE_SUCCESS) {
       material.importFailure = "Runtime rejected Refract tint texture";
       return;
@@ -1975,6 +2070,10 @@ void loadRefract(const KeyValues &kv, const std::string &identity, Material &mat
     material.resolved = material.owned = true;
     if (tint)
       g_world.opticalTints.push_back(tint);
+    if (tint && animatedTint.frames.size() > 1) {
+      animatedTint.texture = tint;
+      g_world.animatedTints.push_back(std::move(animatedTint));
+    }
   } else if (tint) {
     g_world.api->DestroyTexture(tint);
   }
@@ -2505,6 +2604,7 @@ void destroyMeshes() {
     if (g_world.api)
       g_world.api->DestroyTexture(tint);
   g_world.opticalTints.clear();
+  g_world.animatedTints.clear();
   for (auto &[key, group] : g_world.overlayGroups)
     if (group.mesh && g_world.api)
       g_world.api->DestroyMesh(group.mesh);
@@ -6424,6 +6524,17 @@ remixapi_MaterialHandle mirrorMaterial(const char *materialName) {
   return handle;
 }
 
+remixapi_MaterialHandle refractMaterial(const char *materialName) {
+  if (!materialName || !materialName[0] || !g_world.api)
+    return nullptr;
+  // The map's materials, by name: made once a map, as a brush's would be.
+  const int slot = materialByName(materialName, false);
+  if (slot < 0 || size_t(slot) >= g_world.materials.size())
+    return nullptr;
+  const Material &material = g_world.materials[size_t(slot)];
+  return material.requiresOwned && material.owned && material.resolved ? material.ref.handle : nullptr;
+}
+
 void dumpStatistics(FILE *out) {
   if (g_partition.result >= 0 || g_partition.clusters)
     fprintf(out, "   visibility partition: %u nodes, %u leaves, %u clusters -> %d\n", g_partition.nodes,
@@ -6453,6 +6564,9 @@ void dumpStatistics(FILE *out) {
           g_world.waterDownFaces,
           g_world.surfaceNormalFailure.empty() ? "" : " | not loaded: ", g_world.surfaceNormalFailure.c_str(),
           g_world.mirrorMaterials, g_world.mirrorDraws, mirrorsEnabled() ? "" : " (off: OPENREMIX_PROXY_MIRRORS=0)");
+  fprintf(out, "   Refract sheets with an animated tint: %zu, frames shown since the last dump %u\n",
+          g_world.animatedTints.size(), g_tintUpdates);
+  g_tintUpdates = 0;
   {
     // The engine's draws dropped since the last dump, per frame submitted.
     auto &d = g_world.detail;

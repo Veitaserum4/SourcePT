@@ -15,12 +15,28 @@
 layout(binding = 0) uniform sampler2D sceneDepth;
 layout(push_constant) uniform Push {
   float p22, p32; // the draw's projection: third column, rows 3 and 4 (D3D row vectors)
+  float corner;   // 1: the depth at the pixel's upper left corner (see main)
+  float unused;
   float a, b;     // the scene depth's terms, from the runtime
 } push;
 // By the pixel, not host_depth.vert's uv: the copy is the frame's size and
 // lies as the frame's depth buffer does (by uv it came out upside down, the
 // water tested against the sky's depth over the ground and the reverse).
+//
+// The host's draws are replayed with D3D9's pixel centres, half a pixel up and
+// left of the frame's: the point of the scene a replayed pixel shows is the
+// one at this pixel's upper left corner. A depth-buffer value is linear across
+// the screen on a plane, so the mean of the four pixels around that corner is
+// the plane's depth there. Without it a floor seen at a shallow angle was
+// half a pixel nearer than what was drawn on it, more than a decal's lift a
+// few steps away: an addon's paint was cut off across the floor.
 void main() {
-  const float depth = texelFetch(sceneDepth, ivec2(gl_FragCoord.xy), 0).r;
+  const ivec2 pixel = ivec2(gl_FragCoord.xy);
+  float depth = texelFetch(sceneDepth, pixel, 0).r;
+  if (push.corner > 0.5) {
+    const ivec2 other = max(pixel - 1, ivec2(0));
+    depth = 0.25 * (depth + texelFetch(sceneDepth, ivec2(other.x, pixel.y), 0).r +
+                    texelFetch(sceneDepth, ivec2(pixel.x, other.y), 0).r + texelFetch(sceneDepth, other, 0).r);
+  }
   gl_FragDepth = depth < 1 ? clamp(push.p22 + push.p32 * (depth - push.a) / push.b, 0, 1) : 1;
 }

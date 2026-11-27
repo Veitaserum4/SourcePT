@@ -5,6 +5,9 @@
 #include <windows.h>
 
 #include <atomic>
+#include <vector>
+#include <string>
+#include <mutex>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -364,7 +367,9 @@ std::atomic<void *> g_getRenderTarget{nullptr};
 std::atomic<bool> g_targetBroken{false};
 std::atomic<const char *> g_targetState{"not used yet"};
 
-bool backBufferView() {
+// The calling thread's render target (an ITexture, null: the back buffer)
+// and its render context. False when it cannot be told.
+bool viewTarget(void *&target, void **contextOut = nullptr) {
   if (!g_materials || g_targetBroken.load(std::memory_order_relaxed))
     return false;
   using GetRenderContextFn = void *(*)(void *);
@@ -385,7 +390,15 @@ bool backBufferView() {
     g_getRenderTarget = function;
     g_targetState = "ok";
   }
-  return reinterpret_cast<GetRenderTargetFn>(function)(context) == nullptr;
+  target = reinterpret_cast<GetRenderTargetFn>(function)(context);
+  if (contextOut)
+    *contextOut = context;
+  return true;
+}
+
+bool backBufferView() {
+  void *target = nullptr;
+  return viewTarget(target) && !target;
 }
 
 // ---- statistics ----
@@ -775,6 +788,61 @@ openremix_buildWorldLists:
 
 namespace proxy::engine_nocull {
 
+// The render-target textures views were drawn into, by name (statistics):
+// the first few of each kind.
+std::mutex g_viewTargetLock;
+std::vector<std::string> g_viewTargets[2]; // the engine's, addons'
+void noteViewTarget(const char *name, bool addon) {
+  std::lock_guard<std::mutex> lock(g_viewTargetLock);
+  auto &names = g_viewTargets[addon];
+  for (const auto &known : names)
+    if (known == name)
+      return;
+  if (names.size() < 12)
+    names.emplace_back(name);
+}
+
+// Whether a render-target texture (an ITexture) is an addon's rather than
+// the engine's; false also when it cannot be told.
+bool addonTexture(void *texture, bool note) {
+  if (!texture)
+    return false;
+  // ITexture::GetName (slot 0), of the material system's own texture class.
+  void **vtable = *static_cast<void ***>(texture);
+  if (!g_materialSystem.holds(vtable, sizeof(void *)) || !g_materialSystem.holds(vtable[0], 1))
+    return false;
+  const char *name = reinterpret_cast<const char *(*)(void *)>(vtable[0])(texture);
+  if (!name || !name[0])
+    return false;
+  // The engine's: _rt_Camera, _rt_WaterReflection, _rt_FullFrameFB, __rt_supertexture1...
+  const char *bare = name;
+  while (*bare == '_')
+    ++bare;
+  const bool addon = !((bare[0] == 'r' || bare[0] == 'R') && (bare[1] == 't' || bare[1] == 'T') && bare[2] == '_');
+  if (note)
+    noteViewTarget(name, addon);
+  return addon;
+}
+
+int addonTargetView() {
+  void *target = nullptr, *context = nullptr;
+  if (!viewTarget(target, &context) || !target)
+    return 0;
+  if (addonTexture(target, true))
+    return 1;
+  // The context's render target stack, as GetRenderTarget reads its top
+  // (kGetRenderTargetCode, validated by viewTarget): entries of 0x38 bytes at
+  // [context+0x68], their count at [context+0x78], target 0 first in each.
+  const int count = *reinterpret_cast<const int *>(static_cast<const char *>(context) + 0x78);
+  const char *entries = *reinterpret_cast<const char *const *>(static_cast<const char *>(context) + 0x68);
+  if (!entries || count < 2 || count > 64)
+    return 0;
+  for (int i = count - 2; i >= 0; --i)
+    if (addonTexture(*reinterpret_cast<void *const *>(entries + size_t(i) * 0x38), false))
+      return 2;
+  return 0;
+}
+
 bool install(void *materials, void *renderView) {
   static std::atomic<bool> attempted{false};
   if (attempted.exchange(true))
@@ -877,6 +945,16 @@ void dumpStatistics(FILE *out) {
     return;
   }
   fprintf(out, " | back-buffer test: %s | at most %u kept per view\n", g_targetState.load(), g_cap);
+  {
+    std::lock_guard<std::mutex> lock(g_viewTargetLock);
+    for (int addon = 0; addon < 2; ++addon) {
+      fprintf(out, addon ? "   views into addons' render targets (rasterized by D3D):"
+                         : "   views into the engine's render targets:");
+      for (const auto &name : g_viewTargets[addon])
+        fprintf(out, " %s", name.c_str());
+      fprintf(out, "%s\n", g_viewTargets[addon].empty() ? " none" : "");
+    }
+  }
   fprintf(out, "   %s: %s (engine+0x%llX)\n", g_worldFrustum.name, g_worldFrustum.state.load(),
           (unsigned long long)g_worldFrustum.rva);
   for (const CodePatch &patch : g_areaFlow)

@@ -20,6 +20,12 @@ struct Description {
   std::array<float, 2> scroll = {};
   float framesPerSecond = 0;
   bool noCull = false;
+  // An AnimatedTexture proxy plays the tint texture's frames (a shield's
+  // noise: models/shadertest/shader1, shader4, shader5), at this rate (0:
+  // the proxy's rate was not read). The importer plays them in a dynamic
+  // texture that starts as their average.
+  bool tintAnimated = false;
+  float tintFramesPerSecond = 0;
 };
 
 // Inputs are the lowercase keys produced by the Source KeyValues reader.

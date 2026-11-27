@@ -189,6 +189,17 @@ remixapi_HostShaderHandleEXT g_depthVertex = 0, g_depthFragment = 0, g_frameDept
 // view depth as before.
 remixapi_HostShaderHandleEXT g_sceneDepthFragment = 0;
 bool g_sceneDepth = false;
+// The engine's depth pass (recordDepth) from the runtime's opaque view depth
+// (REMIXAPI_HOST_TARGET_VIEW_OPAQUE_DEPTH_EXT: each pixel's first surface that
+// is not a sheet) rather than its view depth, which over water or glass is
+// the sheet's. Source's depth pass draws opaque surfaces only: an addon that
+// finds a water surface by its plane lying before the scene's depth
+// (Interactive Water, on GShader Library's world positions) had the plane at
+// the scene's depth instead of before it, and its water came and went with
+// every difference between the two. With a runtime that has the target (one
+// whose statistics carry passFlags; an older one may refuse the list).
+// OPENREMIX_PROXY_HOST_DEPTH_SHEETS=1: the view depth as before.
+bool g_opaqueDepth = false;
 uint32_t g_sceneDepthFills = 0, g_viewDepthFills = 0; // since the last dump
 bool g_depthShadersFailed = false;
 // The last clear colour of each render-target texture (ARGB): what the
@@ -196,6 +207,16 @@ bool g_depthShadersFailed = false;
 std::unordered_map<const void *, uint32_t> g_clearColor;
 // Targets whose depth pass was replaced this frame.
 std::unordered_map<const void *, uint64_t> g_depthDone;
+// The targets the engine's depth pass was seen drawn into, with DepthWrite's
+// far plane: the pass is replaced at each clear of one from then on, whether
+// or not the engine draws anything into it afterwards. With the static world
+// and props skipped (engine_patches) only entities draw in that pass, and in
+// a frame where none did (the player moving, at a pond with nothing else in
+// view) the target kept its clear value: GShader Library's world positions
+// came out as sky everywhere and Interactive Water's surface was gone until
+// the player stood still.
+std::unordered_map<const void *, float> g_depthTargets;
+uint32_t g_depthAtClear = 0; // since the last dump
 
 // A 2D texture's level 0 read through D3D (a managed texture the proxy keeps
 // no CPU copy of: large compressed ones): RGBA or BGRA, 8 bits a channel.
@@ -325,13 +346,17 @@ bool depthShaders() {
   char value[8] = {};
   remixapi_HostPassStatisticsEXT runtime = {};
   runtime.structSize = sizeof(runtime);
-  g_sceneDepth = g_statistics && g_statistics(&runtime) == REMIXAPI_ERROR_CODE_SUCCESS &&
-                 runtime.structSize >= offsetof(remixapi_HostPassStatisticsEXT, passFlags) + sizeof(runtime.passFlags) &&
-                 (runtime.passFlags & REMIXAPI_HOST_PASS_SCENE_DEPTH_TERMS_EXT) != 0 &&
+  const bool flagged = g_statistics && g_statistics(&runtime) == REMIXAPI_ERROR_CODE_SUCCESS &&
+                       runtime.structSize >=
+                           offsetof(remixapi_HostPassStatisticsEXT, passFlags) + sizeof(runtime.passFlags);
+  g_opaqueDepth =
+      flagged && !(GetEnvironmentVariableA("OPENREMIX_PROXY_HOST_DEPTH_SHEETS", value, sizeof(value)) && value[0] == '1');
+  value[0] = 0;
+  g_sceneDepth = flagged && (runtime.passFlags & REMIXAPI_HOST_PASS_SCENE_DEPTH_TERMS_EXT) != 0 &&
                  !(GetEnvironmentVariableA("OPENREMIX_PROXY_HOST_SCENE_DEPTH", value, sizeof(value)) && value[0] == '0');
   info.code = host_scene_depth_frag;
   info.codeBytes = sizeof(host_scene_depth_frag);
-  info.pushConstantBytes = 16;
+  info.pushConstantBytes = 24;
   if (g_sceneDepth && g_registerShader(&info, &g_sceneDepthFragment) != REMIXAPI_ERROR_CODE_SUCCESS)
     g_sceneDepth = false; // the view depth stands in
   return true;
@@ -415,6 +440,7 @@ struct Pass {
   uint64_t vsHash = 0, psHash = 0;
   uint32_t inputMask = 0;
   bool always = false;     // recordAlways: REMIXAPI_HOST_PASS_ALWAYS_EXT
+  bool srgbWrite = false;  // D3DRS_SRGBWRITEENABLE: REMIXAPI_HOST_PASS_SRGB_WRITE_EXT
   float depthScale = 1;    // its depth test's runtime depth, pushed back by this
 };
 std::vector<Pass> g_passes;
@@ -514,6 +540,7 @@ static void poll() {
     g_established.clear();
     g_uploaded.clear();
     g_depthDone.clear();
+    g_depthTargets.clear();
     g_targetUse.clear();
   }
   g_enabled = on != 0;
@@ -574,9 +601,112 @@ static uint32_t elementBytes(BYTE type) {
   }
 }
 
+// D3D9's sRGB states (D3DSAMP_SRGBTEXTURE, D3DRS_SRGBWRITEENABLE) go with a
+// pass where the runtime acts on them (its statistics' passFlags name
+// REMIXAPI_HOST_PASS_SRGB_WRITE_EXT). Without them a pass read and wrote the
+// bytes as they are, which is right only where a shader decodes what it reads
+// and encodes what it writes: a material that reads a texture as linear and
+// writes sRGB (an addon's paint map, $linearread_basetexture) came out too
+// dark in the channels that are not 0 or 1, an orange gel red.
+// OPENREMIX_PROXY_HOST_SRGB=0: as before.
+static bool srgbStates() {
+  static const bool on = [] {
+    char value[8] = {};
+    if (GetEnvironmentVariableA("OPENREMIX_PROXY_HOST_SRGB", value, sizeof(value)) && value[0] == '0')
+      return false;
+    remixapi_HostPassStatisticsEXT runtime = {};
+    runtime.structSize = sizeof(runtime);
+    return g_statistics && g_statistics(&runtime) == REMIXAPI_ERROR_CODE_SUCCESS &&
+           runtime.structSize >= offsetof(remixapi_HostPassStatisticsEXT, passFlags) + sizeof(runtime.passFlags) &&
+           (runtime.passFlags & REMIXAPI_HOST_PASS_SRGB_WRITE_EXT) != 0;
+  }();
+  return on;
+}
+
+// A render-target texture a pass samples whose contents D3D holds
+// (d3d::paintedContents): they go up as a plain texture's do, each version of
+// them, where the runtime does not replay its passes (d3d::paintedNative), and
+// once where the runtime never had them (painted while the setting was off, or
+// in a frame it did not replay: a mask an addon bakes once).
+uint32_t g_paintedUploads = 0, g_paintedSkipped = 0; // since the last dump
+
+// What a pixel shader declares its samplers to be (dcl_cube s3, dcl_volume
+// s1), two bits a sampler: 0 2D or not declared, 1 volume, 2 cube.
+static uint32_t declaredSamplerKinds(const void *shader) {
+  static std::unordered_map<const void *, uint32_t> known;
+  if (!shader)
+    return 0;
+  if (auto it = known.find(shader); it != known.end())
+    return it->second;
+  uint32_t kinds = 0;
+  if (const auto code = proxy::d3d::shaderCode(shader); code && code->size() > 1 && (((*code)[0] >> 8) & 0xff) >= 2) {
+    const auto &words = *code;
+    for (size_t i = 1; i < words.size();) {
+      const uint32_t token = words[i], op = token & 0xffff;
+      if (op == 0xffff)
+        break;
+      if (op == 0xfffe) { // a comment: its length in words
+        i += 1 + ((token >> 16) & 0x7fff);
+        continue;
+      }
+      const uint32_t length = (token >> 24) & 0xf;
+      if (op == 0x1f && length >= 2 && i + 2 < words.size()) { // dcl: usage (the texture type), register
+        const uint32_t reg = words[i + 2], type = ((reg >> 28) & 7) | ((reg >> 8) & 0x18), texture = (words[i + 1] >> 27) & 0xf;
+        if (type == 10 && (reg & 0x7ff) < 16)
+          kinds |= (texture == 3 ? 2u : texture == 4 ? 1u : 0u) << (2 * (reg & 0x7ff));
+      }
+      i += 1 + length;
+    }
+  }
+  if (known.size() < 4096)
+    known.emplace(shader, kinds);
+  return kinds;
+}
+uint32_t g_samplerMismatch = 0; // since the last dump
+static void paintedUpload(const void *texture) {
+  uint32_t version = 0;
+  if (!g_updateTarget || !proxy::d3d::paintedContents(texture, version))
+    return;
+  const bool native = proxy::d3d::paintedNative(texture);
+  if (!native) {
+    if (g_established.count(texture))
+      return;
+    // Replayed afterwards on a target of its own format: one without alpha
+    // would be made anew, the contents gone again.
+    uint32_t width = 0, height = 0, format = 0;
+    if (!proxy::d3d::targetTexture(texture, width, height, format) || format != D3DFMT_A8R8G8B8)
+      return;
+    // This frame's passes into it are replayed on what goes up: not twice.
+    for (const auto &pass : g_passes)
+      if (pass.info.target == reinterpret_cast<uint64_t>(texture))
+        return;
+  }
+  auto &uploaded = g_uploaded[texture];
+  if (native && uploaded.version == version && uploaded.lastUse + kReuploadFrames >= g_frame &&
+      g_established.count(texture)) {
+    uploaded.lastUse = g_frame;
+    return;
+  }
+  uint32_t width = 0, height = 0;
+  std::vector<uint8_t> pixels;
+  if (!proxy::d3d::readPainted(texture, width, height, pixels) ||
+      g_updateTarget(reinterpret_cast<uint64_t>(texture), width, height, kFormatB8G8R8A8Unorm, pixels.data(),
+                     pixels.size()) != REMIXAPI_ERROR_CODE_SUCCESS) {
+    ++g_paintedSkipped;
+    return;
+  }
+  uploaded = {version, width, height, g_frame};
+  g_established.insert(texture);
+  ++g_stats.uploads;
+  ++g_paintedUploads;
+}
+
 static bool record(const remix::Draw &d, const float projection[16], bool always, float depthScale) {
   if (always ? !available() : !enabled())
     return false;
+  // Into a target taken from D3D: rasterized there, not replayed.
+  if (!always && d.target && proxy::d3d::paintedNative(d.target))
+    return true;
   if (!always && enginePost(engine_materials::currentName())) {
     ++g_stats.enginePost;
     return true; // handled: nothing to replay or draw
@@ -707,6 +837,19 @@ static bool record(const remix::Draw &d, const float projection[16], bool always
       remixapi_HostPassSamplerEXT sampler = {};
       sampler.binding = b.binding;
       const void *texture = pixel && n < 16 ? d.textures[n] : nullptr;
+      // A cube or volume sampler with a 2D texture bound (a material naming
+      // "env_cubemap" where the engine has none to give it: its checkered
+      // error texture): D3D samples nothing sensible there; read as a 2D
+      // image it tinted an addon's paint with the checker's magenta. Nothing.
+      if (texture) {
+        const uint32_t declared = (declaredSamplerKinds(d.pixelShader) >> (2 * n)) & 3;
+        const auto bound =
+            const_cast<IDirect3DBaseTexture9 *>(static_cast<const IDirect3DBaseTexture9 *>(texture))->GetType();
+        if (declared && bound == D3DRTYPE_TEXTURE) {
+          texture = nullptr;
+          ++g_samplerMismatch;
+        }
+      }
       if (!texture) {
         samplerNull |= 1u << (pixel ? n : 16 + n); // the shader reads nothing from it
         sampler.target = 0;
@@ -724,6 +867,7 @@ static bool record(const remix::Draw &d, const float projection[16], bool always
             return false;
           }
           used(texture);
+          paintedUpload(texture);
         } else {
           // A plain texture: its contents go up as a host target, once per
           // version of them.
@@ -796,6 +940,8 @@ static bool record(const remix::Draw &d, const float projection[16], bool always
         const auto *states = d.samplerStates ? d.samplerStates[n] : nullptr;
         const uint32_t mag = states ? states[D3DSAMP_MAGFILTER] : D3DTEXF_LINEAR;
         sampler.linear = mag != D3DTEXF_POINT && mag != D3DTEXF_NONE;
+        if (states && states[D3DSAMP_SRGBTEXTURE] && srgbStates())
+          sampler.linear |= REMIXAPI_HOST_SAMPLER_SRGB_EXT;
         auto address = [](DWORD mode) -> uint32_t {
           return mode == D3DTADDRESS_WRAP ? 0 : (mode == D3DTADDRESS_MIRROR || mode == D3DTADDRESS_MIRRORONCE) ? 2 : 1;
         };
@@ -895,6 +1041,7 @@ static bool record(const remix::Draw &d, const float projection[16], bool always
   pass.psHash = ps->hash;
   pass.inputMask = vs->inputMask;
   pass.always = always;
+  pass.srgbWrite = d.srgbWrite && srgbStates();
   pass.depthScale = depthScale > 0 ? depthScale : 1;
   g_passes.push_back(std::move(pass));
   return true;
@@ -908,6 +1055,24 @@ bool recordAlways(const remix::Draw &d, const float projection[16], float depthS
   return recorded;
 }
 
+// The runtime's view depth into `target` as the engine's depth pass writes it.
+static bool depthPass(const void *target, float farPlane) {
+  float push[2] = {1.f / farPlane, 1.f};
+  if (auto clear = g_clearColor.find(target); clear != g_clearColor.end())
+    push[1] = ((clear->second >> 16) & 0xff) / 255.f;
+  Pass pass = g_opaqueDepth ? fullScreen(g_depthFragment, push, "(view depth, opaque)", 2,
+                                         REMIXAPI_HOST_TARGET_VIEW_OPAQUE_DEPTH_EXT)
+                            : fullScreen(g_depthFragment, push, "(view depth)");
+  if (!fill(pass.info, target)) {
+    ++g_stats.noData;
+    return false;
+  }
+  g_passes.push_back(std::move(pass));
+  g_depthDone[target] = g_frame;
+  ++g_stats.depth;
+  return true;
+}
+
 bool recordDepth(const remix::Draw &d) {
   if (!enabled() || !d.target || !d.psConstants || !depthShaders())
     return false;
@@ -915,25 +1080,20 @@ bool recordDepth(const remix::Draw &d) {
   const float farPlane = d.psConstants[1 * 4 + 1];
   if (!(farPlane > 1))
     return false;
+  if (g_depthTargets.size() < 16 || g_depthTargets.count(d.target))
+    g_depthTargets[d.target] = farPlane;
   if (auto done = g_depthDone.find(d.target); done != g_depthDone.end() && done->second == g_frame)
     return true; // this frame's pass is in the list already: the draw is moot
-  float push[2] = {1.f / farPlane, 1.f};
-  if (auto clear = g_clearColor.find(d.target); clear != g_clearColor.end())
-    push[1] = ((clear->second >> 16) & 0xff) / 255.f;
-  Pass pass = fullScreen(g_depthFragment, push, "(view depth)");
-  if (!fill(pass.info, d.target)) {
-    ++g_stats.noData;
-    return false;
-  }
-  g_passes.push_back(std::move(pass));
-  g_depthDone[d.target] = g_frame;
-  ++g_stats.depth;
-  return true;
+  return depthPass(d.target, farPlane);
 }
 
 void recordCopy(const void *source, const RECT *sourceRect, const void *target, const RECT *targetRect, bool linear) {
   if (!enabled())
     return;
+  if (target && proxy::d3d::paintedNative(target))
+    return; // copied by D3D, taken from there
+  if (source)
+    paintedUpload(source);
   Pass pass;
   auto &info = pass.info;
   info.kind = REMIXAPI_HOST_PASS_COPY_EXT;
@@ -955,8 +1115,14 @@ void recordCopy(const void *source, const RECT *sourceRect, const void *target, 
   g_passes.push_back(std::move(pass));
 }
 
-void recordClear(const void *target, uint32_t argb) {
+void recordClear(const void *target, uint32_t argb, bool partial) {
   if (!enabled() || !target)
+    return;
+  // A painted target's (cleared by D3D, taken from there); and a clear of
+  // part of any other is not replayed: the runtime's clears the whole target
+  // (an addon's paint map, cleared a tile at a time, was wiped several
+  // hundred times a frame and only the last tile's paint was left).
+  if (proxy::d3d::paintedNative(target) || partial)
     return;
   Pass pass;
   auto &info = pass.info;
@@ -969,6 +1135,10 @@ void recordClear(const void *target, uint32_t argb) {
   info.clearColor[3] = (argb >> 24) / 255.f;
   g_clearColor[target] = argb;
   g_passes.push_back(std::move(pass));
+  // A depth pass's target: the pass follows its clear (g_depthTargets).
+  if (auto depth = g_depthTargets.find(target); depth != g_depthTargets.end() && depthShaders() &&
+                                                depthPass(target, depth->second))
+    ++g_depthAtClear;
 }
 
 void submit(FILE *dump) {
@@ -993,8 +1163,21 @@ void submit(FILE *dump) {
   g_dump = dump;
   // A frame the runtime did not replay (loading) dropped its passes: what
   // they wrote (a clear of a target made once at startup) has to be redone.
+  // (A runtime that keeps an unreplayed list's passes into host targets,
+  // REMIXAPI_HOST_PASS_KEPT_EXT, loses nothing. Nor can this tell a list not
+  // replayed yet from one that never will be: with presentation at its own
+  // pace the count was often still 0, and the clears this puts before the
+  // next draws wiped what the targets held for a frame: an addon's paint
+  // flickered out, a water simulation started over.)
+  static const bool kept = [] {
+    remixapi_HostPassStatisticsEXT runtime = {};
+    runtime.structSize = sizeof(runtime);
+    return g_statistics && g_statistics(&runtime) == REMIXAPI_ERROR_CODE_SUCCESS &&
+           runtime.structSize >= offsetof(remixapi_HostPassStatisticsEXT, passFlags) + sizeof(runtime.passFlags) &&
+           (runtime.passFlags & REMIXAPI_HOST_PASS_KEPT_EXT) != 0;
+  }();
   bool &sentLast = g_sentLast;
-  if (sentLast && g_statistics) {
+  if (sentLast && g_statistics && !kept) {
     remixapi_HostPassStatisticsEXT ran = {};
     ran.structSize = sizeof(ran);
     if (g_statistics(&ran) == REMIXAPI_ERROR_CODE_SUCCESS && ran.passes == 0) {
@@ -1065,11 +1248,16 @@ void submit(FILE *dump) {
       } else {
         // From the scene's own depth buffer where the runtime gives its
         // terms (it writes them over the two zeros): the frame's resolution.
-        const float terms[4] = {pass.projection[0], pass.projection[1] / pass.depthScale, 0, 0};
+        // OPENREMIX_PROXY_HOST_DEPTH_CORNER=0: the pixel's own depth, not its corner's.
+        static const float corner = [] {
+          char v[8] = {};
+          return GetEnvironmentVariableA("OPENREMIX_PROXY_HOST_DEPTH_CORNER", v, sizeof(v)) && v[0] == '0' ? 0.f : 1.f;
+        }();
+        const float terms[6] = {pass.projection[0], pass.projection[1] / pass.depthScale, corner, 0, 0, 0};
         const bool scene = g_sceneDepth && g_sceneDepthFragment;
         usedSceneDepth |= scene;
         ++(scene ? g_sceneDepthFills : g_viewDepthFills);
-        Pass fillPass = scene ? fullScreen(g_sceneDepthFragment, terms, "(frame depth, scene)", 4,
+        Pass fillPass = scene ? fullScreen(g_sceneDepthFragment, terms, "(frame depth, scene)", 6,
                                            REMIXAPI_HOST_TARGET_SCENE_DEPTH_EXT)
                               : fullScreen(g_frameDepthFragment, terms, "(frame depth)");
         fillPass.info.target = REMIXAPI_HOST_TARGET_FRAME_DEPTH_EXT;
@@ -1167,7 +1355,7 @@ void submit(FILE *dump) {
       else
         fprintf(dump, "host clear %llx\n", (unsigned long long)info.target);
     }
-    push(info, pass.always);
+    push(info, pass.always, pass.srgbWrite ? REMIXAPI_HOST_PASS_SRGB_WRITE_EXT : 0u);
   }
   remixapi_HostPassListEXT submission = {};
   submission.sType = REMIXAPI_STRUCT_TYPE_HOST_PASS_LIST_EXT;
@@ -1206,6 +1394,14 @@ void dumpStatistics(FILE *out) {
           g_enabled ? "on" : available() ? "off: Pass-through game shaders setting" : "unavailable", g_stats.draws,
           g_stats.depth, g_stats.copies, g_stats.clears, g_stats.pruned, g_stats.uploads, g_stats.dropped, g_stats.enginePost, g_stats.compiled, g_stats.failed, g_stats.noShader, g_stats.plainTexture, g_stats.noData,
           g_stats.badPrimitive, g_stats.always, g_stats.alwaysRefused, g_stats.alwaysTarget);
+  fprintf(out, "   painted render targets' contents sent from D3D: %u (failed %u) | cube or volume samplers with a 2D "
+               "texture bound, read as nothing: %u\n",
+          g_paintedUploads, g_paintedSkipped, g_samplerMismatch);
+  g_paintedUploads = g_paintedSkipped = g_samplerMismatch = 0;
+  fprintf(out, "   engine depth passes replaced by the runtime's view depth (%s): %u at the target's clear, of %zu targets\n",
+          g_opaqueDepth ? "opaque surfaces; OPENREMIX_PROXY_HOST_DEPTH_SHEETS" : "front sheets", g_depthAtClear,
+          g_depthTargets.size());
+  g_depthAtClear = 0;
   fprintf(out, "   frame depth fills: %u from the scene's depth buffer (frame resolution%s), %u from the view depth "
                "(render resolution; OPENREMIX_PROXY_HOST_SCENE_DEPTH)\n",
           g_sceneDepthFills, g_sceneDepth ? "" : "; now off", g_viewDepthFills);

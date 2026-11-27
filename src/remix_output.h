@@ -77,6 +77,7 @@ struct Draw {
   bool mainTarget = false;                     // render target 0 is the back buffer
   uint32_t colorWrite = 0xf;                   // D3DRS_COLORWRITEENABLE
   bool blend = false;                          // D3DRS_ALPHABLENDENABLE
+  bool srgbWrite = false;                      // D3DRS_SRGBWRITEENABLE
   uint32_t srcBlend = D3DBLEND_ONE, dstBlend = D3DBLEND_ZERO;
   uint32_t blendOp = D3DBLENDOP_ADD;
   bool separateAlpha = false;                  // D3DRS_SEPARATEALPHABLENDENABLE

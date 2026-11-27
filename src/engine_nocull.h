@@ -21,6 +21,17 @@ namespace proxy::engine_nocull {
 // IVRenderView. False when disabled.
 bool install(void *materials, void *renderView);
 
+// Whether the calling thread's render context draws into a render-target
+// texture that is not one of the engine's own (theirs are named _rt_...): a
+// target an addon made (GetRenderTargetEx) and renders a view into
+// (render.RenderView: a phone's camera, a picture taken with render.Capture).
+// Such a view is rasterized by D3D as the game draws it (d3d::noteNativeView):
+// what reads the target wants its pixels. 1: the view's own target is the
+// addon's. 2: an engine target pushed inside such a view (its water
+// refraction, its resolved depth), which that view samples. 0: neither.
+// Main thread, at a view's world lists.
+int addonTargetView();
+
 void dumpStatistics(FILE *out);
 
 } // namespace proxy::engine_nocull

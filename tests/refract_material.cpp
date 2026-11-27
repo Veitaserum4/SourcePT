@@ -89,6 +89,15 @@ int main() {
     require(!describe(values, proxies, result, reason) && !reason.empty(), "Malformed rates fail closed");
     require(result.scroll == saved.scroll, "Failure cannot publish a partially parsed description");
   }
+  // An AnimatedTexture on the tint itself (models/shadertest/shader1): taken,
+  // marked, and no animation of the normal.
+  proxies = {{"animatedtexture", ""},
+             {"animatedtexture.animatedtexturevar", "$REFRACTTINTTEXTURE"},
+             {"animatedtexture.animatedtextureframenumvar", "$bumpframe"},
+             {"animatedtexture.animatedtextureframerate", "19"}};
+  require(describe(values, proxies, result, reason) && result.tintAnimated && result.animatedTexture.empty() &&
+          result.framesPerSecond == 0 && result.tintFramesPerSecond == 19,
+          "A tint's own animation is accepted, with its rate, apart from the normal's");
   proxies.clear();
   values["$refracttint"] = "{128 255 0}";
   require(describe(values, proxies, result, reason) && result.tint[0] == 128.f / 255,

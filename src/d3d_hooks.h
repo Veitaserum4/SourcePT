@@ -32,6 +32,34 @@ const void *boundTargetTexture();
 // addon's 2D vignette): its 2D draws are rasterized by D3D and its contents
 // read back (remix::onTargetPixels) while it stays wanted.
 void requestTargetContents(const void *texture);
+// Views an addon renders into a render target of its own (render.RenderView
+// into a GetRenderTargetEx texture: a phone's camera feed, a photo read with
+// render.Capture) are rasterized by D3D as the game draws them: what reads
+// the target (2D draws composing a screen, a capture) wants its pixels, which
+// the runtime does not make. noteNativeView: such a view starts on the bound
+// render-target texture (the engine's "native_view" marker); `nested`: on a
+// target of the engine's pushed inside such a view (its water refraction),
+// rasterized while it stays bound. nativeTarget: draws into that texture are
+// rasterized; false once the scene samples the texture itself (a monitor:
+// the runtime traces what its camera sees, a screen camera).
+// noteSceneSample: the scene does. Render thread.
+void noteNativeView(bool nested);
+// Painted render targets: a render-target texture (A8R8G8B8 or X8R8G8B8, up
+// to 2048 a side) that received only 2D draws sampling no render target,
+// clears and copies from such targets since its last whole clear. D3D
+// rasterizes those, so it holds what the game painted (an addon's paint map,
+// written a few texels at a time; a mask baked once at startup), whatever the
+// host-pass setting was at the time. paintedContents: it does, with a number
+// that changes with its contents. paintedNative: its passes are not replayed
+// by the runtime at all, its contents are taken from D3D instead
+// (readPainted, B8G8R8A8 rows): a target cleared a rectangle at a time (a
+// replayed clear is the whole target's) or drawn into more than a frame's
+// passes can carry. Render thread.
+bool paintedContents(const void *texture, uint32_t &version);
+bool paintedNative(const void *texture);
+bool readPainted(const void *texture, uint32_t &width, uint32_t &height, std::vector<uint8_t> &pixels);
+bool nativeTarget(const void *texture);
+void noteSceneSample(const void *texture);
 
 // A render-target texture's size and D3DFORMAT (false: not one).
 bool targetTexture(const void *texture, uint32_t &width, uint32_t &height, uint32_t &format);

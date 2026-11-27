@@ -466,6 +466,29 @@ struct TargetTexture {
 std::unordered_map<const void *, TargetTexture> g_targetTextures;
 const void *g_renderTargetTexture = nullptr;
 
+// Render-target textures an addon renders views into (noteNativeView) and
+// those the scene samples (noteSceneSample), by the frame of the last.
+std::unordered_map<const void *, uint64_t> g_nativeTargets, g_sceneSampled;
+// An engine target bound inside an addon's view (noteNativeView, nested): until it is unbound.
+const void *g_nativeBound = nullptr;
+constexpr uint64_t kNativeFrames = 600, kSceneSampleFrames = 120;
+std::atomic<uint32_t> g_nativeDraws{0}, g_nativeViews{0};
+
+// Painted render targets (d3d_hooks.h), by texture.
+struct Painted {
+  bool valid = true;    // D3D holds everything drawn into it since its last whole clear
+  bool native = false;  // taken from D3D rather than replayed; kept once set
+  uint32_t version = 1; // of its contents
+  uint32_t ops = 0;     // draws, clears and copies in frame opsFrame
+  uint64_t opsFrame = 0;
+};
+std::unordered_map<const void *, Painted> g_painted;
+constexpr uint32_t kPaintedOps = 64, kPaintedSide = 2048;
+std::atomic<uint32_t> g_paintedDraws{0};
+Painted *paintedTarget(const void *texture);
+void paintedOp(Painted &painted, bool partial);
+bool paintedDraw();
+
 // Render-target textures the scene samples (requestTargetContents). D3D
 // rasterizes nothing else: their 2D draws are let through, and when the
 // target is left its image is read back, reduced to at most kReadSize a side
@@ -544,6 +567,9 @@ ULONG STDMETHODCALLTYPE textureRelease(IUnknown *self) {
       targetread::g_live.erase(live);
     }
     g_targetTextures.erase(self);
+    g_nativeTargets.erase(self);
+    g_sceneSampled.erase(self);
+    g_painted.erase(self);
     if (g_renderTargetTexture == self)
       g_renderTargetTexture = nullptr;
   }
@@ -1268,6 +1294,7 @@ HRESULT STDMETHODCALLTYPE setRenderTarget(IDirect3DDevice9 *dev, DWORD index, ID
     if (g_renderTargetTexture && surface != g_renderTarget0)
       targetread::leave(dev, g_renderTarget0);
     g_renderTarget0 = surface;
+    g_nativeBound = nullptr;
     // The render-target texture this surface belongs to, if any.
     g_renderTargetTexture = nullptr;
     IDirect3DTexture9 *container = nullptr;
@@ -1515,8 +1542,19 @@ bool copySurface(IDirect3DSurface9 *surface, const void *&texture) {
 HRESULT STDMETHODCALLTYPE stretchRect(IDirect3DDevice9 *dev, IDirect3DSurface9 *src, const RECT *srcRect,
                                       IDirect3DSurface9 *dst, const RECT *dstRect, D3DTEXTUREFILTERTYPE filter) {
   const void *from = nullptr, *to = nullptr;
-  if (copySurface(src, from) && copySurface(dst, to) && from != to)
+  if (copySurface(src, from) && copySurface(dst, to) && from != to) {
+    // Into a painted target: from another one it stays known, else not.
+    if (Painted *painted = to ? paintedTarget(to) : nullptr) {
+      const auto source = from ? g_painted.find(from) : g_painted.end();
+      if (source == g_painted.end() || !source->second.valid)
+        painted->valid = false;
+      else if (painted->valid || (!srcRect && !dstRect)) {
+        painted->valid = true;
+        paintedOp(*painted, false);
+      }
+    }
     hostpass::recordCopy(from, srcRect, to, dstRect, filter != D3DTEXF_POINT && filter != D3DTEXF_NONE);
+  }
   return g_stretchRect(dev, src, srcRect, dst, dstRect, filter);
 }
 
@@ -1535,6 +1573,9 @@ HRESULT STDMETHODCALLTYPE setIndices(IDirect3DDevice9 *dev, IDirect3DIndexBuffer
 
 HRESULT STDMETHODCALLTYPE drawPrimitive(IDirect3DDevice9 *dev, D3DPRIMITIVETYPE type, UINT start, UINT count) {
   ++g_stats.dp;
+  // Rasterized as it is; a painted target's contents change with it.
+  if (g_renderTargetTexture)
+    paintedDraw();
   return g_drawPrimitive(dev, type, start, count);
 }
 
@@ -1701,10 +1742,101 @@ HRESULT STDMETHODCALLTYPE queryIssue(IDirect3DQuery9 *query, DWORD flags) {
 // for a query of the skybox view were gone, and never redrawn, by the time
 // the main view tested its glows and the sun against them. The next query on
 // this target draws them again, with that view's matrices.
+// The sampler registers a pixel shader declares (dcl_2d s0...), a bit each;
+// every one where it cannot be told.
+uint32_t pixelSamplers(const void *shader) {
+  static std::unordered_map<const void *, uint32_t> known;
+  if (!shader)
+    return 0xffff;
+  if (auto it = known.find(shader); it != known.end())
+    return it->second;
+  uint32_t mask = 0xffff;
+  if (const auto code = shaderCode(shader); code && code->size() > 1 && (((*code)[0] >> 8) & 0xff) >= 2) {
+    mask = 0;
+    const auto &words = *code;
+    for (size_t i = 1; i < words.size();) {
+      const uint32_t token = words[i], op = token & 0xffff;
+      if (op == 0xffff)
+        break;
+      if (op == 0xfffe) { // a comment: its length in words
+        i += 1 + ((token >> 16) & 0x7fff);
+        continue;
+      }
+      const uint32_t length = (token >> 24) & 0xf;
+      if (op == 0x1f && length >= 2 && i + 2 < words.size()) { // dcl: usage, register
+        const uint32_t reg = words[i + 2], type = ((reg >> 28) & 7) | ((reg >> 8) & 0x18);
+        if (type == 10 && (reg & 0x7ff) < 16)
+          mask |= 1u << (reg & 0x7ff);
+      }
+      i += 1 + length;
+    }
+  }
+  if (known.size() < 4096)
+    known.emplace(shader, mask);
+  return mask;
+}
+
+Painted *paintedTarget(const void *texture) {
+  const auto target = texture ? g_targetTextures.find(texture) : g_targetTextures.end();
+  if (target == g_targetTextures.end() || target->second.width > kPaintedSide || target->second.height > kPaintedSide ||
+      (target->second.format != D3DFMT_A8R8G8B8 && target->second.format != D3DFMT_X8R8G8B8))
+    return nullptr;
+  if (g_painted.size() >= 512 && !g_painted.count(texture))
+    return nullptr;
+  return &g_painted[texture];
+}
+
+// One more draw, clear or copy that D3D made into a painted target.
+void paintedOp(Painted &painted, bool partial) {
+  ++painted.version;
+  if (painted.opsFrame != g_d3dFrame) {
+    painted.opsFrame = g_d3dFrame;
+    painted.ops = 0;
+  }
+  if (partial || ++painted.ops > kPaintedOps)
+    painted.native = true;
+}
+
+// The draw about to be made into the bound render-target texture: whether
+// D3D rasterizes it as a painted target's (a 2D draw sampling no render
+// target; any other leaves the target's contents unknown here).
+bool paintedDraw() {
+  Painted *painted = paintedTarget(g_renderTargetTexture);
+  if (!painted)
+    return false;
+  if (remix::drawIsPerspective() || (g_textureTargets & pixelSamplers(g_pixelShader)) != 0) {
+    painted->valid = false;
+    return false;
+  }
+  if (!painted->valid)
+    return false;
+  paintedOp(*painted, false);
+  return true;
+}
+
 HRESULT STDMETHODCALLTYPE clear(IDirect3DDevice9 *dev, DWORD count, const D3DRECT *rects, DWORD flags, D3DCOLOR color,
                                 float z, DWORD stencil) {
-  if ((flags & D3DCLEAR_TARGET) && count == 0 && g_renderTargetTexture)
-    hostpass::recordClear(g_renderTargetTexture, color);
+  if ((flags & D3DCLEAR_TARGET) && g_renderTargetTexture) {
+    // A clear is clipped by the viewport and, with the test on, the scissor
+    // rectangle: of part of the target then, as one of rectangles is.
+    bool partial = count != 0;
+    if (const auto target = g_targetTextures.find(g_renderTargetTexture); target != g_targetTextures.end()) {
+      const LONG width = LONG(target->second.width), height = LONG(target->second.height);
+      if (g_renderStates[D3DRS_SCISSORTESTENABLE] &&
+          (g_scissor.left > 0 || g_scissor.top > 0 || g_scissor.right < width || g_scissor.bottom < height))
+        partial = true;
+      if (g_viewport.Width && (g_viewport.X || g_viewport.Y || LONG(g_viewport.Width) < width ||
+                               LONG(g_viewport.Height) < height))
+        partial = true;
+    }
+    if (Painted *painted = paintedTarget(g_renderTargetTexture)) {
+      if (!partial)
+        painted->valid = true;
+      if (painted->valid)
+        paintedOp(*painted, partial);
+    }
+    hostpass::recordClear(g_renderTargetTexture, color, partial);
+  }
   if (flags & D3DCLEAR_ZBUFFER) {
     auto it = g_occludersDrawn.find(g_renderTarget0);
     if (it != g_occludersDrawn.end() && it->second == g_d3dFrame) {
@@ -1761,6 +1893,7 @@ bool captureDraw(D3DPRIMITIVETYPE type, INT baseVertex, UINT minIndex, UINT numV
     d.stageTextures[s] = g_textures[s];
   d.colorWrite = g_renderStates[D3DRS_COLORWRITEENABLE];
   d.blend = g_renderStates[D3DRS_ALPHABLENDENABLE] != 0;
+  d.srgbWrite = g_renderStates[D3DRS_SRGBWRITEENABLE] != 0;
   d.srcBlend = g_renderStates[D3DRS_SRCBLEND];
   d.dstBlend = g_renderStates[D3DRS_DESTBLEND];
   d.blendOp = g_renderStates[D3DRS_BLENDOP];
@@ -2318,6 +2451,8 @@ HRESULT STDMETHODCALLTYPE drawIndexedPrimitive(IDirect3DDevice9 *dev, D3DPRIMITI
   ++g_stats.dip;
   g_stats.dipPrims += primCount;
   if (remix::enabled()) {
+    // Before the draw is taken (hostpass's record asks paintedNative).
+    const bool painted = g_renderTargetTexture && paintedDraw();
     if (captureDraw(type, baseVertex, minIndex, numVertices, startIndex, primCount))
       skycap::capture(dev, type, baseVertex, minIndex, numVertices, startIndex, primCount);
     // Phase 2b: Remix presents the frame, so D3D9 no longer rasterizes it.
@@ -2326,6 +2461,15 @@ HRESULT STDMETHODCALLTYPE drawIndexedPrimitive(IDirect3DDevice9 *dev, D3DPRIMITI
       char v[8] = {};
       return GetEnvironmentVariableA("OPENREMIX_PROXY_D3D_DRAWS", v, sizeof(v)) && v[0] == '1';
     }();
+    if (!keep && g_renderTargetTexture && nativeTarget(g_renderTargetTexture)) {
+      ++g_nativeDraws;
+      return g_drawIndexedPrimitive(dev, type, baseVertex, minIndex, numVertices, startIndex, primCount);
+    }
+    if (!keep && painted) {
+      ++g_paintedDraws;
+      targetread::draw(dev); // its own accounting of the target; rasterized either way
+      return g_drawIndexedPrimitive(dev, type, baseVertex, minIndex, numVertices, startIndex, primCount);
+    }
     if (!keep && g_renderTargetTexture && targetread::draw(dev))
       return g_drawIndexedPrimitive(dev, type, baseVertex, minIndex, numVertices, startIndex, primCount);
     if (!keep) {
@@ -2368,6 +2512,8 @@ HRESULT STDMETHODCALLTYPE drawIndexedPrimitive(IDirect3DDevice9 *dev, D3DPRIMITI
 HRESULT STDMETHODCALLTYPE drawPrimitiveUP(IDirect3DDevice9 *dev, D3DPRIMITIVETYPE type, UINT count, const void *data,
                                           UINT stride) {
   ++g_stats.dpUP;
+  if (g_renderTargetTexture)
+    paintedDraw();
   return g_drawPrimitiveUP(dev, type, count, data, stride);
 }
 
@@ -2375,6 +2521,8 @@ HRESULT STDMETHODCALLTYPE drawIndexedPrimitiveUP(IDirect3DDevice9 *dev, D3DPRIMI
                                                  UINT numVertices, UINT primCount, const void *indices,
                                                  D3DFORMAT format, const void *vertices, UINT stride) {
   ++g_stats.dipUP;
+  if (g_renderTargetTexture)
+    paintedDraw();
   return g_drawIndexedPrimitiveUP(dev, type, minIndex, numVertices, primCount, indices, format, vertices, stride);
 }
 
@@ -2623,7 +2771,91 @@ std::shared_ptr<const std::vector<uint32_t>> shaderCode(const void *shader) {
   auto it = g_shaderCode.find(shader);
   return it == g_shaderCode.end() ? nullptr : it->second;
 }
-void requestTargetContents(const void *texture) { wantTargetContents(texture, false); }
+void requestTargetContents(const void *texture) {
+  noteSceneSample(texture);
+  wantTargetContents(texture, false);
+}
+bool paintedContents(const void *texture, uint32_t &version) {
+  const auto it = g_painted.find(texture);
+  if (it == g_painted.end() || !it->second.valid)
+    return false;
+  version = it->second.version;
+  return true;
+}
+bool paintedNative(const void *texture) {
+  const auto it = g_painted.find(texture);
+  // Every one whose contents are known: a replayed pass can be lost (the
+  // runtime replays the host's latest list, and a list it never drew before
+  // the next arrived is gone), which a target painted once never recovers
+  // from (a mask baked at startup). OPENREMIX_PROXY_PAINTED_REPLAY=1: only
+  // those that cannot be replayed (Painted::native).
+  static const bool replay = [] {
+    char v[8] = {};
+    return GetEnvironmentVariableA("OPENREMIX_PROXY_PAINTED_REPLAY", v, sizeof(v)) && v[0] == '1';
+  }();
+  return it != g_painted.end() && it->second.valid && (it->second.native || !replay);
+}
+bool readPainted(const void *texture, uint32_t &width, uint32_t &height, std::vector<uint8_t> &pixels) {
+  auto *object = const_cast<IDirect3DTexture9 *>(static_cast<const IDirect3DTexture9 *>(texture));
+  IDirect3DSurface9 *level = nullptr, *copy = nullptr;
+  IDirect3DDevice9 *device = nullptr;
+  D3DSURFACE_DESC desc = {};
+  bool read = false;
+  if (SUCCEEDED(object->GetSurfaceLevel(0, &level)) && level && SUCCEEDED(level->GetDesc(&desc)) &&
+      (desc.Format == D3DFMT_A8R8G8B8 || desc.Format == D3DFMT_X8R8G8B8) && SUCCEEDED(level->GetDevice(&device)) &&
+      device &&
+      SUCCEEDED(device->CreateOffscreenPlainSurface(desc.Width, desc.Height, desc.Format, D3DPOOL_SYSTEMMEM, &copy,
+                                                    nullptr)) &&
+      copy && SUCCEEDED(device->GetRenderTargetData(level, copy))) {
+    D3DLOCKED_RECT locked = {};
+    if (SUCCEEDED(copy->LockRect(&locked, nullptr, D3DLOCK_READONLY)) && locked.pBits) {
+      width = desc.Width;
+      height = desc.Height;
+      pixels.resize(size_t(width) * height * 4);
+      for (uint32_t y = 0; y < height; ++y)
+        std::memcpy(pixels.data() + size_t(y) * width * 4,
+                    static_cast<const uint8_t *>(locked.pBits) + size_t(y) * size_t(locked.Pitch), size_t(width) * 4);
+      if (desc.Format == D3DFMT_X8R8G8B8)
+        for (size_t i = 3; i < pixels.size(); i += 4)
+          pixels[i] = 255;
+      copy->UnlockRect();
+      read = true;
+    }
+  }
+  if (copy)
+    copy->Release();
+  if (device)
+    device->Release();
+  if (level)
+    level->Release();
+  return read;
+}
+void noteNativeView(bool nested) {
+  if (!g_renderTargetTexture || !g_targetTextures.count(g_renderTargetTexture))
+    return;
+  if (nested) {
+    g_nativeBound = g_renderTargetTexture;
+    ++g_nativeViews;
+    return;
+  }
+  if (g_nativeTargets.size() >= 64 && !g_nativeTargets.count(g_renderTargetTexture))
+    return;
+  g_nativeTargets[g_renderTargetTexture] = g_d3dFrame;
+  ++g_nativeViews;
+}
+bool nativeTarget(const void *texture) {
+  if (texture && texture == g_nativeBound)
+    return true;
+  const auto it = g_nativeTargets.find(texture);
+  if (it == g_nativeTargets.end() || g_d3dFrame - it->second > kNativeFrames)
+    return false;
+  const auto sampled = g_sceneSampled.find(texture);
+  return sampled == g_sceneSampled.end() || g_d3dFrame - sampled->second > kSceneSampleFrames;
+}
+void noteSceneSample(const void *texture) {
+  if (g_targetTextures.count(texture))
+    g_sceneSampled[texture] = g_d3dFrame;
+}
 uint32_t volumeVersion(const void *texture) {
   std::lock_guard<std::mutex> lock(g_volumeMutex);
   const auto it = g_volumeCopies.find(texture);
@@ -2687,6 +2919,19 @@ void dumpStatistics(FILE *out) {
             targetread::g_superseded.exchange(0), targetread::g_issueUs.exchange(0) / (issues ? issues : 1) / 1000.0,
             targetread::g_collectUs.exchange(0) / (reads ? reads : 1) / 1000.0, targetread::g_failures.exchange(0));
   }
+  {
+    size_t valid = 0, native = 0;
+    for (const auto &[texture, painted] : g_painted) {
+      valid += painted.valid;
+      native += painted.valid && painted.native;
+    }
+    fprintf(out, "   painted render targets (2D draws only, rasterized by D3D): %zu, %zu with contents known (taken from D3D), %zu that "
+                 "could not be replayed (cleared in parts, or many draws a frame); draws %.1f per frame\n",
+            g_painted.size(), valid, native, g_paintedDraws.exchange(0) / f);
+  }
+  fprintf(out, "   addon render-target views rasterized by D3D (render.RenderView into a target not named _rt_...): "
+               "%.2f views and %.1f draws per frame, %zu targets\n",
+          g_nativeViews.exchange(0) / f, g_nativeDraws.exchange(0) / f, g_nativeTargets.size());
   fprintf(out, "   resource classes hooked (native D3D9 has several per interface, DXVK one): vertex buffers %u, index "
                "buffers %u, textures %u, texture surfaces %u, occlusion queries %u\n",
           g_vbClasses.classes(), g_ibClasses.classes(), g_textureClasses.classes(), g_surfaceClasses.classes(),

@@ -40,7 +40,8 @@ bool recordDepth(const proxy::remix::Draw &d);
 // A StretchRect between the back buffer (nullptr) and render-target textures.
 void recordCopy(const void *source, const RECT *sourceRect, const void *target, const RECT *targetRect, bool linear);
 // A Clear of a render-target texture's colour.
-void recordClear(const void *target, uint32_t argb);
+// `partial`: of part of it only (rectangles, a scissor rectangle, a viewport).
+void recordClear(const void *target, uint32_t argb, bool partial);
 // Hands the frame's passes to the runtime, before Present; `dump` (the flat
 // draw dump, when active) receives a description of each.
 void submit(FILE *dump);

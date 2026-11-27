@@ -31,6 +31,7 @@ void dumpStatistics(FILE *) {}
 
 namespace proxy::engine_nocull {
 bool install(void *, void *) { return false; }
+int addonTargetView() { return 0; }
 void dumpStatistics(FILE *) {}
 } // namespace proxy::engine_nocull
 

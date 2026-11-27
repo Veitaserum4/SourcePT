@@ -195,6 +195,13 @@ std::string materialName(uint64_t textureHash);
 // material system's name; null for other materials, before a map is read or
 // with OPENREMIX_PROXY_MIRRORS=0. Render thread.
 remixapi_MaterialHandle mirrorMaterial(const char *materialName);
+// The path-traced glass for a Refract material (the sheet the map's own
+// Refract brushes get: its normal map, tint and scroll), by the material
+// system's name, for a draw of the engine's with that material (a model's:
+// models/shadertest/shader3, which the material tool puts on any prop). Null
+// for other materials, one the importer refuses, and before a map is read.
+// Render thread.
+remixapi_MaterialHandle refractMaterial(const char *materialName);
 // Whether a material (as the material system names it) is a water surface's
 // $bottommaterial by its VMT: "$abovewater" "0", the surface as seen from
 // below. (The engine keeps no such parameter on a LightmappedGeneric one, so

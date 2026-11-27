@@ -126,7 +126,7 @@ struct Stats {
   // eye draws, those told by their vertex shader (no material name: L4D2).
   std::atomic<uint32_t> eyes{0}, eyeIrises{0}, eyeRefracts{0}, eyesByShader{0};
   // Rope draws (the Cable shader): with their base texture found by name, and without.
-  std::atomic<uint32_t> cableDraws{0}, cableNoBase{0}, mirrorDraws{0};
+  std::atomic<uint32_t> cableDraws{0}, cableNoBase{0}, mirrorDraws{0}, refractGlassDraws{0};
   // Rope draws left out: the engine's solid pass under the rope (cableBackPass).
   std::atomic<uint32_t> cableBack{0};
   // ParticleSphere draws: coloured by their vertices, not their normal map.
@@ -1009,8 +1009,10 @@ std::vector<remixapi_ScreenCameraEXT> screenCameras() {
 }
 
 remixapi_MaterialHandle materialFor(const void *texture, float skyBrightness = 0, bool nearest = false) {
-  if (const int slot = screenSlot(texture); slot >= 0)
+  if (const int slot = screenSlot(texture); slot >= 0) {
+    d3d::noteSceneSample(texture); // stays a screen camera's (d3d::nativeTarget)
     return screenMaterial(slot);
+  }
   std::lock_guard<std::recursive_mutex> lock(g_textureLock);
 #if defined(PROXY_GAME_EZ2)
   auto t = findOrRealizeTexture(texture);
@@ -7490,9 +7492,21 @@ void onDraw(const Draw &d) {
     inst.material = mirror;
     ++g_stats.mirrorDraws;
   }
+  // A Refract material on the engine's own geometry (a model's:
+  // models/shadertest/shader3, which Garry's Mod's material tool puts on any
+  // prop): the shader refracts a copy of the frame and leaves sampler 0
+  // unused, so the draw had no texture and came out white. The path-traced
+  // glass the map's Refract brushes get instead (bsp::refractMaterial).
+  const remixapi_MaterialHandle glass = !mirror && bound.known && nameStarts(bound.shader, "refract")
+                                            ? bsp::refractMaterial(engine_materials::currentName())
+                                            : nullptr;
+  if (glass) {
+    inst.material = glass;
+    ++g_stats.refractGlassDraws;
+  }
   if (!d.texture0 && shading.mode != engine_materials::Shading::Lit)
     ++g_stats.emissiveNoTexture;
-  if (d.texture0Target && screenSlot(d.texture0) < 0 && !mirror)
+  if (d.texture0Target && screenSlot(d.texture0) < 0 && !mirror && !glass)
     d3d::requestTargetContents(d.texture0);
   inst.blend = blendState(d);
   // The modulation colour: the entity's render colour and alpha (a tinted
@@ -10961,8 +10975,10 @@ void dumpStatistics(FILE *out) {
           g_stats.particleSphere.exchange(0) / f);
   fprintf(out, "   cable (rope) back passes left out per frame: %.1f\n", g_stats.cableBack.exchange(0) / f);
   fprintf(out, "   cable (rope) draws per frame: base texture by name %.1f, not resolved (untextured) %.1f | reflective "
-               "glass drawn as mirrors %.1f (OPENREMIX_PROXY_MIRRORS)\n",
-          g_stats.cableDraws.exchange(0) / f, g_stats.cableNoBase.exchange(0) / f, g_stats.mirrorDraws.exchange(0) / f);
+               "glass drawn as mirrors %.1f (OPENREMIX_PROXY_MIRRORS) | Refract materials on models drawn as "
+               "path-traced glass %.1f\n",
+          g_stats.cableDraws.exchange(0) / f, g_stats.cableNoBase.exchange(0) / f, g_stats.mirrorDraws.exchange(0) / f,
+          g_stats.refractGlassDraws.exchange(0) / f);
   fprintf(out, "   wireframe draws (D3DFILL_WIREFRAME, raster-only lines) per frame: %.1f\n",
           g_stats.wireframeDraws.exchange(0) / f);
   fprintf(out, "   flexed draws per frame (faces with flex deltas this frame): %.1f, meshes refreshed in place %.1f (%zu flex meshes live) | flex stream bound with scale 0: %.1f, with cFlexScale not named by the shader (c%u assumed): %.1f\n",
@@ -11296,7 +11312,14 @@ bool onMarker(const char *text) {
           // self-illuminated brush that lights the map) came into the scene a
           // second time, reflection-only, and lit it: the map brighter
           // whenever water came into view (gm_excess_construct_13).
-          if (mirroredView(w.view, g_lastCamera.view))
+          // Nor a view D3D rasterizes into an addon's own target (a phone's
+          // camera feed, composed into its screen by 2D draws): no surface
+          // shows the camera, and what only it saw came and went in the scene
+          // with every update of the feed (the player's own body: the world
+          // flickered while GPhone's camera was open).
+          if (d3d::nativeTarget(target))
+            ;
+          else if (mirroredView(w.view, g_lastCamera.view))
             ++g_mirroredViews;
           else if (!samePlacement(w.view, g_lastCamera.view))
             noteScreenView(target, w.view, w.projection);
@@ -11305,6 +11328,8 @@ bool onMarker(const char *text) {
     }
     depth(g_worldLists, v);
   }
+  else if (const char *v = argument("native_view"))
+    d3d::noteNativeView(std::atoi(v) == 2);
   else if (const char *v = argument("overlays"))
     depth(g_overlays, v);
   else if (const char *v = argument("static_props"))
