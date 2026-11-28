@@ -377,7 +377,7 @@ const Shader *shaderFor(const void *object) {
     ::dxvk::DxsoReader reader(reinterpret_cast<const char *>(code->data()));
     ::dxvk::DxsoModule module(reader);
     ::dxvk::DxsoModuleInfo info = {};
-#if defined(PROXY_GAME_EZ2)
+#if defined(PROXY_GAME_SDK2013SP_X32)
     // DxsoOptions' constructor leaves its members unset: whatever the stack held
     // (forceSamplerTypeSpecConstants among them) made a shader declare one sampler
     // type and sample another, which the driver could not run.
@@ -563,7 +563,7 @@ bool enginePost(const char *name) {
   static const bool keep = [] {
     char value[8] = {};
     const bool set = GetEnvironmentVariableA("OPENREMIX_PROXY_ENGINE_POST", value, sizeof(value)) != 0;
-#if defined(PROXY_GAME_EZ2)
+#if defined(PROXY_GAME_SDK2013SP_X32)
     return !set || value[0] != '0';
 #else
     return set && value[0] == '1';

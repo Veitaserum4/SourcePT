@@ -1,12 +1,15 @@
 project('gmodrtx', ['cpp', 'c'], version: '0.1.0',
         default_options: ['cpp_std=c++17', 'warning_level=2', 'buildtype=release', 'b_ndebug=if-release'])
 
-# One tree, six games, chosen at configure time (-Dgame=, default by the
-# cross file): Garry's Mod x64 or Team Fortress 2 x64
-# (cross/x86_64-w64-mingw32.txt, -Dgame=tf2), Left 4 Dead 2 x86, Half-Life 2
-# RTX x86 (-Dgame=hl2rtx), Entropy: Zero 2 x86 (-Dgame=ez2) or Portal 2 x86
-# (-Dgame=portal2) (cross/i686-w64-mingw32.txt). src/game.h holds what
-# differs.
+# One tree, several engines, chosen at configure time (-Dgame=, default by the
+# cross file): Garry's Mod x64 or Source SDK 2013 Multiplayer x64
+# (-Dgame=sdk2013mp-x64: Source SDK Base 2013 Multiplayer, Team Fortress 2)
+# (cross/x86_64-w64-mingw32.txt), Left 4 Dead 2 x86, Half-Life 2 RTX x86
+# (-Dgame=hl2rtx), Source SDK 2013 Singleplayer x86 (-Dgame=sdk2013sp-x32: Source
+# SDK Base 2013 Singleplayer, Entropy : Zero 2), Source SDK 2013 Multiplayer x86
+# (-Dgame=sdk2013mp-x32: Source SDK Base 2013 Multiplayer's 32-bit binaries),
+# Portal 2 x86 (-Dgame=portal2) or Fistful of Frags x86 (-Dgame=fof)
+# (cross/i686-w64-mingw32.txt). src/game.h holds what differs.
 game = get_option('game')
 cpu = host_machine.cpu_family()
 if game == 'auto'
@@ -15,8 +18,8 @@ endif
 if game == 'gmod' and cpu != 'x86_64'
   error('the Garry\'s Mod proxy is a 64-bit DLL: configure with cross/x86_64-w64-mingw32.txt')
 endif
-if game == 'tf2' and cpu != 'x86_64'
-  error('the Team Fortress 2 proxy is a 64-bit DLL (tf_win64.exe): configure with cross/x86_64-w64-mingw32.txt')
+if game == 'sdk2013mp-x64' and cpu != 'x86_64'
+  error('the Source SDK 2013 Multiplayer proxy is a 64-bit DLL (hl2_win64.exe, tf_win64.exe): configure with cross/x86_64-w64-mingw32.txt')
 endif
 if game == 'l4d2' and cpu != 'x86'
   error('the Left 4 Dead 2 proxy is a 32-bit DLL: configure with cross/i686-w64-mingw32.txt')
@@ -24,8 +27,11 @@ endif
 if game == 'hl2rtx' and cpu != 'x86'
   error('the Half-Life 2 RTX proxy is a 32-bit DLL: configure with cross/i686-w64-mingw32.txt')
 endif
-if game == 'ez2' and cpu != 'x86'
-  error('the Entropy: Zero 2 proxy is a 32-bit DLL: configure with cross/i686-w64-mingw32.txt')
+if game == 'sdk2013mp-x32' and cpu != 'x86'
+  error('the Source SDK 2013 Multiplayer x86 proxy is a 32-bit DLL (hl2.exe): configure with cross/i686-w64-mingw32.txt')
+endif
+if game == 'sdk2013sp-x32' and cpu != 'x86'
+  error('the Source SDK 2013 Singleplayer proxy is a 32-bit DLL: configure with cross/i686-w64-mingw32.txt')
 endif
 if game == 'portal2' and cpu != 'x86'
   error('the Portal 2 proxy is a 32-bit DLL: configure with cross/i686-w64-mingw32.txt')
@@ -80,11 +86,12 @@ if game == 'gmod'
               'src/engine_shadows.cpp', 'src/engine_nocull.cpp', 'src/engine_mirrors.cpp',
               'src/workshop_content.cpp']
   def_file = 'shaderapidx9.def'
-elif game == 'tf2'
-  # Team Fortress 2 x64: OpenRemix in process and GMod's interface-based engine
-  # hooks and panel; GMod's build-specific engine patches off (their entry
-  # points as no-ops); the module helpers for the classes it finds by RTTI.
-  cpp_args += '-DPROXY_GAME_TF2'
+elif game == 'sdk2013mp-x64'
+  # Source SDK 2013 Multiplayer x64 (Source SDK Base 2013 Multiplayer, Team
+  # Fortress 2): OpenRemix in process and GMod's interface-based engine hooks
+  # and panel; GMod's build-specific engine patches off (their entry points as
+  # no-ops); the module helpers for the classes it finds by RTTI.
+  cpp_args += '-DPROXY_GAME_SDK2013MP_X64'
   sources += ['src/engine_hooks.cpp', 'src/remix_ui.cpp', 'src/gmod_only_stubs.cpp', 'src/pe_module.cpp']
   def_file = 'shaderapidx9.def'
 else
@@ -114,10 +121,17 @@ else
     cpp_args += '-DPROXY_GAME_HL2RTX'
     sources += ['src/hl2rtx_engine.cpp']
     def_file = 'shaderapidx9_hl2rtx.def'
-  elif game == 'ez2'
-    # Entropy : Zero 2 (src/ez2_engine.cpp).
-    cpp_args += '-DPROXY_GAME_EZ2'
-    sources += ['src/ez2_engine.cpp']
+  elif game == 'sdk2013sp-x32'
+    # Source SDK 2013 Singleplayer (Source SDK Base 2013 Singleplayer, Entropy :
+    # Zero 2; src/sdk2013_x32_engine.cpp).
+    cpp_args += '-DPROXY_GAME_SDK2013SP_X32'
+    sources += ['src/sdk2013_x32_engine.cpp']
+    def_file = 'shaderapidx9_hl2rtx.def'
+  elif game == 'sdk2013mp-x32'
+    # Source SDK 2013 Multiplayer x86 (Source SDK Base 2013 Multiplayer's 32-bit
+    # binaries; src/sdk2013_x32_engine.cpp).
+    cpp_args += '-DPROXY_GAME_SDK2013MP_X32'
+    sources += ['src/sdk2013_x32_engine.cpp']
     def_file = 'shaderapidx9_hl2rtx.def'
   elif game == 'fof'
     # Fistful of Frags (src/fof_engine.cpp).

@@ -1,4 +1,6 @@
-// IShaderAPIDX8 (ShaderApi030) slot names for Team Fortress 2 x64
+// IShaderAPIDX8 (ShaderApi030) slot names for Source SDK 2013 Multiplayer x64,
+// read in Team Fortress 2's (Source SDK Base 2013 Multiplayer's has the same
+// 294 slots)
 // (bin/x64/shaderapidx9.dll of Nov 2026; 294 slots). For the statistics only.
 // CShaderAPIDx8's IShaderAPIDX8 subobject (+0x388, the object
 // CreateInterface("ShaderApi030") hands out), vtable RVA 0x7cce8, aligned

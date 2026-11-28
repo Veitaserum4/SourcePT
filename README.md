@@ -17,8 +17,14 @@ Multiplayer works out of the box since everything lives in the wrapper.
 
 ### Games the wrapper works with
 * Garry's Mod **(CI only builds for this one)**
-* Team Fortress 2
-* Entropy: Zero 2
+* Source SDK 2013 Multiplayer (64-bit)
+  * Source SDK Base 2013 Multiplayer and its mods (`hl2_win64.exe`)
+  * Team Fortress 2 (`tf_win64.exe`)
+* Source SDK 2013 Multiplayer (32-bit)
+  * Source SDK Base 2013 Multiplayer and its mods (`hl2.exe`)
+* Source SDK 2013 Singleplayer (32-bit)
+  * Source SDK Base 2013 Singleplayer (`upcoming` branch) and its mods
+  * Entropy: Zero 2
 * Left 4 Dead 2
 * Half-Life 2 RTX
 * Portal with RTX

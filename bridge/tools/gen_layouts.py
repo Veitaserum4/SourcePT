@@ -22,6 +22,7 @@ HEADERS = ('remix_c.h', 'remix_native_ext.h')
 # Pointer fields that do not follow the `X_values` / `X_count` convention.
 # (struct, field) -> (kind, size field or element-count field)
 ARRAYS = {
+    ('remixapi_MaterialReplacementKeysEXT', 'keys'): 'count',
     ('remixapi_UIDrawList', 'pVertices'): 'vertexCount',
     ('remixapi_UIDrawList', 'pIndices'): 'indexCount',
     ('remixapi_UIDrawList', 'pCommands'): 'commandCount',
@@ -53,6 +54,11 @@ BLOBS = {
 OPTIONAL_PREFIX = {'remixapi_LightInfoUSDEXT'}
 # Pointers the bridge cannot carry across processes; they arrive as null.
 UNSUPPORTED = {
+    # remixapi_UpdateMeshVerticesEXT is not exported by the bridge (its arrays
+    # are vertexCount * 3 and * 2 floats long).
+    ('remixapi_MeshVerticesEXT', 'positions'),
+    ('remixapi_MeshVerticesEXT', 'normals'),
+    ('remixapi_MeshVerticesEXT', 'texcoords'),
     # Carried by its own op (Op::SetVisibilityPartition, inline arrays).
     ('remixapi_VisibilityPartitionEXT', 'planes'),
     ('remixapi_VisibilityPartitionEXT', 'children'),
@@ -128,6 +134,8 @@ def snake(name):
 
 
 STYPE_ALIASES = {
+    'remixapi_MaterialInfoViewEffectsEXT': 'REMIXAPI_STRUCT_TYPE_MATERIAL_VIEW_EFFECTS_EXT',
+    'remixapi_LightInfoBakingEXT': 'REMIXAPI_STRUCT_TYPE_LIGHT_BAKING_EXT',
     'remixapi_LightInfoSphereEXT': 'REMIXAPI_STRUCT_TYPE_LIGHT_INFO_SPHERE_EXT',
     'remixapi_UIDrawList': 'REMIXAPI_STRUCT_TYPE_UI_DRAW_LIST',
     'remixapi_LightInfoUSDEXT': 'REMIXAPI_STRUCT_TYPE_LIGHT_INFO_USD_EXT',

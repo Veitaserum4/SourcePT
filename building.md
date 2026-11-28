@@ -1,14 +1,15 @@
 # Building
 
-| Game | `GAME` | Arch | Install directory |
-| --- | --- | --- | --- |
-| Garry's Mod | `gmod` | x64 | `bin/win64` |
-| Team Fortress 2 | `tf2` | x64 | `bin/x64` |
-| Left 4 Dead 2 | `l4d2` | x86 | `bin` |
-| Half-Life 2 RTX | `hl2rtx` | x86 | `bin` |
-| Entropy: Zero 2 | `ez2` | x86 | `bin` |
-| Portal 2 | `portal2` | x86 | `bin` |
-| Fistful of Frags | `fof` | x86 | `bin` |
+| Target | `GAME` | Arch | Install directory | Games |
+| --- | --- | --- | --- | --- |
+| Garry's Mod | `gmod` | x64 | `bin/win64` | Garry's Mod |
+| Source SDK 2013 Multiplayer | `sdk2013mp-x64` | x64 | `bin/x64` | Source SDK Base 2013 Multiplayer, Team Fortress 2 |
+| Source SDK 2013 Singleplayer | `sdk2013sp-x32` | x86 | `bin` | Source SDK Base 2013 Singleplayer (`upcoming` branch), Entropy: Zero 2 |
+| Source SDK 2013 Multiplayer | `sdk2013mp-x32` | x86 | `bin` | Source SDK Base 2013 Multiplayer (32-bit) |
+| Left 4 Dead 2 | `l4d2` | x86 | `bin` | Left 4 Dead 2 |
+| Half-Life 2 RTX | `hl2rtx` | x86 | `bin` | Half-Life 2 RTX |
+| Portal 2 | `portal2` | x86 | `bin` | Portal 2 |
+| Fistful of Frags | `fof` | x86 | `bin` | Fistful of Frags |
 
 x86 games also need the bridge.
 
