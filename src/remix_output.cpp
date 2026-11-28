@@ -10427,6 +10427,10 @@ struct TwoTexture {
   bool failed = false;
   uint64_t frame = ~0ull;
   float rows[16] = {};
+  // Its turn among the frame's materials (see the turns below).
+  uint64_t seenFrame = ~0ull;
+  uint32_t turn = 0;
+  std::chrono::steady_clock::time_point made{};
 };
 std::unordered_map<std::string, std::unique_ptr<TwoTexture>> g_twoTextures; // by material
 float g_twoTextureRows[16] = {}; // the last draw's c48 to c51
@@ -10448,9 +10452,46 @@ const void *twoTextureFor(const Draw &d, float texcoord[4]) {
     auto &t = *slot;
     t.failed = !bsp::textureRgba(engine_materials::currentTextureName("$basetexture"), t.width, t.height, t.base) ||
                !bsp::textureRgba(engine_materials::currentTextureName("$texture2"), t.width2, t.height2, t.second) ||
-               !t.width || !t.height || !t.width2 || !t.height2 || uint64_t(t.width) * t.height > 1024u * 1024u ||
+               !t.width || !t.height || !t.width2 || !t.height2 || uint64_t(t.width) * t.height > 2048u * 2048u ||
                t.base.size() != size_t(t.width) * t.height * 4 || t.second.size() != size_t(t.width2) * t.height2 * 4;
     g_twoTextureFailed += t.failed;
+    // The product is no larger than OPENREMIX_PROXY_TWO_TEXTURE_SIZE on its
+    // longer side (512): the base texture halved (texels averaged, linear)
+    // until it is. Making one, and the runtime taking it with its mips, costs
+    // by its texels: at a lab monitor's 512 x 1024, five screens in view took
+    // 15 ms of every frame (Portal's escape_01: 48 frames a second for 185).
+    static const uint32_t longest = [] {
+      char v[16] = {};
+      const int n = GetEnvironmentVariableA("OPENREMIX_PROXY_TWO_TEXTURE_SIZE", v, sizeof(v)) ? std::atoi(v) : 512;
+      return uint32_t(std::clamp(n, 64, 2048));
+    }();
+    if (!t.failed && std::max(t.width, t.height) > longest) {
+      float linear[256];
+      for (int i = 0; i < 256; ++i) {
+        const float c = i / 255.f;
+        linear[i] = c <= 0.04045f ? c / 12.92f : std::pow((c + 0.055f) / 1.055f, 2.4f);
+      }
+      while (std::max(t.width, t.height) > longest && t.width >= 2 && t.height >= 2) {
+        const uint32_t w = t.width / 2, h = t.height / 2;
+        std::vector<uint8_t> half(size_t(w) * h * 4);
+        for (uint32_t y = 0; y < h; ++y)
+          for (uint32_t x = 0; x < w; ++x)
+            for (int c = 0; c < 4; ++c) {
+              const uint8_t *p = t.base.data() + (size_t(y) * 2 * t.width + size_t(x) * 2) * 4 + c;
+              const uint8_t v[4] = {p[0], p[4], p[size_t(t.width) * 4], p[size_t(t.width) * 4 + 4]};
+              float mean = 0;
+              for (const uint8_t value : v)
+                mean += c == 3 ? value / 255.f : linear[value];
+              mean /= 4;
+              if (c != 3)
+                mean = mean <= 0.0031308f ? mean * 12.92f : 1.055f * std::pow(mean, 1 / 2.4f) - 0.055f;
+              half[(size_t(y) * w + x) * 4 + c] = uint8_t(std::clamp(mean * 255 + 0.5f, 0.f, 255.f));
+            }
+        t.base = std::move(half);
+        t.width = w;
+        t.height = h;
+      }
+    }
   }
   auto &t = *slot;
   if (t.failed)
@@ -10492,6 +10533,35 @@ const void *twoTextureFor(const Draw &d, float texcoord[4]) {
     return key;
   if (!made && t.frame == g_frame)
     return nullptr; // queued this frame
+  // Turns: of the materials drawn in a frame, one makes its product (two in a
+  // frame of over 10 ms), each in its turn, and none more often than 60 times
+  // a second (the game's own pace); the others show the one they have. A room
+  // of screens then costs a frame what one screen does.
+  {
+    static uint64_t turnFrame = ~0ull;
+    static uint32_t drawn = 0, drawnBefore = 1;
+    static std::chrono::steady_clock::time_point frameBegan{};
+    static bool slowFrame = false;
+    const auto now = std::chrono::steady_clock::now();
+    if (turnFrame != g_frame) {
+      turnFrame = g_frame;
+      drawnBefore = std::max(drawn, 1u);
+      drawn = 0;
+      slowFrame = std::chrono::duration<double>(now - frameBegan).count() > 0.010;
+      frameBegan = now;
+    }
+    if (t.seenFrame != g_frame) {
+      t.seenFrame = g_frame;
+      t.turn = drawn++;
+    }
+    if (made) {
+      const uint32_t at = t.turn % drawnBefore;
+      const bool turn = g_frame % drawnBefore == at || (slowFrame && (g_frame + drawnBefore / 2) % drawnBefore == at);
+      if (!turn || std::chrono::duration<double>(now - t.made).count() < 1.0 / 60)
+        return key;
+    }
+    t.made = now;
+  }
   t.frame = g_frame;
   std::copy_n(rows, 16, t.rows);
   // sRGB(linear(a) x linear(b)).
