@@ -17,7 +17,7 @@ Multiplayer works out of the box since everything lives in the wrapper.
 
 ### Games the wrapper works with
 * Garry's Mod **(CI only builds for this one)**
-* Team Fortress 2 (64-bit, `tf_win64.exe`)
+* Team Fortress 2
 * Entropy: Zero 2
 * Left 4 Dead 2
 * Half-Life 2 RTX
@@ -42,6 +42,9 @@ Multiplayer works out of the box since everything lives in the wrapper.
 RTX Remix mods could be packed as workshop addons, refer to [GMod native loader content package](https://github.com/SheepyLord/Gmod-Workshop-RTX-Remix/blob/main/docs/PACKAGE_FORMAT.md):
 A few example PBR maps could be downloaded from: 
 [RTX-Remix Collection](https://steamcommunity.com/workshop/filedetails/?id=3834474695). 
+
+## Building
+See [building.md](https://github.com/sambow23/SourcePT/blob/main/building.md)
 
 ## Credits
 * Jane for helping me make the logo.

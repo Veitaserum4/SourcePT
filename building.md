@@ -1,0 +1,98 @@
+# Building
+
+| Game | `GAME` | Arch | Install directory |
+| --- | --- | --- | --- |
+| Garry's Mod | `gmod` | x64 | `bin/win64` |
+| Team Fortress 2 | `tf2` | x64 | `bin/x64` |
+| Left 4 Dead 2 | `l4d2` | x86 | `bin` |
+| Half-Life 2 RTX | `hl2rtx` | x86 | `bin` |
+| Entropy: Zero 2 | `ez2` | x86 | `bin` |
+| Portal 2 | `portal2` | x86 | `bin` |
+| Fistful of Frags | `fof` | x86 | `bin` |
+
+x86 games also need the bridge.
+
+## Linux
+
+Needs `git meson ninja glslang mingw-w64-gcc` (Arch package names).
+
+```sh
+git clone https://github.com/OpenRenderCollective/OpenRemix ../OpenRemix
+R=$(realpath ../OpenRemix/public/include)
+S=$(realpath ../OpenRemix/subprojects/SDL3-3.4.14/include)
+GAME=gmod
+```
+
+Proxy, x64 game:
+
+```sh
+meson setup --cross-file cross/x86_64-w64-mingw32.txt -Dgame=$GAME -Dopenremix_include=$R _build/$GAME
+meson compile -C _build/$GAME
+```
+
+Proxy, x86 game:
+
+```sh
+meson setup --cross-file cross/i686-w64-mingw32.txt -Dgame=$GAME -Dopenremix_include=$R _build/$GAME
+meson compile -C _build/$GAME
+```
+
+Bridge:
+
+```sh
+cd bridge
+meson setup --cross-file cross/i686-w64-mingw32.txt -Dopenremix_include=$R _build/i686
+meson setup --cross-file cross/x86_64-w64-mingw32.txt -Dopenremix_include=$R -Dsdl_include=$S _build/x86_64
+meson compile -C _build/i686
+meson compile -C _build/x86_64
+```
+
+## Windows
+
+[MSYS2](https://www.msys2.org). x64 targets build in the MINGW64 shell, x86 targets in the MINGW32 shell.
+
+```sh
+pacman -S --needed git mingw-w64-x86_64-{gcc,meson,ninja,glslang} mingw-w64-i686-{gcc,meson,ninja}
+git clone https://github.com/OpenRenderCollective/OpenRemix ../OpenRemix
+```
+
+In each shell:
+
+```sh
+R=$(cygpath -am ../OpenRemix/public/include)
+S=$(cygpath -am ../OpenRemix/subprojects/SDL3-3.4.14/include)
+GAME=gmod
+```
+
+Proxy (MINGW64 for an x64 game, MINGW32 for an x86 game):
+
+```sh
+export PATH=$PATH:/mingw64/bin   # MINGW32 only: glslangValidator
+meson setup -Dgame=$GAME -Dopenremix_include=$R _build/$GAME
+meson compile -C _build/$GAME
+```
+
+Bridge client (MINGW32):
+
+```sh
+cd bridge
+meson setup -Dopenremix_include=$R _build/i686
+meson compile -C _build/i686
+```
+
+Bridge host (MINGW64):
+
+```sh
+cd bridge
+meson setup -Dopenremix_include=$R -Dsdl_include=$S _build/x86_64
+meson compile -C _build/x86_64
+```
+
+## Install
+
+In the game's install directory:
+
+- Rename the game's `shaderapidx9.dll` to `shaderapidx9_orig.dll`.
+- Copy in `_build/$GAME/shaderapidx9.dll`.
+- Put the OpenRemix runtime (`remix.dll` and its dependencies) in `openremix/`.
+- x86 games: copy in `bridge/_build/i686/remix_bridge.dll`, and put `bridge/_build/x86_64/openremix_bridge_host.exe` in `openremix/`.
