@@ -1013,6 +1013,15 @@ std::vector<remixapi_ScreenCameraEXT> screenCameras() {
 // in-world browser's, a media player's video) and the scene shows: see
 // refreshPartialTexture, below the render-target contents.
 void refreshPartialTexture(const void *texture);
+// UnlitTwoTexture (a monitor's picture times its scan lines, each moved by
+// its own texture transform: Portal's models/props/lab_monitor screens): see
+// twoTextureFor, below the render-target contents. The texture that stands
+// for the draw's (a key of g_textures, no D3D texture), or null; and the
+// transform its instance takes (scale, offset: g_drawTexcoord).
+const void *twoTextureFor(const Draw &d, float texcoord[4]);
+// onDraw: the draw's instance samples its texture at uv x scale + offset
+// (remixapi_InstanceInfoTexcoordTransformEXT), or null.
+const float *g_drawTexcoord = nullptr;
 std::unordered_set<const void *> g_partialStale; // written in part since the scene took them (g_textureLock)
 
 remixapi_MaterialHandle materialFor(const void *texture, float skyBrightness = 0, bool nearest = false) {
@@ -1935,6 +1944,9 @@ struct Instance {
   remixapi_InstanceInfoBlendEXT blend;
   uint32_t categories;
   uint64_t replacementHash; // dxvk-remix mesh replacement key (0: none)
+  // remixapi_InstanceInfoTexcoordTransformEXT (g_drawTexcoord): scale, offset.
+  float texcoord[4] = {1, 1, 0, 0};
+  bool texcoordSet = false;
   bool persistent;          // mesh from static buffers (cached across frames)
   bool singleSided = false; // D3D culls its back faces (opaque models, blended draws by choice): not seen by any ray
   bool cameraCullBack = false; // D3D culls its back faces: hidden from the camera only
@@ -6360,6 +6372,20 @@ void onDraw(const Draw &d) {
       return onDraw(paint);
     }
   }
+  if (d.texture0 && d.texture1 && d.vsConstants && engine_materials::bound().known &&
+      nameStarts(engine_materials::bound().shader, "unlittwotexture"))
+  {
+    float texcoord[4] = {1, 1, 0, 0};
+    if (const void *both = twoTextureFor(d, texcoord)) {
+      Draw composed = d;
+      composed.texture0 = both;
+      composed.texture1 = nullptr;
+      g_drawTexcoord = texcoord[0] != 1 || texcoord[1] != 1 || texcoord[2] != 0 || texcoord[3] != 0 ? texcoord : nullptr;
+      onDraw(composed);
+      g_drawTexcoord = nullptr;
+      return;
+    }
+  }
   // A screen camera's monitor (screenSlot): an opaque surface the runtime
   // traces the camera's view on, however the engine blends the texture.
   if (d.texture0Target && d.mainTarget && (d.blend || d.alphaTest) && screenSlot(d.texture0) >= 0) {
@@ -7779,6 +7805,10 @@ void onDraw(const Draw &d) {
   inst.offTarget = !d.mainTarget;
   inst.primitives = d.primCount;
   inst.firstIndex = d.startIndex;
+  if (g_drawTexcoord) {
+    std::copy_n(g_drawTexcoord, 4, inst.texcoord);
+    inst.texcoordSet = true;
+  }
   inst.skinned = skinnedDraw;
   inst.deforming = flexTracked;
   inst.builtFrame = meshBuiltFrame;
@@ -8985,10 +9015,16 @@ void onPresent() {
       bones.sType = REMIXAPI_STRUCT_TYPE_INSTANCE_INFO_BONE_TRANSFORMS_EXT;
       bones.boneTransforms_values = inst.bones.data();
       bones.boneTransforms_count = uint32_t(inst.bones.size());
-      material.pNext = inst.bones.empty() ? nullptr : &bones;
+      remixapi_InstanceInfoTexcoordTransformEXT texcoord = {};
+      texcoord.sType = REMIXAPI_STRUCT_TYPE_INSTANCE_INFO_TEXCOORD_TRANSFORM_EXT;
+      std::copy_n(inst.texcoord, 2, texcoord.scale);
+      std::copy_n(inst.texcoord + 2, 2, texcoord.offset);
+      void *const tail = inst.texcoordSet ? static_cast<void *>(&texcoord) : nullptr;
+      bones.pNext = tail;
+      material.pNext = inst.bones.empty() ? tail : &bones;
       remixapi_InstanceInfoBlendEXT blend = inst.blend;
       blend.pNext = inst.material ? static_cast<void *>(&material)
-                                  : (inst.bones.empty() ? nullptr : static_cast<void *>(&bones));
+                                  : (inst.bones.empty() ? tail : static_cast<void *>(&bones));
       remixapi_InstanceInfoReplacementHashEXT replacement = {};
       replacement.sType = REMIXAPI_STRUCT_TYPE_INSTANCE_INFO_REPLACEMENT_HASH_EXT;
       replacement.pNext = &blend;
@@ -10204,6 +10240,9 @@ struct TargetPixels {
   uint32_t width, height;
   D3DFORMAT format;
   std::vector<uint8_t> pixels; // B8G8R8A8 rows, alpha opaque for X8R8G8B8
+  // The runtime makes the texture's mips, again at every update (a picture
+  // seen smaller than it is: twoTextureFor).
+  bool mips = false;
 };
 std::vector<TargetPixels> g_targetPixels; // images whose record is made after Present
 std::atomic<uint32_t> g_targetImages{0}, g_targetUnchanged{0}, g_targetUpdates{0}, g_targetCreated{0},
@@ -10311,6 +10350,165 @@ void refreshPartialTexture(const void *texture) {
 }
 } // namespace
 
+// UnlitTwoTexture shows $basetexture x $texture2, each sampled through its own
+// transform ($basetexturetransform in vertex shader c48 and c49,
+// $texture2transform in c50 and c51), which material proxies move: a lab
+// monitor's text scrolls up while its scan lines run down. The scene had the
+// base texture at the mesh's coordinates: a still picture without lines.
+// The product is made here instead, each frame the material is drawn with new
+// transforms, as a dynamic texture (as a render target's contents are); the
+// draw goes on with it as its texture, in the mesh's coordinates. To the
+// runtime the texture stands still while its picture moves: Ray
+// Reconstruction's history draws moving text out along its scroll (mildly
+// close up, badly where the letters are a few pixels).
+// OPENREMIX_PROXY_TWO_TEXTURE=2 makes the product in the base texture's
+// coordinates instead, where its transform is a scale and an offset, which
+// the instance then takes (remixapi_InstanceInfoTexcoordTransformEXT: the
+// runtime's motion vectors follow it) and the second texture moves in the
+// product by the difference. Not the default: the text was no clearer for it
+// (nor with the base texture alone), and the scan lines, which run the other
+// way, beat against the history into broad uneven bands. The two
+// pictures come from their VTFs (the proxy keeps no copy of a compressed
+// upload this large). OPENREMIX_PROXY_TWO_TEXTURE=0: the base texture alone.
+// Render thread.
+struct TwoTexture {
+  uint32_t width = 0, height = 0, width2 = 0, height2 = 0;
+  std::vector<uint8_t> base, second; // RGBA8
+  bool failed = false;
+  uint64_t frame = ~0ull;
+  float rows[16] = {};
+};
+std::unordered_map<std::string, std::unique_ptr<TwoTexture>> g_twoTextures; // by material
+float g_twoTextureRows[16] = {}; // the last draw's c48 to c51
+uint32_t g_twoTextureImages = 0, g_twoTextureFailed = 0;                    // since the last dump
+namespace {
+const void *twoTextureFor(const Draw &d, float texcoord[4]) {
+  static const bool enabled = [] {
+    char v[8] = {};
+    return !(GetEnvironmentVariableA("OPENREMIX_PROXY_TWO_TEXTURE", v, sizeof(v)) && v[0] == '0');
+  }();
+  if (!enabled || !g_ready)
+    return nullptr;
+  const char *name = engine_materials::currentName();
+  if (!name || !*name)
+    return nullptr;
+  auto &slot = g_twoTextures[name];
+  if (!slot) {
+    slot = std::make_unique<TwoTexture>();
+    auto &t = *slot;
+    t.failed = !bsp::textureRgba(engine_materials::currentTextureName("$basetexture"), t.width, t.height, t.base) ||
+               !bsp::textureRgba(engine_materials::currentTextureName("$texture2"), t.width2, t.height2, t.second) ||
+               !t.width || !t.height || !t.width2 || !t.height2 || uint64_t(t.width) * t.height > 1024u * 1024u ||
+               t.base.size() != size_t(t.width) * t.height * 4 || t.second.size() != size_t(t.width2) * t.height2 * 4;
+    g_twoTextureFailed += t.failed;
+  }
+  auto &t = *slot;
+  if (t.failed)
+    return nullptr;
+  float rows[16] = {1, 0, 0, 0, 0, 1, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0};
+  const float *constants = d.vsConstants + 48 * 4;
+  if (std::all_of(constants, constants + 16, [](float x) { return std::isfinite(x) && std::abs(x) < 1e6f; }))
+    for (int pair = 0; pair < 2; ++pair)
+      if ((constants[pair * 8] != 0 || constants[pair * 8 + 1] != 0) &&
+          (constants[pair * 8 + 4] != 0 || constants[pair * 8 + 5] != 0))
+        std::copy_n(constants + pair * 8, 8, rows + pair * 8);
+  std::copy_n(rows, 16, g_twoTextureRows);
+  // u' = sx u + tx, v' = sy v + ty: the instance's; the product in (u', v').
+  float instance[4] = {1, 1, 0, 0};
+  static const bool onInstance = [] {
+    char v[8] = {};
+    return GetEnvironmentVariableA("OPENREMIX_PROXY_TWO_TEXTURE", v, sizeof(v)) && v[0] == '2';
+  }();
+  if (onInstance && rows[1] == 0 && rows[4] == 0 && rows[0] != 0 && rows[5] != 0) {
+    const float sx = rows[0], sy = rows[5], tx = rows[3], ty = rows[7];
+    instance[0] = sx, instance[1] = sy;
+    instance[2] = tx - std::floor(tx), instance[3] = ty - std::floor(ty);
+    for (int row = 2; row < 4; ++row) {
+      float *r = rows + row * 4;
+      const float a = r[0] / sx, b = r[1] / sy;
+      r[3] -= a * tx + b * ty;
+      r[3] -= std::floor(r[3]);
+      r[0] = a, r[1] = b;
+    }
+    rows[0] = rows[5] = 1;
+    rows[3] = rows[7] = 0;
+  }
+  std::copy_n(instance, 4, texcoord);
+  const void *key = &t;
+  std::lock_guard<std::recursive_mutex> lock(g_textureLock);
+  const auto record = g_textures.find(key);
+  const bool made = record != g_textures.end() && record->second && record->second->dynamic;
+  if (made && (t.frame == g_frame || std::memcmp(rows, t.rows, sizeof(rows)) == 0))
+    return key;
+  if (!made && t.frame == g_frame)
+    return nullptr; // queued this frame
+  t.frame = g_frame;
+  std::copy_n(rows, 16, t.rows);
+  // sRGB(linear(a) x linear(b)).
+  static const std::vector<uint8_t> product = [] {
+    std::vector<uint8_t> table(65536);
+    float linear[256];
+    for (int i = 0; i < 256; ++i) {
+      const float c = i / 255.f;
+      linear[i] = c <= 0.04045f ? c / 12.92f : std::pow((c + 0.055f) / 1.055f, 2.4f);
+    }
+    for (int a = 0; a < 256; ++a)
+      for (int b = 0; b < 256; ++b) {
+        const float c = linear[a] * linear[b];
+        const float s = c <= 0.0031308f ? c * 12.92f : 1.055f * std::pow(c, 1 / 2.4f) - 0.055f;
+        table[size_t(a) << 8 | b] = uint8_t(std::clamp(s * 255 + 0.5f, 0.f, 255.f));
+      }
+    return table;
+  }();
+  // Coordinates as 32-bit fractions of a turn of the texture: they wrap.
+  const auto turn = [](double x) { return uint32_t(int64_t(std::floor((x - std::floor(x)) * 4294967296.0))); };
+  // With mips: the scan lines are a few texels apart, and a screen across the
+  // room is smaller than its texture. Sampled at one level they beat into
+  // broad uneven bands, where the game shows fine even lines.
+  static const bool withMips = [] {
+    char v[8] = {};
+    return !(GetEnvironmentVariableA("OPENREMIX_PROXY_TWO_TEXTURE_MIPS", v, sizeof(v)) && v[0] == '0');
+  }();
+  TargetPixels image = {key, t.width, t.height, D3DFMT_A8R8G8B8, {}, withMips};
+  image.pixels.resize(size_t(t.width) * t.height * 4);
+  uint8_t *out = image.pixels.data();
+  for (uint32_t y = 0; y < t.height; ++y) {
+    const double v = (y + 0.5) / t.height, u0 = 0.5 / t.width, du = 1.0 / t.width;
+    uint32_t at[4], step[4];
+    for (int k = 0; k < 4; ++k) {
+      const float *r = rows + k * 4;
+      at[k] = turn(r[0] * u0 + r[1] * v + r[3]);
+      step[k] = turn(r[0] * du);
+    }
+    for (uint32_t x = 0; x < t.width; ++x, out += 4) {
+      const uint8_t *a = t.base.data() + (size_t((uint64_t(at[1]) * t.height) >> 32) * t.width + size_t((uint64_t(at[0]) * t.width) >> 32)) * 4;
+      const uint8_t *b = t.second.data() + (size_t((uint64_t(at[3]) * t.height2) >> 32) * t.width2 + size_t((uint64_t(at[2]) * t.width2) >> 32)) * 4;
+      out[0] = product[size_t(a[2]) << 8 | b[2]];
+      out[1] = product[size_t(a[1]) << 8 | b[1]];
+      out[2] = product[size_t(a[0]) << 8 | b[0]];
+      out[3] = uint8_t((uint32_t(a[3]) * b[3] + 127) / 255);
+      for (int k = 0; k < 4; ++k)
+        at[k] += step[k];
+    }
+  }
+  ++g_twoTextureImages;
+  if (const auto update = targetUpdateEntry();
+      update && made && record->second->width == t.width && record->second->height == t.height &&
+      update(record->second->texture, 0, 0, t.width, t.height, REMIXAPI_FORMAT_B8G8R8A8_SRGB, image.pixels.data(),
+             t.width * 4) == REMIXAPI_ERROR_CODE_SUCCESS)
+    return key;
+  // Its dynamic record is made after Present (applyTargetPixels); until then
+  // the draw shows its base texture.
+  for (auto &queued : g_targetPixels)
+    if (queued.texture == key) {
+      queued = std::move(image);
+      return nullptr;
+    }
+  g_targetPixels.push_back(std::move(image));
+  return nullptr;
+}
+} // namespace
+
 // A new dynamic record for a render-target texture's first image (or its
 // first of a new size). Returns false when the runtime refused it.
 bool createTargetTexture(TargetPixels &t) {
@@ -10325,6 +10523,11 @@ bool createTargetTexture(TargetPixels &t) {
   remixapi_TextureInfoDynamicEXT dynamic = {};
   dynamic.sType = REMIXAPI_STRUCT_TYPE_TEXTURE_DYNAMIC_EXT;
   dynamic.dynamic = 1;
+  remixapi_TextureInfoGenerateMipsEXT generate = {};
+  generate.sType = REMIXAPI_STRUCT_TYPE_TEXTURE_GENERATE_MIPS_EXT;
+  generate.generate = 1;
+  if (t.mips)
+    dynamic.pNext = &generate;
   remixapi_TextureInfo info = {};
   info.sType = REMIXAPI_STRUCT_TYPE_TEXTURE_INFO;
   info.pNext = &dynamic;
@@ -11175,6 +11378,12 @@ void dumpStatistics(FILE *out) {
   fprintf(out, "   textures written a rectangle at a time (Chromium pages) refreshed for the scene since the last dump: %u\n",
           g_partialRefreshes);
   g_partialRefreshes = 0;
+  fprintf(out, "   UnlitTwoTexture products (base x texture2 through their transforms) made since the last dump: %u, materials not read %u (OPENREMIX_PROXY_TWO_TEXTURE)\n",
+          g_twoTextureImages, g_twoTextureFailed);
+  fprintf(out, "     last transforms: base (%g %g %g %g) (%g %g %g %g), second (%g %g %g %g) (%g %g %g %g)\n", g_twoTextureRows[0], g_twoTextureRows[1], g_twoTextureRows[2],
+          g_twoTextureRows[3], g_twoTextureRows[4], g_twoTextureRows[5], g_twoTextureRows[6], g_twoTextureRows[7], g_twoTextureRows[8], g_twoTextureRows[9],
+          g_twoTextureRows[10], g_twoTextureRows[11], g_twoTextureRows[12], g_twoTextureRows[13], g_twoTextureRows[14], g_twoTextureRows[15]);
+  g_twoTextureImages = 0;
   fprintf(out, "   flat blended draws (3D2D panels) stacked toward the eye in draw order per frame: %.1f "
                "(OPENREMIX_PROXY_PANEL_STACK)\n",
           g_stats.panelLayers.exchange(0) / f);
