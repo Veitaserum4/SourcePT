@@ -18,22 +18,27 @@ Multiplayer works out of the box since everything lives in the wrapper.
 ### Games the wrapper works with
 CI builds one `shaderapidx9.dll` for all 64-bit games (`shaderapidx9-x64.zip`) and one for all 32-bit games, with the bridge (`shaderapidx9-x86.zip`).
 
-The `nightly-bundle` release has both with the OpenRemix runtime included, in one `sourcept.zip` (its `README.txt` says how to install).
-
 * Garry's Mod
-* Source SDK 2013 Multiplayer (64-bit)
-  * Source SDK Base 2013 Multiplayer and its mods (`hl2_win64.exe`)
-  * Team Fortress 2 (`tf_win64.exe`)
-* Source SDK 2013 Multiplayer (32-bit)
-  * Source SDK Base 2013 Multiplayer and its mods (`hl2.exe`)
-* Source SDK 2013 Singleplayer (32-bit)
-  * Source SDK Base 2013 Singleplayer (`upcoming` branch) and its mods
-  * Entropy: Zero 2
 * Left 4 Dead 2
 * Half-Life 2 RTX
 * Portal with RTX
 * Portal 2
 * Fistful of Frags
+* Source SDK 2013 Multiplayer (x64 and x32)
+  * Team Fortress 2 (x64)
+* Source SDK 2013 Singleplayer (x32) (`upcoming` branch only)
+  * Entropy: Zero 2
+  * TWHL Tower: Source
+  * SWELTER
+  * Eye Candy 2
+  
+## Bundle Installation Instructions
+1. Download the latest [nightly-bundle](https://github.com/sambow23/SourcePT/releases/tag/nightly-bundle)
+2. Depending on what architecture the game is, rename the original `shaderapidx9.dll` in `./bin` (or ./bin/win64 or ./bin/x64) to `shaderapidx9_orig.dll`.
+3. Copy the binaries from either the `x86` or `x64` folders in the archive to the aforementioned `bin` folder.
+4. Copy the `openremix` folder in the archive to the corresponding `bin` folder.
+5. Set `-window` (and/or `-noborder`) and `-w 1920 -h 1080` (replace with your desired resolution) in the Steam Launch Options.
+6. Run the game.
 
 ## Garry's Mod Installation Instructions
 - Ensure you're on the `main` branch of Garry's Mod on Steam (not `x86-64`)
