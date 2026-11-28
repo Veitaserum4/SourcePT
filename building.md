@@ -11,6 +11,8 @@
 | Portal 2 | `portal2` | x86 | `bin` | Portal 2 |
 | Fistful of Frags | `fof` | x86 | `bin` | Fistful of Frags |
 
+`GAME=all` builds every target of the architecture into one `shaderapidx9.dll`, which picks its game when loaded (`OPENREMIX_PROXY_GAME=<GAME>` overrides it).
+
 x86 games also need the bridge.
 
 ## Linux

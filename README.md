@@ -16,7 +16,11 @@ RTX Remix mods from the old version of the project will be supported, and also a
 Multiplayer works out of the box since everything lives in the wrapper.
 
 ### Games the wrapper works with
-* Garry's Mod **(CI only builds for this one)**
+CI builds one `shaderapidx9.dll` for all 64-bit games (`shaderapidx9-x64.zip`) and one for all 32-bit games, with the bridge (`shaderapidx9-x86.zip`).
+
+The `nightly-bundle` release has both with the OpenRemix runtime included (`sourcept-x64.zip`, `sourcept-x86.zip`): rename the game's `shaderapidx9.dll` to `shaderapidx9_orig.dll`, then unpack the zip into the game's binaries directory (see `building.md` for which).
+
+* Garry's Mod
 * Source SDK 2013 Multiplayer (64-bit)
   * Source SDK Base 2013 Multiplayer and its mods (`hl2_win64.exe`)
   * Team Fortress 2 (`tf_win64.exe`)
