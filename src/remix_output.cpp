@@ -6358,6 +6358,18 @@ void onDraw(const Draw &d) {
     char v[8] = {};
     return !(GetEnvironmentVariableA("OPENREMIX_PROXY_ADDITIVE_PAINT", v, sizeof(v)) && v[0] == '0');
   }();
+  // Clear glass a model fakes with an additive lit material (bsp_world's
+  // additiveGlass: Portal's cube tubes): the path-traced sheet, which the
+  // draw takes as a surface, not an additive layer (see `glass` below).
+  if (d.blend && d.blendOp == D3DBLENDOP_ADD && d.dstBlend == D3DBLEND_ONE) {
+    const engine_materials::Bound &b = engine_materials::bound();
+    if (b.known && b.additive && b.translucent && !b.decal && nameStarts(b.shader, "vertexlitgeneric") &&
+        bsp::refractMaterial(engine_materials::currentName())) {
+      Draw sheet = d;
+      sheet.blend = sheet.alphaTest = false;
+      return onDraw(sheet);
+    }
+  }
   if (additivePaint && d.blend && d.blendOp == D3DBLENDOP_ADD && d.srcBlend == D3DBLEND_SRCALPHA &&
       d.dstBlend == D3DBLEND_ONE) {
     const engine_materials::Bound &b = engine_materials::bound();
@@ -6958,7 +6970,9 @@ void onDraw(const Draw &d) {
 #if defined(PROXY_GAME_EZ2)
   if (!skinnedDraw && !d.blend && bsp::isStaticProp(d.vsConstants + kRegModel * 4, eye)) {
 #else
-  if (!d.blend && bsp::isStaticProp(d.vsConstants + kRegModel * 4, eye)) {
+  // (Not the parts the BSP world leaves to these draws: bsp::leftToEngine.)
+  if (!d.blend && !(bound.known && bsp::leftToEngine(engine_materials::currentName())) &&
+      bsp::isStaticProp(d.vsConstants + kRegModel * 4, eye)) {
 #endif
     // Their ambient cubes still feed the sky light estimate (onPresent).
     if (findElement(d.elements, D3DDECLUSAGE_BLENDINDICES, 0) && !d.fixedFunction) // (no ambient cube there)
@@ -7635,7 +7649,9 @@ void onDraw(const Draw &d) {
   // prop): the shader refracts a copy of the frame and leaves sampler 0
   // unused, so the draw had no texture and came out white. The path-traced
   // glass the map's Refract brushes get instead (bsp::refractMaterial).
-  const remixapi_MaterialHandle glass = !mirror && bound.known && nameStarts(bound.shader, "refract")
+  const remixapi_MaterialHandle glass = !mirror && bound.known &&
+                                                (nameStarts(bound.shader, "refract") ||
+                                                 (!d.blend && bound.additive && nameStarts(bound.shader, "vertexlitgeneric")))
                                             ? bsp::refractMaterial(engine_materials::currentName())
                                             : nullptr;
   if (glass) {

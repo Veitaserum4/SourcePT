@@ -209,6 +209,13 @@ remixapi_MaterialHandle refractMaterial(const char *materialName);
 bool waterBottomMaterial(const char *materialName);
 // Whether reflective glass is path traced (OPENREMIX_PROXY_MIRRORS, default on).
 bool mirrorsOn();
+// Whether a material (as the material system names it) is one of a static
+// prop's that the BSP world does not build, its engine draws being what
+// shows it: what the material does each frame is the engine's to say (two
+// textures moved by proxies, a self-illumination tint a proxy cycles). Such a
+// draw is not blended, so only this tells it from the parts built. Render
+// thread.
+bool leftToEngine(const char *materialName);
 
 // Whether `materialName` (as the material system names it, lower case) is the
 // map's detail sprite material: worldspawn's "detailmaterial", else the

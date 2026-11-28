@@ -1044,6 +1044,7 @@ struct World {
   std::vector<std::unique_ptr<SurfaceNormal>> surfaceNormals; // shared by source name and playback rate
   std::vector<remixapi_TextureHandle> opticalTints;
   std::vector<AnimatedTint> animatedTints; // their textures are in opticalTints
+  std::unordered_set<std::string> liveMaterials; // leftToEngine(): lower case, forward slashes
   std::string map;
   std::vector<Material> materials;
   std::vector<uint32_t> bakeMaterials;
@@ -1517,6 +1518,38 @@ bool loadPropModel(const std::string &path, int skin, PropModel &out, bool lit =
         complete = false;
         continue;
       }
+      // UnlitTwoTexture (a lab monitor's screen in Portal's maps: text times
+      // scan lines, each moved by a texture transform its material's proxies
+      // drive): the engine's draw of the part stays, where the two are put
+      // together each frame (remix_output's twoTextureFor). Built here, from
+      // the VMT, the screen was its base texture: a still picture.
+      // OPENREMIX_PROXY_TWO_TEXTURE=0: built here.
+      static const bool twoTextures = [] {
+        char v[8] = {};
+        return !(GetEnvironmentVariableA("OPENREMIX_PROXY_TWO_TEXTURE", v, sizeof(v)) && v[0] == '0');
+      }();
+      // Likewise $selfillum with a tint a material proxy drives (the logo of
+      // Portal's speaker_system01 pulses between red and white: Sine proxies
+      // on $selfillumtint), which the engine's draw carries each frame and
+      // the VMT read here does not. OPENREMIX_PROXY_LIVE_SELFILLUM=0: built.
+      static const bool liveSelfIllum = [] {
+        char v[8] = {};
+        return !(GetEnvironmentVariableA("OPENREMIX_PROXY_LIVE_SELFILLUM", v, sizeof(v)) && v[0] == '0');
+      }();
+      if (KeyValues live; material >= 0 && loadMaterial(sourceMaterial, live)) {
+        bool left = twoTextures && live.shader == "unlittwotexture" && live.values.count("$texture2");
+        if (liveSelfIllum && !left && std::atoi(live.values["$selfillum"].c_str()) != 0)
+          for (const auto &[key, value] : live.blocks["proxies"])
+            left |= key.size() >= 9 && key.compare(key.size() - 9, 9, "resultvar") == 0 &&
+                    lower(value).rfind("$selfillumtint", 0) == 0;
+        if (left) {
+          out.engineParts = true;
+          out.engineMaterials.push_back(sourceMaterial);
+          out.missingBakeOccluders = true;
+          g_world.liveMaterials.insert(lower(sourceMaterial));
+          continue;
+        }
+      }
       // Translucent (blended, so still drawn by the engine) or ignored.
       if (material < 0) {
         out.engineParts = true;
@@ -1904,12 +1937,17 @@ remixapi_MaterialHandle createMirror(KeyValues &kv, const std::string &key) {
 // for the map's own faces, which rtx.conf does not remove (its ignore list
 // was made for dxvk-remix and holds world textures; the faces would leave
 // holes in the map).
-void loadRefract(const KeyValues &kv, const std::string &identity, Material &material) {
+// preset: the sheet's description, for a material that is no Refract one
+// (additiveGlass).
+void loadRefract(const KeyValues &kv, const std::string &identity, Material &material,
+                 const refract::Description *preset = nullptr) {
   material.requiresOwned = true;
   refract::Description description;
   const auto proxies = kv.blocks.find("proxies");
-  if (!refract::describe(kv.values, proxies == kv.blocks.end() ? refract::Values{} : proxies->second,
-                         description, material.importFailure))
+  if (preset)
+    description = *preset;
+  else if (!refract::describe(kv.values, proxies == kv.blocks.end() ? refract::Values{} : proxies->second,
+                              description, material.importFailure))
     return;
   material.noCull = description.noCull;
   if (!g_world.api) {
@@ -2085,6 +2123,50 @@ void loadRefract(const KeyValues &kv, const std::string &identity, Material &mat
   }
 }
 
+// Clear glass on a model, as Source fakes it: VertexLitGeneric, $additive and
+// $translucent, with an $envmap and a base texture without alpha (Portal's
+// models/props_bts/clear_tubes_glass, the tubes its cubes travel in). The
+// game adds the lit texture and the reflection over what is behind: a faint
+// sheen. Nothing says how much of the glass is there, so it can be neither
+// blended by alpha (opaque) nor added unlit (the proxy's additive draws: a
+// white tube in a dark room). It is the path-traced sheet a Refract material
+// gets, without a normal map, barely tinted, towards its $envmaptint.
+// OPENREMIX_PROXY_ADDITIVE_GLASS=0: an additive draw.
+bool additiveGlass(const KeyValues &kv, refract::Description &glass) {
+  static const bool enabled = [] {
+    char v[8] = {};
+    return !(GetEnvironmentVariableA("OPENREMIX_PROXY_ADDITIVE_GLASS", v, sizeof(v)) && v[0] == '0');
+  }();
+  auto flag = [&](const char *name) {
+    const auto it = kv.values.find(name);
+    return it != kv.values.end() && std::atoi(it->second.c_str()) != 0;
+  };
+  const auto base = kv.values.find("$basetexture");
+  if (!enabled || kv.shader != "vertexlitgeneric" || !flag("$additive") || !flag("$translucent") ||
+      flag("$selfillum") || flag("$decal") || !kv.values.count("$envmap") || base == kv.values.end())
+    return false;
+  std::vector<uint8_t> header;
+  uint32_t flags = 0;
+  if (!fs::read(vtfPath(lower(base->second)), header, 0, 64) || header.size() < 64 || std::memcmp(header.data(), "VTF", 4))
+    return false;
+  std::memcpy(&flags, header.data() + 20, sizeof(flags));
+  if (flags & 0x3000) // one-bit or eight-bit alpha: the texture says where the glass is
+    return false;
+  float tint[3] = {1, 1, 1};
+  if (const auto it = kv.values.find("$envmaptint"); it != kv.values.end()) {
+    float e[3] = {1, 1, 1};
+    if (std::sscanf(it->second.c_str(), " [ %f %f %f", &e[0], &e[1], &e[2]) == 3 ||
+        std::sscanf(it->second.c_str(), " { %f %f %f", &e[0], &e[1], &e[2]) == 3) {
+      const float top = std::max({e[0], e[1], e[2], 1e-6f});
+      for (int c = 0; c < 3; ++c)
+        tint[c] = 0.8f + 0.2f * std::clamp(e[c] / top, 0.f, 1.f);
+    }
+  }
+  glass.tint = {0.92f * tint[0], 0.92f * tint[1], 0.92f * tint[2]};
+  glass.noCull = flag("$nocull");
+  return true;
+}
+
 int materialByName(const std::string &name, bool brush) {
   const std::string key = lower(name);
   const std::string cacheKey = brush ? "\x01" + key : key;
@@ -2100,8 +2182,10 @@ int materialByName(const std::string &name, bool brush) {
     const auto capture = kv.values.find("$envmap");
     if (capture != kv.values.end()) m.captureReference = cubemaps::captureOrigin(capture->second, g_world.map);
   }
-  if (loaded && kv.shader == "refract") {
-    loadRefract(kv, cacheKey, m);
+  refract::Description glass;
+  const bool isGlass = loaded && !brush && additiveGlass(kv, glass);
+  if (loaded && (kv.shader == "refract" || isGlass)) {
+    loadRefract(kv, cacheKey, m, isGlass ? &glass : nullptr);
     slot = int(g_world.materials.size());
     g_world.materials.push_back(std::move(m));
     return slot;
@@ -2611,6 +2695,7 @@ void destroyMeshes() {
       g_world.api->DestroyTexture(tint);
   g_world.opticalTints.clear();
   g_world.animatedTints.clear();
+  g_world.liveMaterials.clear();
   for (auto &[key, group] : g_world.overlayGroups)
     if (group.mesh && g_world.api)
       g_world.api->DestroyMesh(group.mesh);
@@ -6497,6 +6582,10 @@ std::string materialName(uint64_t textureHash) {
 }
 
 bool mirrorsOn() { return mirrorsEnabled(); }
+bool leftToEngine(const char *materialName) {
+  return materialName && *materialName && !g_world.liveMaterials.empty() &&
+         g_world.liveMaterials.count(lower(materialName)) != 0;
+}
 
 bool waterBottomMaterial(const char *materialName) {
   if (!materialName || !*materialName)
