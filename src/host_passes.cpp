@@ -377,12 +377,11 @@ const Shader *shaderFor(const void *object) {
     ::dxvk::DxsoReader reader(reinterpret_cast<const char *>(code->data()));
     ::dxvk::DxsoModule module(reader);
     ::dxvk::DxsoModuleInfo info = {};
-#if defined(PROXY_GAME_SDK2013SP_X32)
     // DxsoOptions' constructor leaves its members unset: whatever the stack held
     // (forceSamplerTypeSpecConstants among them) made a shader declare one sampler
-    // type and sample another, which the driver could not run.
+    // type and sample another, which the driver could not run. (First seen in
+    // Source SDK 2013 Singleplayer; the same in every game.)
     std::memset(&info.options, 0, sizeof(info.options));
-#endif
     const auto analysis = module.analyze();
     shader.vertex = module.info().type() == ::dxvk::DxsoProgramTypes::VertexShader;
     ::dxvk::D3D9ConstantLayout layout = {};

@@ -9999,6 +9999,25 @@ void onTextureUpload(const void *texture, uint32_t width, uint32_t height, D3DFO
     }
     return;
   }
+  // The same pixels again (a user-memory texture is uploaded at every
+  // UpdateTexture from it): nothing to pack, hash or store, as in the other
+  // games' branch below. What changes a texture by another way forgets its
+  // record (g_lastUploads: the copies, a partial write).
+  ++g_textureUploads;
+  g_textureUploadBytes += uint64_t(rowBytes) * rows;
+  const LastUpload upload = {width, height, uint32_t(format), dxvk::rowsHash(data, pitch, rowBytes, rows)};
+  {
+    std::lock_guard<std::recursive_mutex> lock(g_textureLock);
+    const auto last = g_lastUploads.find(texture);
+    if (last != g_lastUploads.end() && last->second.hash == upload.hash && last->second.width == width &&
+        last->second.height == height && last->second.format == upload.format && g_textures.count(texture) &&
+        !g_pendingTextures.count(texture) &&
+        (!keepCpuCopy(format, width, height) || g_cpuTextures.count(texture))) { // its CPU copy is this already
+      ++g_textureUploadRepeats;
+      return;
+    }
+    g_lastUploads.erase(texture); // re-recorded once this upload is in
+  }
   std::vector<uint8_t> rawPixels = packLevel(data, pitch, rowBytes, rows);
   if (keepCpuCopy(format, width, height)) {
     std::lock_guard<std::recursive_mutex> lock(g_textureLock);
@@ -10057,6 +10076,7 @@ void onTextureUpload(const void *texture, uint32_t width, uint32_t height, D3DFO
       g_textures[texture] = std::move(existing);
       g_pendingTextures.erase(texture);
 #if defined(PROXY_GAME_SDK2013SP_X32)
+      g_lastUploads[texture] = upload;
       return;
     }
   }
@@ -10086,9 +10106,7 @@ void onTextureUpload(const void *texture, uint32_t width, uint32_t height, D3DFO
     createPendingTexture(texture, p);
     g_pendingTextures.erase(texture);
   }
-#if !defined(PROXY_GAME_SDK2013SP_X32)
   g_lastUploads[texture] = upload;
-#endif
 }
 
 void onTextureLevel(const void *texture, uint32_t level, uint32_t width, uint32_t height, uint32_t levelWidth,
@@ -10187,6 +10205,7 @@ void onTexturePartialUpload(const void *texture, uint32_t width, uint32_t height
   ++cpu->version;
 #if defined(PROXY_GAME_SDK2013SP_X32)
   g_textures.erase(texture);
+  g_lastUploads.erase(texture);
 #else
   if (g_partialStale.size() < 256 || g_partialStale.count(texture))
     g_partialStale.insert(texture);
@@ -10418,6 +10437,12 @@ void onTextureCopy(const void *source, const void *destination) {
     g_textures[destination] = t;
   else
     g_textures.erase(destination);
+  // The destination's last upload is the source's now (onTextureUpload's
+  // repeat check).
+  if (auto last = g_lastUploads.find(source); last != g_lastUploads.end())
+    g_lastUploads[destination] = last->second;
+  else
+    g_lastUploads.erase(destination);
   auto cpu = g_cpuTextures.find(source);
   if (cpu != g_cpuTextures.end() && cpu->second) {
     auto copy = std::make_shared<CpuTexture>(*cpu->second);
@@ -10453,6 +10478,7 @@ void onUserMemoryTexture(const void *texture, uint32_t width, uint32_t height, D
 
 void onTextureSubCopy(const void *source, const void *destination, const RECT *srcRect, const POINT *dstPoint) {
   std::lock_guard<std::recursive_mutex> lock(g_textureLock);
+  g_lastUploads.erase(destination); // no longer what was last uploaded to it
   if (g_textures.find(destination) == g_textures.end()) {
     if (auto t = findOrRealizeTexture(source))
       g_textures[destination] = t;
