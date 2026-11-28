@@ -748,6 +748,7 @@ struct Material {
   bool maskDropped = false; // the mask was never uploaded: lit instead
   uint32_t categories = 0;
   bool alphaTest = false, modulate = false, blended = false;
+  bool additive = false; // an overlay's $additive (a glow painted on a wall)
   float opacity = 1;
   bool noCull = false; // $nocull: Source draws both sides
   bool owned = false; // ref.handle created here (water)
@@ -867,6 +868,11 @@ struct DetailUnit {
 // info_overlay decals, clipped onto their faces; merged per cell and blend.
 struct OverlayGroup {
   bool modulate = false; // DecalModulate: multiplies the surface (DESTCOLOR, SRCCOLOR)
+  // $additive: adds to the surface (SRCALPHA, ONE), as a lamp's glow on its
+  // wall does (decals/offseclight, de_nuke): a picture on black with no
+  // alpha, which blended over the wall was a black square around the lamp.
+  // Rasterized over the image like the proxy's other additive draws.
+  bool additive = false;
   bool sky = false;
   bool skybox = false, noCull = false; // as Group
   uint64_t id = 0;
@@ -3478,6 +3484,7 @@ int overlayMaterial(const std::string &name, bool &modulate) {
   if (!loadMaterial(m.name, kv) || !kv.values.count("$basetexture"))
     return slot;
   m.modulate = kv.shader == "decalmodulate";
+  m.additive = !m.modulate && std::atoi(kv.values["$additive"].c_str()) != 0;
   m.noCull = std::atoi(kv.values["$nocull"].c_str()) != 0;
   m.pointSample = (std::atoi(kv.values["$pointsample"].c_str()) != 0 ||
                    std::atoi(kv.values["$point"].c_str()) != 0) ||
@@ -3540,11 +3547,13 @@ template <typename InSky> void loadOverlays(const Bsp &bsp, const InSky &inSky) 
     // 3D skybox overlays stay with the engine, like its faces.
     if (inSky(ov.origin))
       continue;
-    const bool sky = false, noCull = g_world.materials[material].noCull;
+    const bool sky = false, noCull = g_world.materials[material].noCull, additive = g_world.materials[material].additive;
     std::array<int32_t, 5> key = {int32_t(std::floor(ov.origin[0] / kCell)), int32_t(std::floor(ov.origin[1] / kCell)),
-                                  int32_t(std::floor(ov.origin[2] / kCell)), modulate, int32_t(sky) | (noCull ? 4 : 0)};
+                                  int32_t(std::floor(ov.origin[2] / kCell)), int32_t(modulate) | (additive ? 2 : 0),
+                                  int32_t(sky) | (noCull ? 4 : 0)};
     auto &group = g_world.overlayGroups[key];
     group.modulate = modulate;
+    group.additive = additive;
     group.sky = sky;
     group.noCull = noCull;
     group.id = XXH3_64bits_withSeed(key.data(), sizeof(key), 0x6f766c79ull) | 1;
@@ -6065,8 +6074,9 @@ void submit(MaterialLookup lookup, const float *eye) {
     blend.alphaTestCompareOp = 7;
     blend.alphaBlendEnabled = 1;
     // VkBlendFactor: SRC_ALPHA 6, ONE_MINUS_SRC_ALPHA 7, DST_COLOR 4, SRC_COLOR 2.
+    // ONE 1.
     blend.srcColorBlendFactor = group.modulate ? 4 : 6;
-    blend.dstColorBlendFactor = group.modulate ? 2 : 7;
+    blend.dstColorBlendFactor = group.modulate ? 2 : group.additive ? 1 : 7;
     blend.srcAlphaBlendFactor = blend.srcColorBlendFactor;
     blend.dstAlphaBlendFactor = blend.dstColorBlendFactor;
     blend.writeMask = 15;
@@ -6077,8 +6087,8 @@ void submit(MaterialLookup lookup, const float *eye) {
     remixapi_InstanceIdentityEXT identity = {};
     identity.sType = REMIXAPI_STRUCT_TYPE_INSTANCE_IDENTITY_EXT;
     identity.pNext = &order;
-    identity.instanceId = group.id;
-    identity.classification = REMIXAPI_INSTANCE_STATIC_EXT;
+    identity.instanceId = group.additive ? 0 : group.id;
+    identity.classification = group.additive ? REMIXAPI_INSTANCE_RASTER_ONLY_EXT : REMIXAPI_INSTANCE_STATIC_EXT;
     identity.rasterVisible = 1;
     info.pNext = &identity;
     info.mesh = group.mesh;
