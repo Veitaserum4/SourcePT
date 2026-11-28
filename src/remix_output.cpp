@@ -1019,6 +1019,12 @@ void refreshPartialTexture(const void *texture);
 // for the draw's (a key of g_textures, no D3D texture), or null; and the
 // transform its instance takes (scale, offset: g_drawTexcoord).
 const void *twoTextureFor(const Draw &d, float texcoord[4]);
+// What an additive lit glass material shows on its glass (additiveOverlayFor,
+// below the render-target contents): the texture that stands for the draw's,
+// or null. g_overlayDraw: onDraw is drawing that layer, on this side of the
+// sheet (1, -1; 0: no).
+const void *additiveOverlayFor();
+int g_overlayDraw = 0;
 // onDraw: the draw's instance samples its texture at uv x scale + offset
 // (remixapi_InstanceInfoTexcoordTransformEXT), or null.
 const float *g_drawTexcoord = nullptr;
@@ -6363,11 +6369,30 @@ void onDraw(const Draw &d) {
   // draw takes as a surface, not an additive layer (see `glass` below).
   if (d.blend && d.blendOp == D3DBLENDOP_ADD && d.dstBlend == D3DBLEND_ONE) {
     const engine_materials::Bound &b = engine_materials::bound();
-    if (b.known && b.additive && b.translucent && !b.decal && nameStarts(b.shader, "vertexlitgeneric") &&
+    if (b.known && b.additive && b.translucent && !b.decal &&
+        (b.lightmapped || nameStarts(b.shader, "vertexlitgeneric")) &&
         bsp::refractMaterial(engine_materials::currentName())) {
       Draw sheet = d;
       sheet.blend = sheet.alphaTest = false;
-      return onDraw(sheet);
+      onDraw(sheet);
+      // Over the sheet, what the material's texture puts on the glass
+      // (additiveOverlayFor): a layer blended by alpha, lit by the path tracer.
+      if (const void *picture = additiveOverlayFor()) {
+        Draw layer = d;
+        layer.texture0 = picture;
+        layer.srcBlend = D3DBLEND_SRCALPHA;
+        layer.dstBlend = D3DBLEND_INVSRCALPHA;
+        if (layer.separateAlpha && layer.dstBlendAlpha == D3DBLEND_ONE)
+          layer.dstBlendAlpha = D3DBLEND_INVSRCALPHA;
+        // Once on each side of the sheet: seen through the glass the layer
+        // does not show, so a pane had its picture from one room only.
+        for (const int side : {1, -1}) {
+          g_overlayDraw = side;
+          onDraw(layer);
+        }
+        g_overlayDraw = 0;
+      }
+      return;
     }
   }
   if (additivePaint && d.blend && d.blendOp == D3DBLENDOP_ADD && d.srcBlend == D3DBLEND_SRCALPHA &&
@@ -7651,7 +7676,8 @@ void onDraw(const Draw &d) {
   // glass the map's Refract brushes get instead (bsp::refractMaterial).
   const remixapi_MaterialHandle glass = !mirror && bound.known &&
                                                 (nameStarts(bound.shader, "refract") ||
-                                                 (!d.blend && bound.additive && nameStarts(bound.shader, "vertexlitgeneric")))
+                                                 (!d.blend && bound.additive &&
+                                                  (bound.lightmapped || nameStarts(bound.shader, "vertexlitgeneric"))))
                                             ? bsp::refractMaterial(engine_materials::currentName())
                                             : nullptr;
   if (glass) {
@@ -7835,6 +7861,14 @@ void onDraw(const Draw &d) {
       for (auto &bone : inst.bones)
         premultiply(cameraToWorld, bone.matrix);
   }
+  // The layer over a glass sheet (additiveOverlayFor) is the sheet's own
+  // geometry: moved a little, by a vector few planes contain, it is not in
+  // the sheet's surface, where which of the two a ray met first was
+  // arbitrary. One to each side (see the draws): the one before the glass
+  // shows.
+  if (g_overlayDraw && inst.bones.empty())
+    for (int i = 0; i < 3; ++i)
+      inst.transform[i][3] += 0.06f * float(g_overlayDraw);
   // Panels drawn in the world (cam.Start3D2D and the surface library: a
   // screen's black backing, the picture over it, the text over that) lie in
   // one plane, and the game shows them in the order it draws them: each
@@ -10520,6 +10554,81 @@ const void *twoTextureFor(const Draw &d, float texcoord[4]) {
       queued = std::move(image);
       return nullptr;
     }
+  g_targetPixels.push_back(std::move(image));
+  return nullptr;
+}
+} // namespace
+
+// An additive lit material drawn as path-traced glass (bsp_world's
+// additiveGlass) still has a picture: the game adds texture x alpha x light
+// over what is behind (a breakable pane's frosting with clear stripes along
+// its foot, glass/glasswindow_frosted_break001a). The sheet
+// alone is clear glass. The picture goes over it as a layer the path tracer
+// lights: coverage alpha x m and colour texture / m (m the texture's
+// brightest channel there, linear), which lit adds what the game added and
+// hides that share of what is behind. Made once per material from its VTF,
+// with mips. OPENREMIX_PROXY_ADDITIVE_GLASS_PICTURE=0: the sheet alone.
+// Render thread.
+struct AdditiveOverlay {
+  bool failed = false, queued = false;
+};
+std::unordered_map<std::string, std::unique_ptr<AdditiveOverlay>> g_additiveOverlays; // by material
+namespace {
+const void *additiveOverlayFor() {
+  static const bool enabled = [] {
+    char v[8] = {};
+    return !(GetEnvironmentVariableA("OPENREMIX_PROXY_ADDITIVE_GLASS_PICTURE", v, sizeof(v)) && v[0] == '0');
+  }();
+  const char *name = engine_materials::currentName();
+  if (!enabled || !g_ready || !name || !*name)
+    return nullptr;
+  auto &slot = g_additiveOverlays[name];
+  if (!slot)
+    slot = std::make_unique<AdditiveOverlay>();
+  auto &o = *slot;
+  if (o.failed)
+    return nullptr;
+  const void *key = &o;
+  std::lock_guard<std::recursive_mutex> lock(g_textureLock);
+  if (const auto record = g_textures.find(key); record != g_textures.end() && record->second)
+    return key;
+  for (const auto &queued : g_targetPixels)
+    if (queued.texture == key)
+      return nullptr;
+  uint32_t width = 0, height = 0;
+  std::vector<uint8_t> rgba;
+  if (!bsp::textureRgba(engine_materials::currentTextureName("$basetexture"), width, height, rgba) || !width || !height ||
+      uint64_t(width) * height > 2048u * 2048u || rgba.size() != size_t(width) * height * 4) {
+    o.failed = true;
+    return nullptr;
+  }
+  // Only a texture whose alpha says where the picture is: one without (a
+  // tube's, clear_tubes_glass) is a grey film over all of the glass, which
+  // lit by a lamp nearby made the tube a white pipe again.
+  bool shaped = false;
+  for (size_t i = 3; i < rgba.size() && !shaped; i += 4)
+    shaped = rgba[i] != 255;
+  if (!shaped) {
+    o.failed = true;
+    return nullptr;
+  }
+  float linear[256];
+  for (int i = 0; i < 256; ++i) {
+    const float c = i / 255.f;
+    linear[i] = c <= 0.04045f ? c / 12.92f : std::pow((c + 0.055f) / 1.055f, 2.4f);
+  }
+  TargetPixels image = {key, width, height, D3DFMT_A8R8G8B8, {}, true};
+  image.pixels.resize(rgba.size());
+  for (size_t i = 0; i < rgba.size(); i += 4) {
+    const float c[3] = {linear[rgba[i]], linear[rgba[i + 1]], linear[rgba[i + 2]]};
+    const float top = std::max({c[0], c[1], c[2]});
+    for (int k = 0; k < 3; ++k) {
+      const float v = top > 0 ? c[k] / top : 1;
+      const float encoded = v <= 0.0031308f ? v * 12.92f : 1.055f * std::pow(v, 1 / 2.4f) - 0.055f;
+      image.pixels[i + size_t(2 - k)] = uint8_t(std::clamp(encoded * 255 + 0.5f, 0.f, 255.f));
+    }
+    image.pixels[i + 3] = uint8_t(std::clamp(rgba[i + 3] * top + 0.5f, 0.f, 255.f));
+  }
   g_targetPixels.push_back(std::move(image));
   return nullptr;
 }

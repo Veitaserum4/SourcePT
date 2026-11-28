@@ -2131,6 +2131,10 @@ void loadRefract(const KeyValues &kv, const std::string &identity, Material &mat
 // blended by alpha (opaque) nor added unlit (the proxy's additive draws: a
 // white tube in a dark room). It is the path-traced sheet a Refract material
 // gets, without a normal map, barely tinted, towards its $envmaptint.
+// Likewise a brush entity's pane, LightmappedGeneric with the same three
+// (glass/glasswindow_frosted_break001a on Portal's func_breakable_surf: a
+// white haze over the room behind it), whatever its texture's alpha: the game
+// shows it all but clear.
 // OPENREMIX_PROXY_ADDITIVE_GLASS=0: an additive draw.
 bool additiveGlass(const KeyValues &kv, refract::Description &glass) {
   static const bool enabled = [] {
@@ -2142,7 +2146,8 @@ bool additiveGlass(const KeyValues &kv, refract::Description &glass) {
     return it != kv.values.end() && std::atoi(it->second.c_str()) != 0;
   };
   const auto base = kv.values.find("$basetexture");
-  if (!enabled || kv.shader != "vertexlitgeneric" || !flag("$additive") || !flag("$translucent") ||
+  const bool lightmapped = kv.shader == "lightmappedgeneric";
+  if (!enabled || (kv.shader != "vertexlitgeneric" && !lightmapped) || !flag("$additive") || !flag("$translucent") ||
       flag("$selfillum") || flag("$decal") || !kv.values.count("$envmap") || base == kv.values.end())
     return false;
   std::vector<uint8_t> header;
@@ -2150,7 +2155,7 @@ bool additiveGlass(const KeyValues &kv, refract::Description &glass) {
   if (!fs::read(vtfPath(lower(base->second)), header, 0, 64) || header.size() < 64 || std::memcmp(header.data(), "VTF", 4))
     return false;
   std::memcpy(&flags, header.data() + 20, sizeof(flags));
-  if (flags & 0x3000) // one-bit or eight-bit alpha: the texture says where the glass is
+  if (!lightmapped && (flags & 0x3000)) // one-bit or eight-bit alpha: the texture says where the glass is
     return false;
   float tint[3] = {1, 1, 1};
   if (const auto it = kv.values.find("$envmaptint"); it != kv.values.end()) {
