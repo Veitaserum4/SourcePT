@@ -144,16 +144,16 @@ jobs:
           python3 -c "import shutil; shutil.make_archive('shaderapidx9-x86', 'zip', '_dist')"
           gh release upload nightly shaderapidx9-x86.zip --clobber
 
-  # Both proxies with the OpenRemix runtime, ready to unpack into a game's
-  # binaries directory: the jobs' artifacts above and the runtime of
-  # OpenRemix's own nightly release (openremix-windows-x64.zip, without its
-  # debug symbols). A rolling prerelease of its own, "nightly-bundle": the
-  # launcher's "nightly" stays as it is.
-  #   sourcept-x64.zip (bin/win64, bin/x64): shaderapidx9.dll, openremix/
-  #   sourcept-x86.zip (bin): shaderapidx9.dll, remix_bridge.dll, openremix/
-  #     (the runtime and openremix_bridge_host.exe)
-  # In each, the game's own shaderapidx9.dll is renamed shaderapidx9_orig.dll
-  # first (building.md).
+  # Both proxies and the OpenRemix runtime in one package: the jobs' artifacts
+  # above and the runtime of OpenRemix's own nightly release
+  # (openremix-windows-x64.zip, without its debug symbols), once. A rolling
+  # prerelease of its own, "nightly-bundle": the launcher's "nightly" stays as
+  # it is. sourcept.zip:
+  #   x64/        shaderapidx9.dll
+  #   x86/        shaderapidx9.dll, remix_bridge.dll,
+  #               openremix/openremix_bridge_host.exe
+  #   openremix/  the runtime (both use it)
+  #   README.txt  how to install (below)
   bundle:
     needs: [build, build-x86]
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
@@ -181,14 +181,24 @@ jobs:
           unzip -q openremix-windows-x64.zip -d runtime
           find runtime -name '*.pdb' -delete
           test -f runtime/remix.dll
-          mkdir -p x64/openremix x86/openremix
-          cp -r runtime/. x64/openremix/
-          cp -r runtime/. x86/openremix/
           test -f x64/shaderapidx9.dll
           test -f x86/shaderapidx9.dll -a -f x86/remix_bridge.dll -a -f x86/openremix/openremix_bridge_host.exe
-          (cd x64 && zip -q -r ../sourcept-x64.zip .)
-          (cd x86 && zip -q -r ../sourcept-x86.zip .)
-          ls -l sourcept-x64.zip sourcept-x86.zip
+          mkdir package
+          mv x64 x86 package/
+          mv runtime package/openremix
+          cat > package/README.txt <<'TEXT'
+          SourcePT with the OpenRemix runtime
+
+          In the game's binaries directory (64-bit games: bin/win64 for Garry's
+          Mod, bin/x64 for the others; 32-bit games: bin):
+
+          1. Rename the game's shaderapidx9.dll to shaderapidx9_orig.dll.
+          2. Copy in the contents of x64 (64-bit games) or x86 (32-bit games).
+          3. Copy in the openremix folder (32-bit games: merge it with the one
+             from x86).
+          TEXT
+          (cd package && zip -q -r ../sourcept.zip .)
+          ls -l sourcept.zip
 
       - name: Publish nightly bundle release
         env:
@@ -202,4 +212,8 @@ jobs:
           else
             gh release create nightly-bundle --target "$GITHUB_SHA" --title "$title" --notes "$notes" --prerelease
           fi
-          gh release upload nightly-bundle sourcept-x64.zip sourcept-x86.zip --clobber
+          gh release upload nightly-bundle sourcept.zip --clobber
+          # The per-architecture zips of this release's first build.
+          for old in sourcept-x64.zip sourcept-x86.zip; do
+            gh release delete-asset nightly-bundle "$old" --yes 2>/dev/null || true
+          done
