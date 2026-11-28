@@ -6338,6 +6338,10 @@ void onDraw(const Draw &d) {
   // dark. It is painted as an alpha decal instead: covered by texture alpha,
   // coloured by the texture, lit by the path tracer. Unlit additive decals
   // (glows) stay additive. OPENREMIX_PROXY_ADDITIVE_PAINT=0: additive.
+  // Likewise a model's lit $additive glass without $decal or $selfillum
+  // (Portal's models/props_bts/glados_platform_glass, a hexagon grating in
+  // its alpha: in the dark it shone at its texture's full brightness, and
+  // looked like a lamp that lit nothing).
   static const bool additivePaint = [] {
     char v[8] = {};
     return !(GetEnvironmentVariableA("OPENREMIX_PROXY_ADDITIVE_PAINT", v, sizeof(v)) && v[0] == '0');
@@ -6345,8 +6349,9 @@ void onDraw(const Draw &d) {
   if (additivePaint && d.blend && d.blendOp == D3DBLENDOP_ADD && d.srcBlend == D3DBLEND_SRCALPHA &&
       d.dstBlend == D3DBLEND_ONE) {
     const engine_materials::Bound &b = engine_materials::bound();
-    if (b.known && b.decal && b.additive && b.translucent &&
-        (b.lightmapped || nameStarts(b.shader, "vertexlitgeneric"))) {
+    const bool vertexLit = b.known && nameStarts(b.shader, "vertexlitgeneric");
+    if (b.known && b.additive && b.translucent &&
+        (b.decal ? b.lightmapped || vertexLit : vertexLit && !(b.flags & (1 << 6)))) {
       Draw paint = d;
       paint.dstBlend = D3DBLEND_INVSRCALPHA;
       if (paint.separateAlpha && paint.dstBlendAlpha == D3DBLEND_ONE)
