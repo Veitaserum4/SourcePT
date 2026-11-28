@@ -1,11 +1,13 @@
-// The x86 games (Left 4 Dead 2, Half-Life 2 RTX, Portal 2): the runtime's own UI
-// (remix_ui.h). OpenRemix runs in the bridge's 64-bit host process, its
-// window and SDL input there: F12 on the game window toggles the UI
-// (SetUIState ADVANCED / NONE), and while it is open the game window's input
-// is forwarded to the host (remix_bridge.dll!remixapi_bridge_InjectInputEXT)
-// instead of the game, as l4d2-rtx's imgui.cpp did. Key-ups still reach the
-// game (no stuck keys); raw mouse input (WM_INPUT) does not (it would turn the
-// camera). The engine shows the OS cursor meanwhile
+// The x86 games: the runtime's own UI (remix_ui.h). OpenRemix runs in the
+// bridge's 64-bit host process, its window and SDL input there. The game
+// window's keys are forwarded to the host (remix_bridge.dll!
+// remixapi_bridge_InjectInputEXT) so that the runtime sees its own shortcuts
+// (the UI's: Alt+X unless its settings say otherwise), and the UI state it
+// leaves is followed (GetUIState, which the bridge answers from the last
+// frame the host executed). While the UI is open the window's input goes to
+// the host instead of the game, as l4d2-rtx's imgui.cpp did. Key-ups still
+// reach the game (no stuck keys); raw mouse input (WM_INPUT) does not (it
+// would turn the camera). The engine shows the OS cursor meanwhile
 // (ISurface::SetCursorAlwaysVisible, game.h; Portal 2: an input context of
 // the proxy's on top of the input stack, which also stops the mouse look).
 // The library loader (remixapi_lib_*) is remix_output's.
@@ -144,12 +146,51 @@ void setCursorVisible(bool visible) {
 }
 #endif
 
-void setActive(bool active) {
+// The UI opened or closed: the window's input and the cursor follow.
+void follow(bool active) {
   g_active = active;
   ++g_toggles;
-  g_api->SetUIState(active ? REMIXAPI_UI_STATE_ADVANCED : REMIXAPI_UI_STATE_NONE);
   inject(Focus, 0, active);
   setCursorVisible(active);
+}
+
+// A state asked of the runtime (the toggle message, open()): -1 none. The
+// answer to GetUIState is a frame or two behind, and is not followed until it
+// agrees (or a second has passed: the runtime kept its own).
+int g_requested = -1;
+DWORD g_requestedAt = 0;
+
+void setActive(bool active) {
+  g_api->SetUIState(active ? REMIXAPI_UI_STATE_ADVANCED : REMIXAPI_UI_STATE_NONE);
+  g_requested = active;
+  g_requestedAt = GetTickCount();
+  follow(active);
+}
+
+// Follows the UI state the runtime left (its shortcut, its own close button).
+void poll() {
+  if (!g_api->GetUIState)
+    return;
+  const bool open = g_api->GetUIState() != REMIXAPI_UI_STATE_NONE;
+  if (g_requested >= 0) {
+    if (open != (g_requested != 0) && GetTickCount() - g_requestedAt < 1000)
+      return;
+    g_requested = -1;
+  }
+  if (open != g_active)
+    follow(open);
+}
+
+// After a key or a click the host answers within a frame or two: asked again
+// for a while, since no message need follow (kPollTimer on the game window).
+constexpr UINT_PTR kPollTimer = 0x4f52554b;
+constexpr UINT kPollInterval = 30, kPollTicks = 34; // a second
+unsigned g_pollTicks = 0;
+
+void pollSoon(HWND window) {
+  if (!g_pollTicks)
+    SetTimer(window, kPollTimer, kPollInterval, nullptr);
+  g_pollTicks = kPollTicks;
 }
 
 // True: the message was taken for the UI.
@@ -178,15 +219,31 @@ bool forward(UINT message, WPARAM w, LPARAM l) {
     setActive(!g_active);
     return 0;
   }
-  if (w == VK_F12 && (message == WM_KEYDOWN || message == WM_KEYUP)) {
-    if (message == WM_KEYUP) {
-      setActive(!g_active);
-      return CallWindowProcW(g_previous, window, message, w, l);
-    }
+  if (message == WM_TIMER && w == kPollTimer) {
+    poll();
+    if (!g_pollTicks || !--g_pollTicks)
+      KillTimer(window, kPollTimer);
     return 0;
   }
-  if (g_active && forward(message, w, l))
+  const bool keyDown = message == WM_KEYDOWN || message == WM_SYSKEYDOWN;
+  const bool key = keyDown || message == WM_KEYUP || message == WM_SYSKEYUP;
+  const bool click = message == WM_LBUTTONUP || message == WM_RBUTTONUP || message == WM_MBUTTONUP;
+  if (key || click) {
+    poll();
+    pollSoon(window);
+  }
+  if (!g_active) {
+    // The game keeps its keys; the runtime sees them for its shortcuts (a
+    // held key's repeats are the game's alone). Without the focus the
+    // modifiers the host holds are let go (Alt+Tab: Alt's key-up goes to the
+    // next window).
+    if (key && !(keyDown && (l & (1 << 30))))
+      inject(Key, uint32_t(w), keyDown);
+    else if (message == WM_KILLFOCUS || message == WM_SETFOCUS)
+      inject(Focus, 0, message == WM_SETFOCUS);
+  } else if (forward(message, w, l)) {
     return 0;
+  }
   return CallWindowProcW(g_previous, window, message, w, l);
 }
 
@@ -212,6 +269,9 @@ void uninstall() {
     return;
   if (GetWindowLongPtrW(g_window, GWLP_WNDPROC) == reinterpret_cast<LONG_PTR>(&windowProc))
     SetWindowLongPtrW(g_window, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(g_previous));
+  if (g_pollTicks)
+    KillTimer(g_window, kPollTimer);
+  g_pollTicks = 0;
   if (g_active)
     setCursorVisible(false);
   g_active = false;
@@ -226,7 +286,7 @@ void open() {
 }
 
 void dumpStatistics(FILE *out) {
-  std::fprintf(out, "   Remix UI (F12, bridge host): %s; open %d, toggles %u, events forwarded %llu, input %s\n",
+  std::fprintf(out, "   Remix UI (the runtime's shortcut, bridge host): %s; open %d, toggles %u, events forwarded %llu, input %s\n",
                g_status, int(g_active.load()), g_toggles.load(),
                static_cast<unsigned long long>(g_forwarded.load()), g_injectState);
 #ifdef PROXY_GAME_PORTAL2

@@ -1132,8 +1132,11 @@ HRESULT STDMETHODCALLTYPE present(IDirect3DDevice9 *dev, const RECT *src, const 
   return hr;
 }
 
+void releaseOccluders();
+
 HRESULT STDMETHODCALLTYPE reset(IDirect3DDevice9 *dev, D3DPRESENT_PARAMETERS *pp) {
   skycap::release(); // D3DPOOL_DEFAULT targets must go before Reset
+  releaseOccluders(); // in the default pool on a 9Ex device; made again at the next query
   targetread::release();
   remix::onCreateDevice(nullptr, pp);
   const HRESULT hr = g_reset(dev, pp);
@@ -1607,10 +1610,17 @@ bool occludersReady(IDirect3DDevice9 *dev) {
   // Lock/Unlock through each object's own vtable. Native D3D9 can use different
   // implementations for managed and default-pool buffers; an entry point saved
   // from a game buffer is not valid for these objects.
-  if (FAILED(g_createVertexBuffer(dev, vbBytes, D3DUSAGE_WRITEONLY, D3DFVF_XYZ, D3DPOOL_MANAGED, &g_occluders.vb,
-                                  nullptr)) ||
-      FAILED(g_createIndexBuffer(dev, ibBytes, D3DUSAGE_WRITEONLY, D3DFMT_INDEX32, D3DPOOL_MANAGED, &g_occluders.ib,
-                                 nullptr)))
+  // A Direct3D 9Ex device (Source SDK 2013 Singleplayer's) has no managed
+  // pool: the call fails there, and the default pool is used, whose buffers
+  // such a device does not lose. (No occluders were ever made on it, and
+  // every glow was held visible instead: sprites showed through walls.)
+  D3DPOOL pool = D3DPOOL_MANAGED;
+  if (FAILED(g_createVertexBuffer(dev, vbBytes, D3DUSAGE_WRITEONLY, D3DFVF_XYZ, pool, &g_occluders.vb, nullptr))) {
+    pool = D3DPOOL_DEFAULT;
+    if (FAILED(g_createVertexBuffer(dev, vbBytes, D3DUSAGE_WRITEONLY, D3DFVF_XYZ, pool, &g_occluders.vb, nullptr)))
+      return false;
+  }
+  if (FAILED(g_createIndexBuffer(dev, ibBytes, D3DUSAGE_WRITEONLY, D3DFMT_INDEX32, pool, &g_occluders.ib, nullptr)))
     return false;
   void *data = nullptr;
   if (FAILED(g_occluders.vb->Lock(0, vbBytes, &data, 0)) || !data)
@@ -1702,9 +1712,13 @@ HRESULT STDMETHODCALLTYPE queryGetData(IDirect3DQuery9 *query, void *data, DWORD
   }
   if (hr == S_OK && data && size >= 4 && query->GetType() == D3DQUERYTYPE_OCCLUSION) {
 #if defined(PROXY_GAME_SDK2013SP_X32)
-    // Raytracing renders occluded entities; prevent the engine from culling
-    // characters or enemies when raster occluder depth tests return 0 pixels.
-    *static_cast<DWORD *>(data) = std::max<DWORD>(*static_cast<DWORD *>(data), 1);
+    // Without the map's occluders (drawOccluders: none before the BSP world
+    // has them) nothing was drawn for the query to be tested against, and
+    // every glow would count as hidden: visible then. With them the answer
+    // stands, as in the other games: a sprite behind a wall is hidden (this
+    // was "at least 1" always, and sprites showed through walls).
+    if (!g_occluders.triangles)
+      *static_cast<DWORD *>(data) = std::max<DWORD>(*static_cast<DWORD *>(data), 1);
 #endif
     ++(*static_cast<const DWORD *>(data) ? g_stats.queriesVisible : g_stats.queriesHidden);
   }

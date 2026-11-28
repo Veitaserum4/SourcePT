@@ -521,13 +521,19 @@ constexpr char kCommandLineExport[] = "CommandLine_Tier0";
 #endif
 
 // Whether the engine may draw its flashlight passes (every lit surface again,
-// additive, the projected texture's cookie as texture 0) while engine_lights
-// path traces the projected textures: remix_output then drops what looks like
-// one. GMod: its world pass is not the iterator engine_lights suppresses.
+// additive, the projected texture's cookie as texture 0; decals too, as
+// SRCALPHA/ONE) while engine_lights path traces the projected textures:
+// remix_output then drops what looks like one. GMod: its world pass is not the
+// iterator engine_lights suppresses. The Source SDK 2013 x86 engines and
+// Fistful of Frags: their engine_lights (sdk2013_x32_engine.cpp,
+// fof_engine.cpp) reads the projected textures and leaves the engine's passes
+// alone, which without this lit every decal in the beam at full brightness.
 // Portal 2: never, r_flashlightrender is forced 0 (x86_engine.cpp), so none of
-// its additive draws is taken for one. L4D2 and Half-Life 2 RTX have no
-// projected textures (engine_lights::current() is null).
-#ifdef PROXY_GAME_GMOD
+// its additive draws is taken for one. L4D2, Half-Life 2 RTX and Source SDK
+// 2013 Multiplayer x64 have no projected textures (engine_lights::current()
+// is null).
+#if defined(PROXY_GAME_GMOD) || defined(PROXY_GAME_SDK2013SP_X32) || defined(PROXY_GAME_SDK2013MP_X32) || \
+    defined(PROXY_GAME_FOF)
 constexpr bool kEngineFlashlightPasses = true;
 #else
 constexpr bool kEngineFlashlightPasses = false;

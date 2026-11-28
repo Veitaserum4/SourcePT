@@ -15,7 +15,7 @@
 // engine::install (x86_engine.cpp: world lists, overlays, static props, the
 // map, cvars, anti-culling; L4D2's flashlights, l4d2.h). Half-Life 2 RTX has
 // none yet (hl2rtx_engine.cpp). All three have remix_ui (bridge_ui.cpp: the
-// runtime's UI in the bridge host, F12).
+// runtime's UI in the bridge host).
 #include "engine_lights.h"
 #include "engine_nocull.h"
 #include "engine_patches.h"

@@ -7520,8 +7520,18 @@ void onDraw(const Draw &d) {
         }
       }
     }
-    if (decalTex)
+    if (decalTex) {
       inst.material = materialFor(decalTex, shading, nearest);
+      // A decal sampled clamped is not repeated over its model, as in the
+      // other games' branch below (the sampler is stage 0's: only when the
+      // decal's texture is that stage's).
+      if (lifted && decalTex == d.texture0 && clampedSampler(d.samplerStates, 0)) {
+        if (const remixapi_MaterialHandle clamped = clampedMaterialFor(decalTex, nearest)) {
+          inst.material = clamped;
+          ++g_stats.decalClamped;
+        }
+      }
+    }
     if (!inst.material) {
       for (int s = 0; s < 8; ++s) {
         if (d.stageTextures[s] && d.stageTextures[s] != decalTex) {
