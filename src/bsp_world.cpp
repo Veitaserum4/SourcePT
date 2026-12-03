@@ -2498,10 +2498,12 @@ SecondLayer secondLayer(int base, bool use) {
     KeyValues kv;
     bool world = false;
     if (loadMaterial(g_world.materials[base].name, kv))
-      // LightmappedGeneric takes a $basetexture2 too, but does not blend it by
-      // the displacement's alpha: gm_flatgrass paints alpha on FLATGRASS
-      // (LightmappedGeneric) plates and the game shows the first texture there.
-      for (const char *shader : {"worldvertextransition", "lightmapped_4wayblend"})
+      // LightmappedGeneric blends a $basetexture2 by the displacement's alpha
+      // as WorldVertexTransition does (Black Mesa's dm_undertow: sand over
+      // concrete, CONCRETE_FLOOR_SAND01; gm_flatgrass's FLATGRASS, whose two
+      // grass textures are hard to tell apart, shows another texture given as
+      // its second exactly where its alpha is painted).
+      for (const char *shader : {"worldvertextransition", "lightmapped_4wayblend", "lightmappedgeneric"})
         world |= kv.shader.rfind(shader, 0) == 0;
     // OPENREMIX_PROXY_BSP_LAYERS=0: the first texture alone, as before.
     static const bool enabled = [] {
