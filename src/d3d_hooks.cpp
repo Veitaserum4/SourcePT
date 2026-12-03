@@ -492,7 +492,7 @@ bool paintedDraw();
 
 // Render-target textures the scene samples (requestTargetContents). D3D
 // rasterizes nothing else: their 2D draws are let through, and when the
-// target is left its image is read back, reduced to at most kReadSize a side
+// target is left its image is read back, reduced to at most kReadSize on its longer side
 // (a readback costs about 1.3 ms per MiB here, and the upload more).
 // A target that receives 3D draws, or draws that write a depth buffer, is a
 // scene view (water reflection, shadows) and is left alone for good. A 2D
@@ -516,7 +516,9 @@ bool paintedDraw();
 // used to be read in frame N and applied after its Present).
 // OPENREMIX_PROXY_TARGET_READ_DEFER=0 locks at once, as before.
 namespace targetread {
-constexpr uint32_t kReadSize = 256, kMaxSize = 1024, kWantedFrames = 30, kChainFrames = 600;
+// kMaxSize: a screen-sized menu (VRMod's spawn and context menus are drawn
+// at ScrW x ScrH) is read too; kReadSize keeps its text legible.
+constexpr uint32_t kReadSize = 1024, kMaxSize = 4096, kWantedFrames = 30, kChainFrames = 600;
 struct Live {
   bool scene = false, dirty = false;
   bool requested = false, chained = false;
@@ -2442,7 +2444,10 @@ void read(IDirect3DDevice9 *dev, const void *texture, Live &live, IDirect3DSurfa
     return !(GetEnvironmentVariableA("OPENREMIX_PROXY_TARGET_READ_DEFER", v, sizeof(v)) && v[0] == '0');
   }();
   const TargetTexture &target = g_targetTextures[texture];
-  const uint32_t width = std::min(target.width, kReadSize), height = std::min(target.height, kReadSize);
+  // At most kReadSize on the longer side, the aspect kept.
+  const uint32_t longer = std::max(target.width, target.height);
+  const uint32_t width = longer <= kReadSize ? target.width : std::max(1u, target.width * kReadSize / longer);
+  const uint32_t height = longer <= kReadSize ? target.height : std::max(1u, target.height * kReadSize / longer);
   // The image of an earlier frame first: its surface receives the new copy.
   // (A copy issued earlier in this frame is not waited for: the new one
   // replaces it.)
