@@ -1,4 +1,7 @@
-// Entropy : Zero 2: the engine side.
+// Source SDK 2013 x86, Singleplayer (Source SDK Base 2013 Singleplayer, Entropy
+// : Zero 2) and Multiplayer (Source SDK Base 2013 Multiplayer): the engine
+// side, the same interfaces and slots in both (each read in its engine.dll,
+// materialsystem.dll and vstdlib.dll).
 // Wraps IVRenderView::DrawWorldLists and COverlayMgr::RenderOverlays,
 // announces map changes to load the BSP world and its lights,
 // forces anti-culling and shadow cvars,
@@ -101,10 +104,10 @@ void noteLevel() {
   char text[320];
   if (g_level[0]) {
     std::snprintf(text, sizeof(text), "openremix:map %s", g_level);
-    proxy::diag::stage("EZ2: map changed to %s", g_level);
+    proxy::diag::stage("SDK 2013: map changed to %s", g_level);
   } else {
     std::snprintf(text, sizeof(text), "openremix:map");
-    proxy::diag::stage("EZ2: map unloaded");
+    proxy::diag::stage("SDK 2013: map unloaded");
   }
   marker(text);
 }
@@ -214,7 +217,7 @@ void applyCvars() {
       "mat_softwareskin 0\n"
       "cl_brushfastpath 0\n"
       "cl_tlucfastpath 0\n");
-  proxy::diag::stage("EZ2: anti-culling and render cvars applied");
+  proxy::diag::stage("SDK 2013: anti-culling and render cvars applied");
 }
 
 // subobject: the base-class subobject's offset whose vtable is wanted (its
@@ -283,7 +286,6 @@ void **findRttiVtable(HMODULE module, const char *typeName, int32_t subobject = 
   return nullptr;
 }
 
-#ifdef PROXY_GAME_EZ2
 // IVEngineClient::CullBox (slot 33, as in the 2013 SDK's cdll_int.h): the
 // client's leaf system drops each entity whose box is outside the view
 // frustum (CollateRenderablesInLeaf; r_PortalTestEnts 0 asks this instead of
@@ -302,7 +304,7 @@ void installNoCull() {
     return;
   void **vtable = *static_cast<void ***>(g_engineClient);
   if (swapSlot(&vtable[kSlotCullBox], reinterpret_cast<void *>(&cullBox), reinterpret_cast<void **>(&g_cullBox)))
-    proxy::diag::stage("EZ2: IVEngineClient::CullBox hooked (entities kept off screen)");
+    proxy::diag::stage("SDK 2013: IVEngineClient::CullBox hooked (entities kept off screen)");
 }
 
 // func_areaportalwindow: a brush (halflife/black, a window imposter) that
@@ -321,12 +323,11 @@ bool installPortalWindows() {
     return false;
   void **vtable = findRttiVtable(client, ".?AVC_FuncAreaPortalWindow@@", 4);
   if (vtable && swapSlot(&vtable[3], reinterpret_cast<void *>(&portalWindowShouldDraw)))
-    proxy::diag::stage("EZ2: C_FuncAreaPortalWindow::ShouldDraw hooked (portal window brushes hidden)");
+    proxy::diag::stage("SDK 2013: C_FuncAreaPortalWindow::ShouldDraw hooked (portal window brushes hidden)");
   else
-    proxy::diag::stage("EZ2: C_FuncAreaPortalWindow's renderable vtable not found");
+    proxy::diag::stage("SDK 2013: C_FuncAreaPortalWindow's renderable vtable not found");
   return true;
 }
-#endif
 
 bool install() {
   static bool installed = false;
@@ -352,28 +353,24 @@ bool install() {
         if (void **overlayVtable = findRttiVtable(engineMod, ".?AVCOverlayMgr@@")) {
           swapSlot(&overlayVtable[7], reinterpret_cast<void *>(&renderOverlays),
                    reinterpret_cast<void **>(&g_renderOverlays));
-          proxy::diag::stage("EZ2: COverlayMgr::RenderOverlays hooked");
+          proxy::diag::stage("SDK 2013: COverlayMgr::RenderOverlays hooked");
         }
       }
 
       engine_lights::install();
-#ifdef PROXY_GAME_EZ2
       installNoCull();
-#endif
 
       installed = true;
-      proxy::diag::stage("EZ2: engine hooks installed successfully (DrawWorldLists, ShadowMgr, GetLevelName)");
+      proxy::diag::stage("SDK 2013: engine hooks installed successfully (DrawWorldLists, ShadowMgr, GetLevelName)");
     }
   }
 
   if (installed) {
     noteLevel();
     applyCvars();
-#ifdef PROXY_GAME_EZ2
     static bool portalWindows = false;
     if (!portalWindows)
       portalWindows = installPortalWindows();
-#endif
   }
 
   return installed;
@@ -521,7 +518,7 @@ bool install() {
                    reinterpret_cast<void **>(&g_origDestroyShadow));
 
   installed = true;
-  proxy::diag::stage("EZ2: engine_lights installed (UpdateFlashlightState slot 16, DestroyShadow slot 1)");
+  proxy::diag::stage("SDK 2013: engine_lights installed (UpdateFlashlightState slot 16, DestroyShadow slot 1)");
   return true;
 }
 

@@ -21,10 +21,10 @@
 #endif
 #ifdef PROXY_GAME_L4D2
 #include "slots_shaderapi_l4d2.h"
-#elif defined(PROXY_GAME_HL2RTX) || defined(PROXY_GAME_EZ2) || defined(PROXY_GAME_FOF)
+#elif defined(PROXY_GAME_HL2RTX) || defined(PROXY_GAME_SDK2013SP_X32) || defined(PROXY_GAME_FOF)
 #include "slots_shaderapi_hl2rtx.h"
-#elif defined(PROXY_GAME_TF2)
-#include "slots_shaderapi_tf2.h"
+#elif defined(PROXY_GAME_SDK2013MP_X64) || defined(PROXY_GAME_SDK2013MP_X32)
+#include "slots_shaderapi_sdk2013mp.h"
 #elif defined(PROXY_GAME_PORTAL2)
 #include "slots_shaderapi_portal2.h"
 #endif
@@ -134,7 +134,8 @@ void appendSwitch(const char *name) {
 }
 
 void forceSwitches() {
-#if defined(PROXY_GAME_GMOD) || defined(PROXY_GAME_HL2RTX) || defined(PROXY_GAME_TF2) || defined(PROXY_GAME_FOF)
+#if defined(PROXY_GAME_GMOD) || defined(PROXY_GAME_HL2RTX) || defined(PROXY_GAME_SDK2013MP_X64) || \
+    defined(PROXY_GAME_SDK2013MP_X32) || defined(PROXY_GAME_FOF)
   // The proxy hooks the original's import of d3d9!Direct3DCreate9 (TF2: its
   // GetProcAddress, d3d_hooks.h). Without -nod3d9ex the shader API asks
   // d3d9.dll for Direct3DCreate9Ex instead (by name, at run time) and creates
@@ -144,8 +145,8 @@ void forceSwitches() {
   // GetProcAddress(d3d9, "Direct3DCreate9Ex").)
   appendSwitch("-nod3d9ex");
 #endif
-#if defined(PROXY_GAME_L4D2) || defined(PROXY_GAME_TF2) || defined(PROXY_GAME_EZ2) || defined(PROXY_GAME_PORTAL2) || \
-    defined(PROXY_GAME_FOF)
+#if defined(PROXY_GAME_L4D2) || defined(PROXY_GAME_SDK2013MP_X64) || defined(PROXY_GAME_SDK2013SP_X32) || defined(PROXY_GAME_PORTAL2) || \
+    defined(PROXY_GAME_SDK2013MP_X32) || defined(PROXY_GAME_FOF)
   // L4D2 (l4d2-rtx's proxy saw the plain device without -nod3d9ex), TF2, EZ2,
   // Portal 2 and Fistful of Frags: the proxy replaces a game module, patches
   // engine code and hooks its vtables, which VAC must never see, so the game
@@ -218,7 +219,7 @@ bool PROXY_THISCALL deviceMgrConnect(proxy::Wrapper *self, CreateInterfaceFn fac
   return connected;
 }
 
-#ifdef PROXY_GAME_EZ2
+#ifdef PROXY_GAME_SDK2013SP_X32
 // IShaderDeviceMgr slot 1: void Disconnect() (IAppSystem).
 void PROXY_THISCALL deviceMgrDisconnect(proxy::Wrapper *self) {
   using Fn = void(PROXY_THISCALL *)(void *);
@@ -390,7 +391,7 @@ const KnownInterface kKnown[] = {
     {"ShaderDeviceMgr001",
      [](proxy::Kind *k) {
        proxy::setHook(k, 0, reinterpret_cast<void *>(&deviceMgrConnect));
-#ifdef PROXY_GAME_EZ2
+#ifdef PROXY_GAME_SDK2013SP_X32
        proxy::setHook(k, 1, reinterpret_cast<void *>(&deviceMgrDisconnect));
 #endif
        proxy::setHook(k, 2, reinterpret_cast<void *>(&deviceMgrQueryInterface));
@@ -1104,7 +1105,7 @@ BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason, LPVOID) {
   } else if (reason == DLL_PROCESS_DETACH) {
     proxy::diag::uninstall();
   }
-#ifdef PROXY_GAME_EZ2
+#ifdef PROXY_GAME_SDK2013SP_X32
   else if (reason == DLL_PROCESS_DETACH) {
     proxy::diag::uninstall();
   }

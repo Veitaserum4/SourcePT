@@ -53,3 +53,38 @@ EXPORTS
   remixapi_UpdateTextureEXT
   remixapi_UpdateUITextureRegionEXT
   remixapi_bridge_InjectInputEXT
+  remixapi_imgui_BackgroundDrawList_AddCircle
+  remixapi_imgui_BackgroundDrawList_AddText
+  remixapi_imgui_BeginChild
+  remixapi_imgui_BeginPanel
+  remixapi_imgui_Button
+  remixapi_imgui_Checkbox
+  remixapi_imgui_ColorEdit3
+  remixapi_imgui_DragFloat
+  remixapi_imgui_EndChild
+  remixapi_imgui_EndPanel
+  remixapi_imgui_GetDisplaySize
+  remixapi_imgui_GetMousePos
+  remixapi_imgui_InputText
+  remixapi_imgui_IsAnyWindowHovered
+  remixapi_imgui_IsItemHovered
+  remixapi_imgui_IsMouseClicked
+  remixapi_imgui_OptionCheckbox
+  remixapi_imgui_PopID
+  remixapi_imgui_PushID_Int
+  remixapi_imgui_RadioButton
+  remixapi_imgui_RegisterDrawCallback
+  remixapi_imgui_RegisterOverlayCallback
+  remixapi_imgui_SameLine
+  remixapi_imgui_Selectable
+  remixapi_imgui_Separator
+  remixapi_imgui_SetDrawCallbackTitle
+  remixapi_imgui_SetScrollHereY
+  remixapi_imgui_SetTooltip
+  remixapi_imgui_SliderFloat
+  remixapi_imgui_Spacing
+  remixapi_imgui_Text
+  remixapi_imgui_TextColored
+  remixapi_imgui_TextWrapped
+  remixapi_imgui_UnregisterDrawCallback
+  remixapi_imgui_UnregisterOverlayCallback

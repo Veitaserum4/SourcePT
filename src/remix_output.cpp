@@ -61,7 +61,7 @@
 #include <vector>
 
 namespace proxy::remix {
-#if defined(PROXY_GAME_EZ2)
+#if defined(PROXY_GAME_SDK2013SP_X32)
 
 inline bool nameStarts(const char *name, const char *prefix) { return _strnicmp(name, prefix, std::strlen(prefix)) == 0; }
 
@@ -145,7 +145,7 @@ struct Stats {
   std::atomic<uint32_t> decalKinds[5] = {};
   std::atomic<uint32_t> decalByFlag{0}, decalByShader{0}, decalByBias{0}, decalByCategory{0}, decalBiasOnly{0},
       decalMaterialOnly{0}, decalWorld{0}, decalSkinned{0}, decalVertexNormals{0}, decalFaceNormals{0},
-#if defined(PROXY_GAME_EZ2)
+#if defined(PROXY_GAME_SDK2013SP_X32)
       decalVertexColors{0}, decalModulateFade{0}, decalOtherBlend{0}, decalNotItsBlend{0}, decalNoMesh{0},
       decalNoBase{0};
 #else
@@ -379,7 +379,7 @@ struct CpuTexture {
   uint32_t width = 0, height = 0;
   D3DFORMAT format = D3DFMT_UNKNOWN;
   std::vector<uint8_t> data;
-#if defined(PROXY_GAME_EZ2)
+#if defined(PROXY_GAME_SDK2013SP_X32)
   uint32_t version = 1;
 #else
   uint32_t version = 0;
@@ -412,7 +412,7 @@ bool levelLayout(D3DFORMAT format, uint32_t width, uint32_t height, uint32_t &ro
     rowBytes = width * 4;
     rows = height;
     return true;
-#if defined(PROXY_GAME_EZ2)
+#if defined(PROXY_GAME_SDK2013SP_X32)
   case D3DFMT_A8:
   case D3DFMT_L8:
     rowBytes = width;
@@ -447,7 +447,7 @@ bool levelLayout(D3DFORMAT format, uint32_t width, uint32_t height, uint32_t &ro
 
 // CPU copies feed UI textures (RegisterUITexture). GMod's Chromium panels
 // (main menu, DHTML) are A8R8G8B8 textures of up to 2048x2048 or more.
-#if defined(PROXY_GAME_EZ2)
+#if defined(PROXY_GAME_SDK2013SP_X32)
 // Font cache textures (A8 / L8) can also reach up to 2048x2048.
 bool keepCpuCopy(D3DFORMAT format, uint32_t width, uint32_t height) {
   return uint64_t(width) * height <= 4096u * 4096u;
@@ -806,7 +806,7 @@ uint64_t textureHash(const void *texture) {
   if (!texture)
     return 0;
   std::lock_guard<std::recursive_mutex> lock(g_textureLock);
-#if defined(PROXY_GAME_EZ2)
+#if defined(PROXY_GAME_SDK2013SP_X32)
   auto t = findOrRealizeTexture(texture);
   return t ? t->hash : 0;
 }
@@ -1048,7 +1048,7 @@ remixapi_MaterialHandle materialFor(const void *texture, float skyBrightness = 0
     return screenMaterial(slot);
   }
   std::lock_guard<std::recursive_mutex> lock(g_textureLock);
-#if defined(PROXY_GAME_EZ2)
+#if defined(PROXY_GAME_SDK2013SP_X32)
   auto t = findOrRealizeTexture(texture);
   return t ? ensureMaterial(*t, skyBrightness, nearest) : nullptr;
 #else
@@ -1154,7 +1154,7 @@ struct NamedTexture {
 // The runtime texture's hash of the live upload known by `hash` (its own or
 // its opaque alias), or 0. Caller holds g_textureLock.
 uint64_t uploadedTextureHash(uint64_t hash) {
-#if defined(PROXY_GAME_EZ2)
+#if defined(PROXY_GAME_SDK2013SP_X32)
   if (!hash)
     return 0;
   auto found = g_texturesByHash.find(hash);
@@ -1226,7 +1226,7 @@ bool clampedSampler(const DWORD (*samplerStates)[16], uint32_t sampler) {
 // transparent). Otherwise as ensureMaterial.
 remixapi_MaterialHandle clampedMaterialFor(const void *texture, bool nearest = false) {
   std::lock_guard<std::recursive_mutex> lock(g_textureLock);
-#if defined(PROXY_GAME_EZ2)
+#if defined(PROXY_GAME_SDK2013SP_X32)
   auto found = findOrRealizeTexture(texture);
   if (!found)
     return nullptr;
@@ -1266,7 +1266,7 @@ remixapi_MaterialHandle clampedMaterialFor(const void *texture, bool nearest = f
 
 // The lit material of the uploaded texture a name stands for (nullptr: its
 // file gave no hashes, or none of them is uploaded now). For draws whose base
-#if defined(PROXY_GAME_EZ2)
+#if defined(PROXY_GAME_SDK2013SP_X32)
 // texture is not on sampler 0 (onDraw: the Cable shader, decals, particles). The record is held
 // by the engine's D3D texture (g_textures), as a draw's own texture's is.
 remixapi_MaterialHandle materialForName(const std::string &name, bool nearest = false) {
@@ -1674,7 +1674,7 @@ remixapi_MaterialHandle materialFor(const void *texture, const engine_materials:
   const uint64_t maskHash = masked ? maskTextureHash(s.mask) : 0;
   if (masked && !maskHash && !s.pbr.active)
     return materialFor(texture, 0, nearest);
-#if defined(PROXY_GAME_EZ2)
+#if defined(PROXY_GAME_SDK2013SP_X32)
   // Skinned models' self-illumination glows without lighting the scene
   // (unless OPENREMIX_PROXY_EMISSIVE_LIGHTS is 3): their emitters move with
   // every frame's pose, which the runtime rebuilds. A dozen acid antlions
@@ -1684,7 +1684,7 @@ remixapi_MaterialHandle materialFor(const void *texture, const engine_materials:
   bool lights = emissiveLights(s, false);
 #endif
   std::lock_guard<std::recursive_mutex> lock(g_textureLock);
-#if !defined(PROXY_GAME_EZ2)
+#if !defined(PROXY_GAME_SDK2013SP_X32)
   // A Chromium page shown in the world (a media player's screen, an in-world
   // browser: Garry's Mod draws a page's material with g_premultiplied) lights
   // the scene as the screen it is: a few emitters, whose picture changes.
@@ -1700,7 +1700,7 @@ remixapi_MaterialHandle materialFor(const void *texture, const engine_materials:
       _strnicmp(engine_materials::bound().shader, "g_premultiplied", 15) == 0)
     lights = true;
 #endif
-#if defined(PROXY_GAME_EZ2)
+#if defined(PROXY_GAME_SDK2013SP_X32)
   auto t = findOrRealizeTexture(texture);
   if (!t)
     return nullptr;
@@ -1717,7 +1717,7 @@ remixapi_MaterialHandle materialFor(const void *texture, const engine_materials:
     Shading lit = s;
     lit.mode = Shading::Lit;
     if (!maps.use)
-#if defined(PROXY_GAME_EZ2)
+#if defined(PROXY_GAME_SDK2013SP_X32)
       return ensureMaterial(*t, 0, nearest);
     if (EmissiveMaterial *variant = ensureEmissive(*t, lit, 0, false, nullptr, maps, nearest)) {
       countPbr(maps);
@@ -1764,7 +1764,7 @@ remixapi_MaterialHandle materialFor(const void *texture, const engine_materials:
     g_stats.emissiveLightDraws += lights;
     return variant->handle;
   }
-#if defined(PROXY_GAME_EZ2)
+#if defined(PROXY_GAME_SDK2013SP_X32)
   return ensureMaterial(*t, 0, nearest);
 #else
   return ensureMaterial(*it->second, 0, nearest);
@@ -2062,7 +2062,7 @@ enum : uint8_t { kStencilNone, kStencilSource, kStencilSourceOnly, kStencilInsid
 std::vector<StencilGroup> g_stencilGroups;           // this frame's
 std::unordered_map<uint32_t, int> g_stencilCurrent;  // stencil value -> its current group
 std::vector<std::pair<int, bool>> g_uiCommandMasks;  // per g_uiCommands entry: group (-1 none), outside
-#if defined(PROXY_GAME_EZ2)
+#if defined(PROXY_GAME_SDK2013SP_X32)
 // Stencil layers (Entropy : Zero 2's GamepadUI): each panel draws with a
 // lower reference than the one in front of it (GREATEREQUAL, REPLACE), the
 // front one first, so what a panel covered hides the panels behind it.
@@ -2457,7 +2457,7 @@ remixapi_UITextureHandle uiTextureFor(const void *texture) {
   if (it == g_cpuTextures.end())
     return 0;
   auto &t = *it->second;
-#if defined(PROXY_GAME_EZ2)
+#if defined(PROXY_GAME_SDK2013SP_X32)
   const auto id = static_cast<remixapi_UITextureHandle>(reinterpret_cast<uintptr_t>(texture));
 #else
   const auto id = static_cast<remixapi_UITextureHandle>(reinterpret_cast<uintptr_t>(it->second.get()));
@@ -2497,7 +2497,7 @@ remixapi_UITextureHandle uiTextureFor(const void *texture) {
       return id;
     }
   }
-#if defined(PROXY_GAME_EZ2)
+#if defined(PROXY_GAME_SDK2013SP_X32)
   if (!t.registeredVersion || t.registeredVersion != t.version) {
     if (t.data.empty() || !t.width || !t.height)
       return 0;
@@ -2514,7 +2514,7 @@ remixapi_UITextureHandle uiTextureFor(const void *texture) {
       rgba = formats::decodeBC1(t.data.data(), t.width, t.height);
     } else if (t.format == D3DFMT_DXT5) {
       rgba = formats::decodeBC3(t.data.data(), t.width, t.height);
-#if defined(PROXY_GAME_EZ2)
+#if defined(PROXY_GAME_SDK2013SP_X32)
     } else if (t.format == D3DFMT_A8) {
       rgba.resize(size_t(t.width) * t.height * 4);
       for (size_t i = 0; i < t.data.size() && i * 4 + 3 < rgba.size(); ++i) {
@@ -2545,7 +2545,7 @@ remixapi_UITextureHandle uiTextureFor(const void *texture) {
         for (size_t i = 3; i < rgba.size(); i += 4)
           rgba[i] = 0xff;
     }
-#if defined(PROXY_GAME_EZ2)
+#if defined(PROXY_GAME_SDK2013SP_X32)
     if (rgba.size() != size_t(t.width) * t.height * 4)
       return 0;
 #endif
@@ -2556,7 +2556,7 @@ remixapi_UITextureHandle uiTextureFor(const void *texture) {
     }
     if (registered != REMIXAPI_ERROR_CODE_SUCCESS)
       return 0;
-#if defined(PROXY_GAME_EZ2)
+#if defined(PROXY_GAME_SDK2013SP_X32)
     t.registeredVersion = t.version ? t.version : 1;
 #else
     t.registeredVersion = t.version;
@@ -2594,7 +2594,7 @@ uint32_t uiBlendFlags(const Draw &d) {
   return REMIXAPI_UI_NATIVE_CUSTOM_BLEND | factor(src) << REMIXAPI_UI_NATIVE_SRC_BLEND_SHIFT |
          factor(dst) << REMIXAPI_UI_NATIVE_DST_BLEND_SHIFT;
 }
-#if defined(PROXY_GAME_EZ2)
+#if defined(PROXY_GAME_SDK2013SP_X32)
 
 extern FILE *g_dumpFlat;
 #endif
@@ -2728,7 +2728,7 @@ void captureUi(const Draw &d) {
     }
     g_uiVertices.push_back(out);
   }
-#if defined(PROXY_GAME_EZ2)
+#if defined(PROXY_GAME_SDK2013SP_X32)
   const bool layer = d.stencil && d.stencilFunc == D3DCMP_GREATEREQUAL && d.stencilPass == D3DSTENCILOP_REPLACE &&
                      (d.stencilRef & d.stencilMask & 0xff) > 0;
   if (layer) {
@@ -2777,7 +2777,7 @@ void captureUi(const Draw &d) {
         ++g_stats.uiStencil;
         return;
       }
-#if defined(PROXY_GAME_EZ2)
+#if defined(PROXY_GAME_SDK2013SP_X32)
     } else {
       maskGroup = -1;
 #endif
@@ -2790,7 +2790,7 @@ void captureUi(const Draw &d) {
   command.indexOffset = uint32_t(g_uiIndices.size());
   for (uint32_t i : indices)
     g_uiIndices.push_back(base + i - low);
-#if defined(PROXY_GAME_EZ2)
+#if defined(PROXY_GAME_SDK2013SP_X32)
   if (g_dumpFlat) {
     float x0 = 1e30f, y0 = 1e30f, x1 = -1e30f, y1 = -1e30f;
     for (size_t i = base; i < g_uiVertices.size(); ++i) {
@@ -3680,7 +3680,7 @@ void serviceFlatDumpRequest() {
   const std::wstring request = g_moduleDir + L"\\shaderapi_proxy_flat.request";
   if (GetFileAttributesW(request.c_str()) == INVALID_FILE_ATTRIBUTES)
     return;
-#if defined(PROXY_GAME_EZ2)
+#if defined(PROXY_GAME_SDK2013SP_X32)
   int requestedFrames = 300;
   if (FILE *rf = _wfopen(request.c_str(), L"r")) {
     int val = 0;
@@ -3891,7 +3891,7 @@ bool startRemix() {
   // The view model is path-traced in front of the scene (see the cameras in
   // onPresent).
   setDefault("rtx.native.pathtrace.viewModel", "1");
-#if defined(PROXY_GAME_EZ2)
+#if defined(PROXY_GAME_SDK2013SP_X32)
   // The game's screen-space passes (host_passes.cpp): its night vision is one.
   setDefault("rtx.native.hostPasses", "1");
 #endif
@@ -4448,7 +4448,7 @@ struct ParticleRow {
 };
 std::unordered_map<uint64_t, ParticleRow> g_particleRows; // per interval; under g_transientSampleLock
 std::unordered_set<uint64_t> g_particlesDumped;           // under g_transientSampleLock
-#if defined(PROXY_GAME_EZ2)
+#if defined(PROXY_GAME_SDK2013SP_X32)
 // OPENREMIX_PROXY_DUMP_PARTICLES=1, or bin/shaderapi_proxy_particles.request
 // (in a running game: starts bin/particles.txt over). Render thread.
 bool g_dumpParticles = [] {
@@ -4480,8 +4480,6 @@ struct ParticleLeft {
 std::map<std::string, ParticleLeft> g_particlesLeft;
 std::atomic<uint32_t> g_usParticles{0};
 
-#if defined(PROXY_GAME_EZ2)
-#else
 // The engine draws a rope twice (C_RopeKeyframe, CRopeManager): a pass with
 // the material named after the rope's with "_back" (cable/cable_back: the
 // soft-edged cable/dx8cable texture, the rope's antialiased fringe), and the
@@ -4716,6 +4714,7 @@ bool cableBackPass() {
   const size_t length = name ? std::strlen(name) : 0;
   return length >= 5 && _stricmp(name + length - 5, "_back") == 0;
 }
+#if !defined(PROXY_GAME_SDK2013SP_X32) // that build has its own above
 bool nameStarts(const char *name, const char *prefix) { return _strnicmp(name, prefix, std::strlen(prefix)) == 0; }
 #endif
 
@@ -4729,7 +4728,7 @@ bool particlesEnabled() {
 
 // The material lies in one of the particle directories.
 bool particleMaterialPath(const char *material) {
-#if defined(PROXY_GAME_EZ2)
+#if defined(PROXY_GAME_SDK2013SP_X32)
   if (nameStarts(material, "materials/") || nameStarts(material, "materials\\"))
     material += 10;
 #endif
@@ -4746,7 +4745,7 @@ bool particleMaterialPath(const char *material) {
       }
     return list;
   }();
-#if defined(PROXY_GAME_EZ2)
+#if defined(PROXY_GAME_SDK2013SP_X32)
   std::string norm = material;
   for (char &c : norm)
     c = c == '\\' ? '/' : char(std::tolower(static_cast<unsigned char>(c)));
@@ -4858,7 +4857,7 @@ void dumpParticleDraw(const Draw &d, ParticleKind kind, const char *outcome, con
                       uint32_t spriteFlags, const float *spriteSoft, bool softConfirmed,
                       const particles::SpriteVertex *sprites, const vsprog::Stream *streams, uint32_t first, uint32_t count, const particles::Vertex *expanded,
                       const particles::Result *result) {
-#if defined(PROXY_GAME_EZ2)
+#if defined(PROXY_GAME_SDK2013SP_X32)
   bool &truncate = g_particlesTruncate;
 #else
   static bool truncate = true;
@@ -4867,7 +4866,7 @@ void dumpParticleDraw(const Draw &d, ParticleKind kind, const char *outcome, con
   truncate = false;
   if (!f)
     return;
-#if defined(PROXY_GAME_EZ2)
+#if defined(PROXY_GAME_SDK2013SP_X32)
   {
     // Sampler 0's texture as the proxy holds it, and what the material came from.
     std::lock_guard<std::recursive_mutex> lock(g_textureLock);
@@ -5021,7 +5020,7 @@ bool submitParticles(const Draw &d, ParticleKind kind, uint64_t viewKey, const f
   Timer timer(g_usParticles);
   using engine_materials::Shading;
   const engine_materials::Bound &bound = engine_materials::bound();
-#if defined(PROXY_GAME_EZ2)
+#if defined(PROXY_GAME_SDK2013SP_X32)
   const bool dumpAll = g_dumpParticles;
 #else
   static const bool dumpAll = [] {
@@ -5126,7 +5125,7 @@ bool submitParticles(const Draw &d, ParticleKind kind, uint64_t viewKey, const f
           spriteFlags |= REMIXAPI_SPRITE_SEQUENCE_MAX_LUMINANCE_EXT;
       }
     }
-#if defined(PROXY_GAME_EZ2)
+#if defined(PROXY_GAME_SDK2013SP_X32)
     // UnlitGeneric takes $depthblend too (Entropy : Zero 2's impact dust).
     if ((spritecard || nameStarts(bound.shader, "unlitgeneric")) && overlay) {
 #else
@@ -5325,7 +5324,7 @@ bool submitParticles(const Draw &d, ParticleKind kind, uint64_t viewKey, const f
       ++g_stats.particleSphere;
     }
     const bool nearest = isPointSampler(d.samplerStates, 0);
-#if defined(PROXY_GAME_EZ2)
+#if defined(PROXY_GAME_SDK2013SP_X32)
     Shading shading;
     if (traced) {
 #else
@@ -5338,7 +5337,7 @@ bool submitParticles(const Draw &d, ParticleKind kind, uint64_t viewKey, const f
     } else {
       inst.material = d.texture0 ? materialFor(d.texture0, 0, nearest) : nullptr;
       inst.rasterOnly = true;
-#if defined(PROXY_GAME_EZ2)
+#if defined(PROXY_GAME_SDK2013SP_X32)
     }
     g_particleSource = inst.material ? "sampler 0" : "";
     // Sampler 0's texture not uploaded (yet): the base texture by name, then
@@ -5476,7 +5475,7 @@ bool submitParticles(const Draw &d, ParticleKind kind, uint64_t viewKey, const f
     }
     if (dumpAll && g_particlesDumped.size() < 512) {
       uint64_t dumpKey = rowKey ^ (outcome == kParticleFailed ? 0x5a5a5a5a5a5a5a5aull : 0);
-#if defined(PROXY_GAME_EZ2)
+#if defined(PROXY_GAME_SDK2013SP_X32)
       // Once per material too (one layout and shader carries many effects).
       const char *material = engine_materials::currentName();
       dumpKey = fnv(material, std::strlen(material), dumpKey);
@@ -5718,7 +5717,7 @@ std::shared_ptr<RemixTexture> stageRecord(const Draw &d, int stage) {
   const void *texture = stageTexture(d, stage);
   if (!texture)
     return nullptr;
-#if defined(PROXY_GAME_EZ2)
+#if defined(PROXY_GAME_SDK2013SP_X32)
   auto t = findOrRealizeTexture(texture);
   return t && t->texture ? t : nullptr;
 #else
@@ -6548,7 +6547,7 @@ void onDraw(const Draw &d) {
   }
   if (d.stencil || d.texture0Target || d.target)
     census(d);
-#if defined(PROXY_GAME_EZ2)
+#if defined(PROXY_GAME_SDK2013SP_X32)
   // Entity glows (CGlowObjectManager: Entropy : Zero 2's squad outlines). The
   // glowing models are drawn with dev/glow_color invisibly into the stencil
   // (alpha 0), then in the glow colour (c1: colour, opacity) into
@@ -6597,7 +6596,7 @@ void onDraw(const Draw &d) {
     // against the runtime's depth. Entropy : Zero 2: every Refract draw; the
     // other games: the sprites only (their glass is a path-traced material,
     // bsp_world's loadRefract).
-#if defined(PROXY_GAME_EZ2)
+#if defined(PROXY_GAME_SDK2013SP_X32)
     const bool refract = refractShader && d.textureTargets;
 #else
     const bool refract = refractSprite && d.textureTargets;
@@ -6938,7 +6937,7 @@ void onDraw(const Draw &d) {
     ++g_stats.refractOverlaysDropped;
     return;
   }
-#if defined(PROXY_GAME_EZ2)
+#if defined(PROXY_GAME_SDK2013SP_X32)
   // Window imposters (dev/dev_windowportal, the WindowImposter shader): a
   // func_areaportalwindow's stand-in for the room behind a doorway, a cubemap
   // drawn over the opening. The path tracer has the room itself; drawn, the
@@ -7006,7 +7005,7 @@ void onDraw(const Draw &d) {
   // Particles leave here: before the flashlight-pass filter (an additive
   // Spritecard or unlit draw is never that pass, whatever texture it holds),
   // and outside the decal, emissive and mesh-cache logic below.
-#if defined(PROXY_GAME_EZ2)
+#if defined(PROXY_GAME_SDK2013SP_X32)
   if (particle != kNotParticle) {
     submitParticles(d, particle, instanceView, cameraToWorld, categories & ~kDecalCategories, eye, view.projection);
     return;
@@ -7035,7 +7034,7 @@ void onDraw(const Draw &d) {
   // the engine fades them out with distance.
   if (bsp::isDetailModel(d.vsConstants + kRegModel * 4, eye))
     return;
-#if defined(PROXY_GAME_EZ2)
+#if defined(PROXY_GAME_SDK2013SP_X32)
   if (!skinnedDraw && !d.blend && bsp::isStaticProp(d.vsConstants + kRegModel * 4, eye)) {
 #else
   // (Not the parts the BSP world leaves to these draws: bsp::leftToEngine.)
@@ -7095,7 +7094,7 @@ void onDraw(const Draw &d) {
       cookies.clear();
       cookieEpoch = g_skyEpoch;
     }
-#if defined(PROXY_GAME_EZ2)
+#if defined(PROXY_GAME_SDK2013SP_X32)
     // Lit surface materials are not additive; an additive pass over one is an engine
     // lighting or flashlight pass. Likewise any static geometry already drawn opaque earlier.
     const bool litPass = engine_materials::currentIsLitOpaque();
@@ -7620,7 +7619,7 @@ void onDraw(const Draw &d) {
   // COLOR0 is the lighting the engine sampled along the rope on the CPU, so
   // it is not forwarded: the path tracer lights them.
   const bool nearest = isPointSampler(d.samplerStates, 0);
-#if defined(PROXY_GAME_EZ2)
+#if defined(PROXY_GAME_SDK2013SP_X32)
   const bool isDecalDraw = lifted || decal || (bound.known && (bound.decal || bound.decalShader || bound.modulate));
   if (isDecalDraw) {
     const std::string &base = engine_materials::current().base;
@@ -7634,8 +7633,18 @@ void onDraw(const Draw &d) {
         }
       }
     }
-    if (decalTex)
+    if (decalTex) {
       inst.material = materialFor(decalTex, shading, nearest);
+      // A decal sampled clamped is not repeated over its model, as in the
+      // other games' branch below (the sampler is stage 0's: only when the
+      // decal's texture is that stage's).
+      if (lifted && decalTex == d.texture0 && clampedSampler(d.samplerStates, 0)) {
+        if (const remixapi_MaterialHandle clamped = clampedMaterialFor(decalTex, nearest)) {
+          inst.material = clamped;
+          ++g_stats.decalClamped;
+        }
+      }
+    }
     if (!inst.material) {
       for (int s = 0; s < 8; ++s) {
         if (d.stageTextures[s] && d.stageTextures[s] != decalTex) {
@@ -8008,7 +8017,7 @@ void onDraw(const Draw &d) {
   // (the view's instances are the scene's, see View::portal).
   if (!view.portal && !stencilRole(d, inst))
     return;
-#if defined(PROXY_GAME_EZ2)
+#if defined(PROXY_GAME_SDK2013SP_X32)
   if (g_glowHalo) {
     // A glow's source (see onDraw): one halo group per colour, seen through
     // walls as the glow image is drawn without a depth test.
@@ -9814,7 +9823,7 @@ void onPresent() {
   }
   ui.pCommands = g_uiCommands.data();
   ui.commandCount = uint32_t(g_uiCommands.size());
-#if defined(PROXY_GAME_EZ2)
+#if defined(PROXY_GAME_SDK2013SP_X32)
   const auto uiResult = g_api.SubmitUIDrawList(&ui);
   if (uiResult != REMIXAPI_ERROR_CODE_SUCCESS && ui.commandCount > 0) {
     static uint64_t s_lastLog = 0;
@@ -9835,7 +9844,7 @@ void onPresent() {
   g_uiIndices.clear();
   g_uiCommands.clear();
   g_uiCommandMasks.clear();
-#if defined(PROXY_GAME_EZ2)
+#if defined(PROXY_GAME_SDK2013SP_X32)
   g_uiLayers.clear();
 #endif
 
@@ -9846,7 +9855,7 @@ void onPresent() {
   serviceFlatDumpRequest();
   serviceMaterialProbeRequest();
   serviceShaderProbeRequest();
-#if defined(PROXY_GAME_EZ2)
+#if defined(PROXY_GAME_SDK2013SP_X32)
   serviceParticleDumpRequest();
 #endif
   serviceFixedFunctionProbeRequest();
@@ -9949,7 +9958,7 @@ void onPresent() {
   }
 }
 
-#if defined(PROXY_GAME_EZ2)
+#if defined(PROXY_GAME_SDK2013SP_X32)
 #else
 // Caller holds g_textureLock.
 void storeCpuCopy(const void *texture, uint32_t width, uint32_t height, D3DFORMAT format, std::vector<uint8_t> pixels) {
@@ -10114,7 +10123,7 @@ void onTextureUpload(const void *texture, uint32_t width, uint32_t height, D3DFO
   remixapi_Format remixFormat;
   uint32_t rowBytes, rows;
   if (!textureLayout(format, width, height, remixFormat, rowBytes, rows)) {
-#if defined(PROXY_GAME_EZ2)
+#if defined(PROXY_GAME_SDK2013SP_X32)
     if (keepCpuCopy(format, width, height) && levelLayout(format, width, height, rowBytes, rows)) {
       std::vector<uint8_t> pixels = packLevel(data, pitch, rowBytes, rows);
       std::lock_guard<std::recursive_mutex> lock(g_textureLock);
@@ -10123,6 +10132,25 @@ void onTextureUpload(const void *texture, uint32_t width, uint32_t height, D3DFO
       ++g_stats.textureSkipped;
     }
     return;
+  }
+  // The same pixels again (a user-memory texture is uploaded at every
+  // UpdateTexture from it): nothing to pack, hash or store, as in the other
+  // games' branch below. What changes a texture by another way forgets its
+  // record (g_lastUploads: the copies, a partial write).
+  ++g_textureUploads;
+  g_textureUploadBytes += uint64_t(rowBytes) * rows;
+  const LastUpload upload = {width, height, uint32_t(format), dxvk::rowsHash(data, pitch, rowBytes, rows)};
+  {
+    std::lock_guard<std::recursive_mutex> lock(g_textureLock);
+    const auto last = g_lastUploads.find(texture);
+    if (last != g_lastUploads.end() && last->second.hash == upload.hash && last->second.width == width &&
+        last->second.height == height && last->second.format == upload.format && g_textures.count(texture) &&
+        !g_pendingTextures.count(texture) &&
+        (!keepCpuCopy(format, width, height) || g_cpuTextures.count(texture))) { // its CPU copy is this already
+      ++g_textureUploadRepeats;
+      return;
+    }
+    g_lastUploads.erase(texture); // re-recorded once this upload is in
   }
   std::vector<uint8_t> rawPixels = packLevel(data, pitch, rowBytes, rows);
   if (keepCpuCopy(format, width, height)) {
@@ -10181,7 +10209,8 @@ void onTextureUpload(const void *texture, uint32_t width, uint32_t height, D3DFO
       ++g_textureUploadKnown;
       g_textures[texture] = std::move(existing);
       g_pendingTextures.erase(texture);
-#if defined(PROXY_GAME_EZ2)
+#if defined(PROXY_GAME_SDK2013SP_X32)
+      g_lastUploads[texture] = upload;
       return;
     }
   }
@@ -10211,9 +10240,7 @@ void onTextureUpload(const void *texture, uint32_t width, uint32_t height, D3DFO
     createPendingTexture(texture, p);
     g_pendingTextures.erase(texture);
   }
-#if !defined(PROXY_GAME_EZ2)
   g_lastUploads[texture] = upload;
-#endif
 }
 
 void onTextureLevel(const void *texture, uint32_t level, uint32_t width, uint32_t height, uint32_t levelWidth,
@@ -10237,7 +10264,7 @@ void onTextureLevel(const void *texture, uint32_t level, uint32_t width, uint32_
   if (format == D3DFMT_X8R8G8B8)
     for (size_t i = 3; i < pixels.size(); i += 4)
       pixels[i] = 0xff;
-#if defined(PROXY_GAME_EZ2)
+#if defined(PROXY_GAME_SDK2013SP_X32)
   if (isUnpackFormat(format))
     pixels = unpackToBgra(format, levelWidth, levelHeight, pixels.data(), pixels.size());
 #endif
@@ -10264,7 +10291,7 @@ void onTexturePartialUpload(const void *texture, uint32_t width, uint32_t height
   const uint32_t x1 = (uint32_t(rect.right) + unit - 1) / unit, y1 = (uint32_t(rect.bottom) + unit - 1) / unit;
   std::lock_guard<std::recursive_mutex> lock(g_textureLock);
   auto &cpu = g_cpuTextures[texture];
-#if defined(PROXY_GAME_EZ2)
+#if defined(PROXY_GAME_SDK2013SP_X32)
   if (!cpu || cpu.use_count() > 1 || cpu->width != width || cpu->height != height || cpu->format != format) {
     auto newCpu = std::make_shared<CpuTexture>();
     newCpu->width = width;
@@ -10310,8 +10337,9 @@ void onTexturePartialUpload(const void *texture, uint32_t width, uint32_t height
     return;
   cpu->touch(changedX0 * unit, changedY0 * unit, changedX1 * unit, changedY1 * unit);
   ++cpu->version;
-#if defined(PROXY_GAME_EZ2)
+#if defined(PROXY_GAME_SDK2013SP_X32)
   g_textures.erase(texture);
+  g_lastUploads.erase(texture);
 #else
   if (g_partialStale.size() < 256 || g_partialStale.count(texture))
     g_partialStale.insert(texture);
@@ -10980,7 +11008,7 @@ void onMaterialBound(const engine_materials::Shading &shading, const char *mater
 
 void onTextureCopy(const void *source, const void *destination) {
   std::lock_guard<std::recursive_mutex> lock(g_textureLock);
-#if defined(PROXY_GAME_EZ2)
+#if defined(PROXY_GAME_SDK2013SP_X32)
   // A user-memory texture: what it holds now is in that memory.
   if (const auto user = g_userMemoryTextures.find(source); user != g_userMemoryTextures.end()) {
     const UserMemoryTexture u = user->second;
@@ -10992,6 +11020,12 @@ void onTextureCopy(const void *source, const void *destination) {
     g_textures[destination] = t;
   else
     g_textures.erase(destination);
+  // The destination's last upload is the source's now (onTextureUpload's
+  // repeat check).
+  if (auto last = g_lastUploads.find(source); last != g_lastUploads.end())
+    g_lastUploads[destination] = last->second;
+  else
+    g_lastUploads.erase(destination);
   auto cpu = g_cpuTextures.find(source);
   if (cpu != g_cpuTextures.end() && cpu->second) {
     auto copy = std::make_shared<CpuTexture>(*cpu->second);
@@ -11019,7 +11053,7 @@ void initCpuTexture(const void *texture, uint32_t width, uint32_t height, D3DFOR
 }
 
 void onUserMemoryTexture(const void *texture, uint32_t width, uint32_t height, D3DFORMAT format, const uint8_t *bits) {
-#if defined(PROXY_GAME_EZ2)
+#if defined(PROXY_GAME_SDK2013SP_X32)
   std::lock_guard<std::recursive_mutex> lock(g_textureLock);
   g_userMemoryTextures[texture] = {bits, width, height, format};
 #endif
@@ -11027,6 +11061,7 @@ void onUserMemoryTexture(const void *texture, uint32_t width, uint32_t height, D
 
 void onTextureSubCopy(const void *source, const void *destination, const RECT *srcRect, const POINT *dstPoint) {
   std::lock_guard<std::recursive_mutex> lock(g_textureLock);
+  g_lastUploads.erase(destination); // no longer what was last uploaded to it
   if (g_textures.find(destination) == g_textures.end()) {
     if (auto t = findOrRealizeTexture(source))
       g_textures[destination] = t;
@@ -11136,7 +11171,7 @@ void onTextureSubCopy(const void *source, const void *destination, const RECT *s
 
 void onTextureReleased(const void *texture) {
   std::lock_guard<std::recursive_mutex> lock(g_textureLock);
-#if defined(PROXY_GAME_EZ2)
+#if defined(PROXY_GAME_SDK2013SP_X32)
   g_userMemoryTextures.erase(texture);
 #endif
   g_textures.erase(texture);
@@ -11145,7 +11180,7 @@ void onTextureReleased(const void *texture) {
   g_pendingTextures.erase(texture);
   auto cpu = g_cpuTextures.find(texture);
   if (cpu != g_cpuTextures.end()) {
-#if defined(PROXY_GAME_EZ2)
+#if defined(PROXY_GAME_SDK2013SP_X32)
     if (cpu->second && cpu->second->registeredVersion && g_ready)
       g_api.FreeUITexture(static_cast<remixapi_UITextureHandle>(reinterpret_cast<uintptr_t>(texture)));
 #else
@@ -11998,7 +12033,7 @@ bool texturePixels(const void *texture, uint32_t &width, uint32_t &height, uint3
     return false;
   const auto &t = *it->second;
   const bool wide = t.format == D3DFMT_A8R8G8B8 || t.format == D3DFMT_X8R8G8B8;
-#if defined(PROXY_GAME_EZ2)
+#if defined(PROXY_GAME_SDK2013SP_X32)
   if (!wide && t.format != D3DFMT_DXT1 && t.format != D3DFMT_DXT5 && !isUnpackFormat(t.format))
     return false;
   width = t.width;

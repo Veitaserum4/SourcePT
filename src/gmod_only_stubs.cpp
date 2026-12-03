@@ -4,7 +4,7 @@
 // engine_lights patch one build of GMod's x64 engine.dll and client.dll. Each
 // is off here, as it is on GMod when it does not validate; Portal 2 has
 // engine_lights' projected textures (its own engine slots, engine_lights.cpp),
-// Entropy : Zero 2 its own engine_lights (ez2_engine.cpp), L4D2 its own
+// Entropy : Zero 2 its own engine_lights (sdk2013_x32_engine.cpp), L4D2 its own
 // flashlights instead.
 //
 // TF2 shares GMod's engine_hooks (the world-list and map markers through
@@ -15,7 +15,7 @@
 // engine::install (x86_engine.cpp: world lists, overlays, static props, the
 // map, cvars, anti-culling; L4D2's flashlights, l4d2.h). Half-Life 2 RTX has
 // none yet (hl2rtx_engine.cpp). All three have remix_ui (bridge_ui.cpp: the
-// runtime's UI in the bridge host, F12).
+// runtime's UI in the bridge host).
 #include "engine_lights.h"
 #include "engine_nocull.h"
 #include "engine_patches.h"
@@ -46,7 +46,8 @@ void dumpStatistics(FILE *) {}
 } // namespace proxy::engine_mirrors
 
 // Portal 2, Entropy : Zero 2, and Fistful of Frags build engine_lights themselves.
-#if !defined(PROXY_GAME_PORTAL2) && !defined(PROXY_GAME_EZ2) && !defined(PROXY_GAME_FOF)
+#if !defined(PROXY_GAME_PORTAL2) && !defined(PROXY_GAME_SDK2013SP_X32) && !defined(PROXY_GAME_SDK2013MP_X32) && \
+    !defined(PROXY_GAME_FOF)
 namespace proxy::engine_lights {
 bool install() { return false; }
 void sample() {}

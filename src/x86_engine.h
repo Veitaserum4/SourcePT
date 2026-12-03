@@ -17,7 +17,7 @@
 //    overlay markers, the map that is loaded (polled), cvar forcing, the
 //    engine-side static prop skip.
 //  * x86_cull.cpp: anti-culling code patches in engine.dll and client.dll.
-//  * bridge_ui.cpp: the runtime's own UI on F12 (remix_ui; shared with
+//  * bridge_ui.cpp: the runtime's own UI (remix_ui; shared with
 //    Half-Life 2 RTX).
 //  * L4D2 only (l4d2.h): the survivors' flashlights, the common infected.
 //

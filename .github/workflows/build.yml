@@ -1,6 +1,9 @@
-# The proxy shaderapidx9.dll for Garry's Mod x64 (bin/win64), cross-built on
-# Linux with MinGW-w64 as README.md describes, against OpenRemix's public
-# headers (its Vulkan and SDL3 headers too). Arch Linux for the same rolling
+# The proxy shaderapidx9.dll, cross-built on Linux with MinGW-w64 as
+# building.md describes, against OpenRemix's public headers (its Vulkan and
+# SDL3 headers too): one DLL for every 64-bit game (Garry's Mod's bin/win64,
+# Source SDK 2013 Multiplayer's bin/x64) and one for every 32-bit game (bin),
+# each of which picks its game when loaded (-Dgame=all), and with the 32-bit
+# one the bridge to the 64-bit runtime. Arch Linux for the same rolling
 # toolchain the project is developed with.
 name: Build
 
@@ -44,7 +47,7 @@ jobs:
       - name: Build
         working-directory: proxy
         run: |
-          meson setup --cross-file cross/x86_64-w64-mingw32.txt \
+          meson setup --cross-file cross/x86_64-w64-mingw32.txt -Dgame=all \
             -Dopenremix_include="$GITHUB_WORKSPACE/openremix/public/include" _build
           meson compile -C _build
 
@@ -76,3 +79,141 @@ jobs:
             gh release create nightly --title "$title" --notes "$notes" --prerelease
           fi
           gh release upload nightly shaderapidx9-x64.zip --clobber
+
+  # The 32-bit games: the proxy for all of them (bin), the bridge client
+  # beside it and the bridge host that runs the 64-bit runtime
+  # (bridge/README.md), laid out as they are installed. A job of its own,
+  # after the x64 one: its nightly zip joins the release that job made.
+  build-x86:
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    container: archlinux:latest
+    steps:
+      - name: Install build tools
+        run: pacman -Syu --noconfirm --needed git meson ninja glslang mingw-w64-gcc python github-cli
+
+      - uses: actions/checkout@v4
+        with:
+          path: proxy
+
+      - name: Check out OpenRemix headers
+        uses: actions/checkout@v4
+        with:
+          repository: OpenRenderCollective/OpenRemix
+          ref: ${{ inputs.openremix_ref || 'main' }}
+          path: openremix
+          sparse-checkout: |
+            public/include
+            include/vulkan/include
+            subprojects/SDL3-3.4.14/include
+            samples/remix-native
+
+      - name: Build
+        working-directory: proxy
+        run: |
+          include="$GITHUB_WORKSPACE/openremix/public/include"
+          sdl="$GITHUB_WORKSPACE/openremix/subprojects/SDL3-3.4.14/include"
+          meson setup --cross-file cross/i686-w64-mingw32.txt -Dgame=all \
+            -Dopenremix_include="$include" _build
+          meson compile -C _build
+          meson setup --cross-file bridge/cross/i686-w64-mingw32.txt \
+            -Dopenremix_include="$include" bridge/_build/i686 bridge
+          meson setup --cross-file bridge/cross/x86_64-w64-mingw32.txt \
+            -Dopenremix_include="$include" -Dsdl_include="$sdl" bridge/_build/x86_64 bridge
+          meson compile -C bridge/_build/i686 remix_bridge
+          meson compile -C bridge/_build/x86_64 openremix_bridge_host
+          mkdir -p _dist/openremix
+          cp _build/shaderapidx9.dll bridge/_build/i686/remix_bridge.dll _dist/
+          cp bridge/_build/x86_64/openremix_bridge_host.exe _dist/openremix/
+
+      - name: Upload
+        uses: actions/upload-artifact@v4
+        with:
+          name: shaderapidx9-x86
+          path: proxy/_dist
+
+      - name: Publish nightly release
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        working-directory: proxy
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          python3 -c "import shutil; shutil.make_archive('shaderapidx9-x86', 'zip', '_dist')"
+          gh release upload nightly shaderapidx9-x86.zip --clobber
+
+  # Both proxies and the OpenRemix runtime in one package: the jobs' artifacts
+  # above and the runtime of OpenRemix's own nightly release
+  # (openremix-windows-x64.zip, without its debug symbols), once. A rolling
+  # prerelease of its own, "nightly-bundle": the launcher's "nightly" stays as
+  # it is. sourcept.zip:
+  #   x64/        shaderapidx9.dll
+  #   x86/        shaderapidx9.dll, remix_bridge.dll,
+  #               openremix/openremix_bridge_host.exe
+  #   openremix/  the runtime (both use it)
+  #   README.txt  how to install (below)
+  bundle:
+    needs: [build, build-x86]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: shaderapidx9-x64
+          path: x64
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: shaderapidx9-x86
+          path: x86
+
+      - name: Add the OpenRemix runtime
+        run: |
+          gh release download nightly -R OpenRenderCollective/OpenRemix -p openremix-windows-x64.zip
+          gh release view nightly -R OpenRenderCollective/OpenRemix --json name -q .name > runtime-name.txt
+          mkdir runtime
+          unzip -q openremix-windows-x64.zip -d runtime
+          find runtime -name '*.pdb' -delete
+          test -f runtime/remix.dll
+          test -f x64/shaderapidx9.dll
+          test -f x86/shaderapidx9.dll -a -f x86/remix_bridge.dll -a -f x86/openremix/openremix_bridge_host.exe
+          mkdir package
+          mv x64 x86 package/
+          mv runtime package/openremix
+          cat > package/README.txt <<'TEXT'
+          SourcePT with the OpenRemix runtime
+
+          In the game's binaries directory (64-bit games: bin/win64 for Garry's
+          Mod, bin/x64 for the others; 32-bit games: bin):
+
+          1. Rename the game's shaderapidx9.dll to shaderapidx9_orig.dll.
+          2. Copy in the contents of x64 (64-bit games) or x86 (32-bit games).
+          3. Copy in the openremix folder (32-bit games: merge it with the one
+             from x86).
+          TEXT
+          (cd package && zip -q -r ../sourcept.zip .)
+          ls -l sourcept.zip
+
+      - name: Publish nightly bundle release
+        env:
+          GH_REPO: ${{ github.repository }}
+        run: |
+          title="Nightly bundle ${GITHUB_SHA::7}"
+          notes="Built from ${GITHUB_SHA} by ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}, with the OpenRemix runtime of its release \"$(cat runtime-name.txt)\"."
+          if gh release view nightly-bundle >/dev/null 2>&1; then
+            gh api -X PATCH "repos/${GITHUB_REPOSITORY}/git/refs/tags/nightly-bundle" -f sha="$GITHUB_SHA" -F force=true
+            gh release edit nightly-bundle --title "$title" --notes "$notes" --prerelease
+          else
+            gh release create nightly-bundle --target "$GITHUB_SHA" --title "$title" --notes "$notes" --prerelease
+          fi
+          gh release upload nightly-bundle sourcept.zip --clobber
+          # The per-architecture zips of this release's first build.
+          for old in sourcept-x64.zip sourcept-x86.zip; do
+            gh release delete-asset nightly-bundle "$old" --yes 2>/dev/null || true
+          done

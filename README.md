@@ -16,14 +16,29 @@ RTX Remix mods from the old version of the project will be supported, and also a
 Multiplayer works out of the box since everything lives in the wrapper.
 
 ### Games the wrapper works with
-* Garry's Mod **(CI only builds for this one)**
-* Team Fortress 2 (64-bit, `tf_win64.exe`)
-* Entropy: Zero 2
+CI builds one `shaderapidx9.dll` for all 64-bit games (`shaderapidx9-x64.zip`) and one for all 32-bit games, with the bridge (`shaderapidx9-x86.zip`).
+
+* Garry's Mod
 * Left 4 Dead 2
 * Half-Life 2 RTX
 * Portal with RTX
 * Portal 2
 * Fistful of Frags
+* Source SDK 2013 Multiplayer (x64 and x32)
+  * Team Fortress 2 (x64)
+* Source SDK 2013 Singleplayer (x32) (`upcoming` branch only)
+  * Entropy: Zero 2
+  * TWHL Tower: Source
+  * SWELTER
+  * Eye Candy 2
+  
+## Bundle Installation Instructions
+1. Download the latest [nightly-bundle](https://github.com/sambow23/SourcePT/releases/tag/nightly-bundle)
+2. Depending on what architecture the game is, rename the original `shaderapidx9.dll` in `./bin` (or ./bin/win64 or ./bin/x64) to `shaderapidx9_orig.dll`.
+3. Copy the binaries from either the `x86` or `x64` folders in the archive to the aforementioned `bin` folder.
+4. Copy the `openremix` folder in the archive to the corresponding `bin` folder.
+5. Set `-window` (and/or `-noborder`) and `-w 1920 -h 1080` (replace with your desired resolution) in the Steam Launch Options.
+6. Run the game.
 
 ## Garry's Mod Installation Instructions
 - Ensure you're on the `main` branch of Garry's Mod on Steam (not `x86-64`)
@@ -42,6 +57,9 @@ Multiplayer works out of the box since everything lives in the wrapper.
 RTX Remix mods could be packed as workshop addons, refer to [GMod native loader content package](https://github.com/SheepyLord/Gmod-Workshop-RTX-Remix/blob/main/docs/PACKAGE_FORMAT.md):
 A few example PBR maps could be downloaded from: 
 [RTX-Remix Collection](https://steamcommunity.com/workshop/filedetails/?id=3834474695). 
+
+## Building
+See [building.md](https://github.com/sambow23/SourcePT/blob/main/building.md)
 
 ## Credits
 * Jane for helping me make the logo.

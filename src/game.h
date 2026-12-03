@@ -4,24 +4,30 @@
 #include <cstring>
 #include <string>
 
-// The game the proxy is built for, chosen when the build is configured
+// The engine the proxy is built for, chosen when the build is configured
 // (meson option `game`): PROXY_GAME_GMOD, Garry's Mod x64 (bin/win64),
-// PROXY_GAME_TF2, Team Fortress 2 x64 (bin/x64), PROXY_GAME_L4D2, Left 4 Dead
-// 2 (x86), PROXY_GAME_HL2RTX, Half-Life 2 RTX (x86, a Mapbase mod on NVIDIA's
-// Portal RTX engine build), PROXY_GAME_EZ2, Entropy : Zero 2 (x86, a Mapbase
-// mod on Source 2013), or PROXY_GAME_PORTAL2, Portal 2 (x86, Valve's portal2
-// engine branch, L4D2's close relative). What differs between them is named
-// here; the rest of the proxy reads these instead of literals.
-#if defined(PROXY_GAME_GMOD) + defined(PROXY_GAME_TF2) + defined(PROXY_GAME_L4D2) + defined(PROXY_GAME_HL2RTX) + \
-        defined(PROXY_GAME_EZ2) + defined(PROXY_GAME_PORTAL2) + defined(PROXY_GAME_FOF) !=                        \
+// PROXY_GAME_SDK2013MP_X64, Source SDK 2013 Multiplayer x64 (bin/x64: Source SDK
+// Base 2013 Multiplayer and its mods, Team Fortress 2), PROXY_GAME_L4D2, Left
+// 4 Dead 2 (x86), PROXY_GAME_HL2RTX, Half-Life 2 RTX (x86, a Mapbase mod on
+// NVIDIA's Portal RTX engine build), PROXY_GAME_SDK2013SP_X32, Source SDK 2013
+// Singleplayer x86 (Source SDK Base 2013 Singleplayer's "upcoming" branch and
+// its mods, Entropy : Zero 2), PROXY_GAME_SDK2013MP_X32, Source SDK 2013
+// Multiplayer x86 (bin: Source SDK Base 2013 Multiplayer's 32-bit binaries
+// and its mods), PROXY_GAME_PORTAL2, Portal 2 (x86, Valve's
+// portal2 engine branch, L4D2's close relative), or PROXY_GAME_FOF, Fistful of
+// Frags (x86). What differs between them is named here; the rest of the proxy
+// reads these instead of literals.
+#if defined(PROXY_GAME_GMOD) + defined(PROXY_GAME_SDK2013MP_X64) + defined(PROXY_GAME_L4D2) + defined(PROXY_GAME_HL2RTX) + \
+        defined(PROXY_GAME_SDK2013SP_X32) + defined(PROXY_GAME_SDK2013MP_X32) + defined(PROXY_GAME_PORTAL2) +      \
+        defined(PROXY_GAME_FOF) !=                        \
     1
-#error "define one of PROXY_GAME_GMOD, PROXY_GAME_TF2, PROXY_GAME_L4D2, PROXY_GAME_HL2RTX, PROXY_GAME_EZ2, PROXY_GAME_PORTAL2, PROXY_GAME_FOF (meson option game)"
+#error "define one of PROXY_GAME_GMOD, PROXY_GAME_SDK2013MP_X64, PROXY_GAME_L4D2, PROXY_GAME_HL2RTX, PROXY_GAME_SDK2013SP_X32, PROXY_GAME_SDK2013MP_X32, PROXY_GAME_PORTAL2, PROXY_GAME_FOF (meson option game)"
 #endif
 #if defined(PROXY_GAME_GMOD) && !defined(_WIN64)
 #error "the Garry's Mod proxy is a 64-bit DLL"
 #endif
-#if defined(PROXY_GAME_TF2) && !defined(_WIN64)
-#error "the Team Fortress 2 proxy is a 64-bit DLL (tf_win64.exe)"
+#if defined(PROXY_GAME_SDK2013MP_X64) && !defined(_WIN64)
+#error "the Source SDK 2013 Multiplayer proxy is a 64-bit DLL (hl2_win64.exe, tf_win64.exe)"
 #endif
 #if defined(PROXY_GAME_L4D2) && defined(_WIN64)
 #error "the Left 4 Dead 2 proxy is a 32-bit DLL"
@@ -29,14 +35,23 @@
 #if defined(PROXY_GAME_HL2RTX) && defined(_WIN64)
 #error "the Half-Life 2 RTX proxy is a 32-bit DLL"
 #endif
-#if defined(PROXY_GAME_EZ2) && defined(_WIN64)
-#error "the Entropy : Zero 2 proxy is a 32-bit DLL"
+#if defined(PROXY_GAME_SDK2013SP_X32) && defined(_WIN64)
+#error "the Source SDK 2013 Singleplayer proxy is a 32-bit DLL"
+#endif
+#if defined(PROXY_GAME_SDK2013MP_X32) && defined(_WIN64)
+#error "the Source SDK 2013 Multiplayer x86 proxy is a 32-bit DLL"
 #endif
 #if defined(PROXY_GAME_PORTAL2) && defined(_WIN64)
 #error "the Portal 2 proxy is a 32-bit DLL"
 #endif
 #if defined(PROXY_GAME_FOF) && defined(_WIN64)
 #error "the Fistful of Frags proxy is a 32-bit DLL"
+#endif
+
+// The Source SDK 2013 targets, whose content is the mod's the engine was
+// started with (source_fs.cpp reads its gameinfo.txt).
+#if defined(PROXY_GAME_SDK2013MP_X64) || defined(PROXY_GAME_SDK2013MP_X32) || defined(PROXY_GAME_SDK2013SP_X32)
+#define PROXY_GAME_SDK2013 1
 #endif
 
 // The x86 engine side (x86_engine.h): Left 4 Dead 2's engine hooks, which
@@ -122,12 +137,16 @@ constexpr char kRuntimeLabel[] = "openremix\\remix.dll";
 constexpr wchar_t kRuntimeModule[] = L"remix.dll";
 constexpr char kRuntimeName[] = "remix.dll";
 
-#elif defined(PROXY_GAME_TF2)
+#elif defined(PROXY_GAME_SDK2013MP_X64)
 
 constexpr bool kGMod = false;
 
-// Team Fortress 2 x64 (tf_win64.exe, bin/x64; Steam app 440): Valve's SDK
-// 2013 multiplayer engine, the 64-bit build of 2024 on. Its shader API has
+// Source SDK 2013 Multiplayer x64, the 64-bit build of 2024 on (bin/x64):
+// Team Fortress 2 (tf_win64.exe; Steam app 440), where the slots and code
+// below were first read, and Source SDK Base 2013 Multiplayer (hl2_win64.exe;
+// Steam app 243750), whose modules of Nov 2026 hold the same (each checked
+// there: shaderapidx9, materialsystem, engine, vguimatsurface). The content
+// is the mod's the engine was started with (source_fs.cpp). Its shader API has
 // GMod's x64 interfaces (ShaderApi030, the same slot order through 253), and
 // it loads d3d9.dll itself: d3d_hooks hooks its GetProcAddress.
 constexpr char kShaderApiInterface[] = "ShaderApi030";
@@ -137,7 +156,7 @@ constexpr bool kHookVBAllocTracker = false;
 constexpr bool kFixedFunction = false;
 
 // IShaderAPIDX8 (ShaderApi030, shaderapidx9.dll of Nov 2026): see
-// slots_shaderapi_tf2.h. Each slot below read in its code against GMod's.
+// slots_shaderapi_sdk2013mp.h. Each slot below read in its code against GMod's.
 // void SetLight(int lightNum, const LightDesc_t &desc), one at a time
 // (copies 0x58 bytes into its light array).
 constexpr unsigned kSlotSetLight = 127;
@@ -157,7 +176,9 @@ constexpr bool kSceneFogSlots = true;
 // TF2's vertex shaders (their constant tables: c3 cFlexScale, c8 cViewProj,
 // c58 cModel), as GMod's.
 constexpr unsigned kRegFlexScale = 3;
-constexpr char kShaderPrefix[] = "";
+// A mod's game_shader_dx9 registers the SDK's shaders as "SDK_<name>": read
+// as the stock ones (stockShaderName; a stock name, TF2's, is left as it is).
+constexpr char kShaderPrefix[] = "sdk_";
 
 // The engine hooks (engine_hooks.cpp), as GMod's but for TF2's material
 // system: VMaterialSystem082 (080 hands out the same object), whose
@@ -348,12 +369,17 @@ constexpr char kRuntimeLabel[] = "remix_bridge.dll";
 constexpr wchar_t kRuntimeModule[] = L"remix_bridge.dll";
 constexpr char kRuntimeName[] = "remix_bridge.dll";
 
-#elif defined(PROXY_GAME_EZ2)
+#elif defined(PROXY_GAME_SDK2013SP_X32)
 
 constexpr bool kGMod = false;
 
-// Entropy : Zero 2 (Steam app 1583720): Source SDK 2013 Singleplayer with Mapbase
-// client, server, and game shaders (game_shader_dx9).
+// Source SDK 2013 Singleplayer x86 (bin): Entropy : Zero 2 (Steam app
+// 1583720; with Mapbase's client, server and game shaders, game_shader_dx9),
+// where the slots and code were first read, and Source SDK Base 2013
+// Singleplayer (Steam app 243730, its "upcoming" branch), whose modules of
+// Nov 2026 hold the same (each checked there: shaderapidx9, materialsystem,
+// engine, vguimatsurface, vstdlib). The content is the mod's the engine was
+// started with (source_fs.cpp).
 constexpr char kShaderApiInterface[] = "ShaderApi030";
 constexpr char kHardwareConfigInterface[] = "MaterialSystemHardwareConfig012";
 constexpr bool kHookVBAllocTracker = false;
@@ -381,6 +407,58 @@ constexpr char kSurfaceInterface[] = "VGUI_Surface030";
 constexpr unsigned kSlotSetCursorAlwaysVisible = 52;
 
 // The runtime: the x86 -> x64 bridge client beside the proxy (bin)
+constexpr wchar_t kRuntimePath[] = L"\\remix_bridge.dll";
+constexpr char kRuntimeLabel[] = "remix_bridge.dll";
+constexpr wchar_t kRuntimeModule[] = L"remix_bridge.dll";
+constexpr char kRuntimeName[] = "remix_bridge.dll";
+
+#elif defined(PROXY_GAME_SDK2013MP_X32)
+
+constexpr bool kGMod = false;
+
+// Source SDK 2013 Multiplayer x86 (bin, hl2.exe): Source SDK Base 2013
+// Multiplayer's 32-bit binaries (Steam app 243750; shaderapidx9.dll,
+// materialsystem.dll, engine.dll, vguimatsurface.dll and vstdlib.dll of Nov
+// 2026), the build of 2024 on. The x64 build's interfaces and slot order
+// (PROXY_GAME_SDK2013MP_X64 above), not Fistful of Frags' older ones. It
+// loads d3d9.dll itself, as the x64 one: d3d_hooks hooks its GetProcAddress.
+constexpr char kShaderApiInterface[] = "ShaderApi030";
+constexpr char kHardwareConfigInterface[] = "MaterialSystemHardwareConfig012";
+constexpr bool kHookVBAllocTracker = false;
+constexpr bool kFixedFunction = false;
+
+// IShaderAPIDX8 (ShaderApi030; CShaderAPIDx8's subobject at +0x220, 294
+// slots: slots_shaderapi_sdk2013mp.h), each read in its code:
+// void SetLight(int lightNum, const LightDesc_t &desc), one at a time (copies
+// 0x58 bytes into its light array).
+constexpr unsigned kSlotSetLight = 127;
+constexpr bool kSetLightsArray = false;
+// void Bind(IMaterial *) (engine_materials, which checks its code).
+constexpr unsigned kSlotBind = 114;
+// void SetPIXMarker(unsigned long color, const char *name) (ret 8, a stub;
+// IMatRenderContext slot 142 jumps to it: jmp [eax+0x360]).
+constexpr unsigned kSlotSetPIXMarker = 216;
+// void GetMatrix(MaterialMatrixMode_t, float *dst) (copies its stack's top
+// matrix); int GetCurrentNumBones() const.
+constexpr unsigned kSlotGetMatrix = 12;
+constexpr unsigned kSlotGetCurrentNumBones = 34;
+// GetSceneFogMode 4 (returns the mode), GetSceneFogColor 5 (copies 3 bytes),
+// GetFogDistances 213 (start, end, fog z), as the x64 build.
+constexpr unsigned kSlotGetSceneFogMode = 4, kSlotGetSceneFogColor = 5, kSlotGetFogDistances = 213;
+constexpr bool kSceneFogSlots = true;
+
+// stdshader_dx9's vertex shaders: cFlexScale at c3, as the x64 build's.
+constexpr unsigned kRegFlexScale = 3;
+// A mod's game_shader_dx9 registers the SDK's shaders as "SDK_<name>": read
+// as the stock ones (stockShaderName; a stock name is left as it is).
+constexpr char kShaderPrefix[] = "sdk_";
+
+// ISurface (vguimatsurface.dll) SetCursorAlwaysVisible(bool): VGUI_Surface030
+// slot 52 (stores the flag at +0x274, which IsCursorVisible, 53, reads).
+constexpr char kSurfaceInterface[] = "VGUI_Surface030";
+constexpr unsigned kSlotSetCursorAlwaysVisible = 52;
+
+// The runtime: the x86 -> x64 bridge client beside the proxy (bin).
 constexpr wchar_t kRuntimePath[] = L"\\remix_bridge.dll";
 constexpr char kRuntimeLabel[] = "remix_bridge.dll";
 constexpr wchar_t kRuntimeModule[] = L"remix_bridge.dll";
@@ -443,13 +521,19 @@ constexpr char kCommandLineExport[] = "CommandLine_Tier0";
 #endif
 
 // Whether the engine may draw its flashlight passes (every lit surface again,
-// additive, the projected texture's cookie as texture 0) while engine_lights
-// path traces the projected textures: remix_output then drops what looks like
-// one. GMod: its world pass is not the iterator engine_lights suppresses.
+// additive, the projected texture's cookie as texture 0; decals too, as
+// SRCALPHA/ONE) while engine_lights path traces the projected textures:
+// remix_output then drops what looks like one. GMod: its world pass is not the
+// iterator engine_lights suppresses. The Source SDK 2013 x86 engines and
+// Fistful of Frags: their engine_lights (sdk2013_x32_engine.cpp,
+// fof_engine.cpp) reads the projected textures and leaves the engine's passes
+// alone, which without this lit every decal in the beam at full brightness.
 // Portal 2: never, r_flashlightrender is forced 0 (x86_engine.cpp), so none of
-// its additive draws is taken for one. L4D2 and Half-Life 2 RTX have no
-// projected textures (engine_lights::current() is null).
-#ifdef PROXY_GAME_GMOD
+// its additive draws is taken for one. L4D2, Half-Life 2 RTX and Source SDK
+// 2013 Multiplayer x64 have no projected textures (engine_lights::current()
+// is null).
+#if defined(PROXY_GAME_GMOD) || defined(PROXY_GAME_SDK2013SP_X32) || defined(PROXY_GAME_SDK2013MP_X32) || \
+    defined(PROXY_GAME_FOF)
 constexpr bool kEngineFlashlightPasses = true;
 #else
 constexpr bool kEngineFlashlightPasses = false;

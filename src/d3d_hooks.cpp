@@ -36,7 +36,7 @@ namespace {
 // Entropy : Zero 2 runs on D3D9Ex and uploads UI/particle textures through
 // surfaces; the extra hooks below are for it alone, the other games keep
 // their original behaviour.
-#if defined(PROXY_GAME_EZ2)
+#if defined(PROXY_GAME_SDK2013SP_X32)
 constexpr bool kEz2 = true;
 #else
 constexpr bool kEz2 = false;
@@ -46,8 +46,9 @@ constexpr bool kEz2 = false;
 // cannot lock (TexImage2D, TexSubImage2D: the font pages' glyphs) into a
 // temporary system-memory surface the size of the rectangle and copies that to
 // the level at a destination point (BlitTextureBits, shaderapidx9.dll of Oct
-// 2026); nothing is locked on the texture itself.
-#if defined(PROXY_GAME_EZ2) || defined(PROXY_GAME_TF2)
+// 2026); nothing is locked on the texture itself. The x86 build of that engine
+// (Source SDK Base 2013 Multiplayer's) has the same path.
+#if defined(PROXY_GAME_SDK2013SP_X32) || defined(PROXY_GAME_SDK2013MP_X64) || defined(PROXY_GAME_SDK2013MP_X32)
 constexpr bool kSurfaceUploads = true;
 #else
 constexpr bool kSurfaceUploads = false;
@@ -1131,8 +1132,11 @@ HRESULT STDMETHODCALLTYPE present(IDirect3DDevice9 *dev, const RECT *src, const 
   return hr;
 }
 
+void releaseOccluders();
+
 HRESULT STDMETHODCALLTYPE reset(IDirect3DDevice9 *dev, D3DPRESENT_PARAMETERS *pp) {
   skycap::release(); // D3DPOOL_DEFAULT targets must go before Reset
+  releaseOccluders(); // in the default pool on a 9Ex device; made again at the next query
   targetread::release();
   remix::onCreateDevice(nullptr, pp);
   const HRESULT hr = g_reset(dev, pp);
@@ -1606,10 +1610,17 @@ bool occludersReady(IDirect3DDevice9 *dev) {
   // Lock/Unlock through each object's own vtable. Native D3D9 can use different
   // implementations for managed and default-pool buffers; an entry point saved
   // from a game buffer is not valid for these objects.
-  if (FAILED(g_createVertexBuffer(dev, vbBytes, D3DUSAGE_WRITEONLY, D3DFVF_XYZ, D3DPOOL_MANAGED, &g_occluders.vb,
-                                  nullptr)) ||
-      FAILED(g_createIndexBuffer(dev, ibBytes, D3DUSAGE_WRITEONLY, D3DFMT_INDEX32, D3DPOOL_MANAGED, &g_occluders.ib,
-                                 nullptr)))
+  // A Direct3D 9Ex device (Source SDK 2013 Singleplayer's) has no managed
+  // pool: the call fails there, and the default pool is used, whose buffers
+  // such a device does not lose. (No occluders were ever made on it, and
+  // every glow was held visible instead: sprites showed through walls.)
+  D3DPOOL pool = D3DPOOL_MANAGED;
+  if (FAILED(g_createVertexBuffer(dev, vbBytes, D3DUSAGE_WRITEONLY, D3DFVF_XYZ, pool, &g_occluders.vb, nullptr))) {
+    pool = D3DPOOL_DEFAULT;
+    if (FAILED(g_createVertexBuffer(dev, vbBytes, D3DUSAGE_WRITEONLY, D3DFVF_XYZ, pool, &g_occluders.vb, nullptr)))
+      return false;
+  }
+  if (FAILED(g_createIndexBuffer(dev, ibBytes, D3DUSAGE_WRITEONLY, D3DFMT_INDEX32, pool, &g_occluders.ib, nullptr)))
     return false;
   void *data = nullptr;
   if (FAILED(g_occluders.vb->Lock(0, vbBytes, &data, 0)) || !data)
@@ -1700,10 +1711,14 @@ HRESULT STDMETHODCALLTYPE queryGetData(IDirect3DQuery9 *query, void *data, DWORD
                          (flags & D3DGETDATA_FLUSH) != 0, elapsed);
   }
   if (hr == S_OK && data && size >= 4 && query->GetType() == D3DQUERYTYPE_OCCLUSION) {
-#if defined(PROXY_GAME_EZ2)
-    // Raytracing renders occluded entities; prevent the engine from culling
-    // characters or enemies when raster occluder depth tests return 0 pixels.
-    *static_cast<DWORD *>(data) = std::max<DWORD>(*static_cast<DWORD *>(data), 1);
+#if defined(PROXY_GAME_SDK2013SP_X32)
+    // Without the map's occluders (drawOccluders: none before the BSP world
+    // has them) nothing was drawn for the query to be tested against, and
+    // every glow would count as hidden: visible then. With them the answer
+    // stands, as in the other games: a sprite behind a wall is hidden (this
+    // was "at least 1" always, and sprites showed through walls).
+    if (!g_occluders.triangles)
+      *static_cast<DWORD *>(data) = std::max<DWORD>(*static_cast<DWORD *>(data), 1);
 #endif
     ++(*static_cast<const DWORD *>(data) ? g_stats.queriesVisible : g_stats.queriesHidden);
   }
@@ -2616,7 +2631,7 @@ HRESULT STDMETHODCALLTYPE createDevice(IDirect3D9 *d3d, UINT adapter, D3DDEVTYPE
   return hr;
 }
 
-#if defined(PROXY_GAME_EZ2)
+#if defined(PROXY_GAME_SDK2013SP_X32)
 HRESULT STDMETHODCALLTYPE createDeviceEx(IDirect3D9Ex *d3d, UINT adapter, D3DDEVTYPE type, HWND focus, DWORD flags,
                                          D3DPRESENT_PARAMETERS *pp, D3DDISPLAYMODEEX *fullscreenMode,
                                          IDirect3DDevice9Ex **out) {
@@ -2659,7 +2674,7 @@ IDirect3D9 *WINAPI direct3DCreate9(UINT sdk) {
   return d3d;
 }
 
-#if defined(PROXY_GAME_EZ2)
+#if defined(PROXY_GAME_SDK2013SP_X32)
 HRESULT WINAPI direct3DCreate9Ex(UINT sdk, IDirect3D9Ex **out) {
   proxy::diag::stage("direct3DCreate9Ex(sdk %u) called", sdk);
   HRESULT hr = g_createEx(sdk, out);
@@ -2685,7 +2700,7 @@ FARPROC WINAPI getProcAddress(HMODULE module, LPCSTR name) {
     g_create = reinterpret_cast<CreateFn>(reinterpret_cast<void *>(found));
     return reinterpret_cast<FARPROC>(reinterpret_cast<void *>(&direct3DCreate9));
   }
-#if defined(PROXY_GAME_EZ2)
+#if defined(PROXY_GAME_SDK2013SP_X32)
   if (found && reinterpret_cast<uintptr_t>(name) > 0xffff && std::strcmp(name, "Direct3DCreate9Ex") == 0) {
     g_createEx = reinterpret_cast<CreateExFn>(reinterpret_cast<void *>(found));
     proxy::diag::stage("hooked GetProcAddress(Direct3DCreate9Ex)");
@@ -2731,7 +2746,7 @@ void *patchModuleImport(HMODULE module, const char *dll, const char *name, void 
 bool install(HMODULE module) {
   g_create = reinterpret_cast<CreateFn>(
       patchImport(module, "d3d9.dll", "Direct3DCreate9", reinterpret_cast<void *>(&direct3DCreate9)));
-#if defined(PROXY_GAME_EZ2)
+#if defined(PROXY_GAME_SDK2013SP_X32)
   // The shader API asks for Direct3DCreate9Ex by name at run time.
   g_getProcAddress = reinterpret_cast<GetProcAddressFn>(
       patchImport(module, "KERNEL32.dll", "GetProcAddress", reinterpret_cast<void *>(&getProcAddress)));

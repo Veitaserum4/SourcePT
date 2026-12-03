@@ -9,7 +9,7 @@
 #include <cstdio>
 
 // Left 4 Dead 2 (x86): what only L4D2 has. Its engine side (install, markers,
-// the map, cvars, anti-culling, the static prop skip, the F12 UI) is the x86
+// the map, cvars, anti-culling, the static prop skip, the runtime's UI) is the x86
 // engine side it shares with Portal 2 (x86_engine.h).
 //
 //  * l4d2_lights.cpp: the survivors' flashlights as Remix lights.

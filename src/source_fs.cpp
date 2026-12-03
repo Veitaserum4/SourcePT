@@ -240,13 +240,13 @@ void addContentMounts() {
   }
 }
 
-#if defined(PROXY_GAME_HL2RTX) || defined(PROXY_GAME_TF2) || defined(PROXY_GAME_EZ2) || defined(PROXY_GAME_FOF)
+#if defined(PROXY_GAME_HL2RTX) || defined(PROXY_GAME_FOF) || defined(PROXY_GAME_SDK2013)
 // A "directory/*" search path: its subdirectories loose and its packages
 // (<name>_dir.vpk), in alphabetical order as the engine mounts them.
-void addEach(const std::wstring &directory) {
+void addEachIn(const std::wstring &directory) { // an absolute directory
   std::vector<std::pair<std::wstring, bool>> entries; // name, is a directory
   WIN32_FIND_DATAW found;
-  HANDLE find = FindFirstFileW((g_root + L"\\" + directory + L"\\*").c_str(), &found);
+  HANDLE find = FindFirstFileW((directory + L"\\*").c_str(), &found);
   if (find == INVALID_HANDLE_VALUE)
     return;
   do {
@@ -260,7 +260,139 @@ void addEach(const std::wstring &directory) {
   std::sort(entries.begin(), entries.end(),
             [](const auto &a, const auto &b) { return _wcsicmp(a.first.c_str(), b.first.c_str()) < 0; });
   for (const auto &[name, folder] : entries)
-    folder ? addLoose(g_root + L"\\" + directory + L"\\" + name) : addVpk(g_root + L"\\" + directory + L"\\" + name);
+    folder ? addLoose(directory + L"\\" + name) : addVpk(directory + L"\\" + name);
+}
+#if defined(PROXY_GAME_HL2RTX) || defined(PROXY_GAME_FOF)
+void addEach(const std::wstring &directory) { addEachIn(g_root + L"\\" + directory); } // below the game root
+#endif
+#endif
+
+#ifdef PROXY_GAME_SDK2013
+bool isAbsolute(const std::wstring &path) {
+  return (path.size() >= 3 && path[1] == L':' && path[2] == L'\\') || path.rfind(L"\\\\", 0) == 0;
+}
+
+// The mod the engine was started with: the command line's last "-game <dir>"
+// (quoted or not; relative to the game root unless absolute). Without one,
+// the mod a game's own launcher is named after (tf_win64.exe: tf), else hl2.
+std::wstring modDirectory() {
+  std::vector<std::wstring> arguments;
+  bool quoted = false, open = false;
+  for (const wchar_t *p = GetCommandLineW(); *p; ++p) {
+    if (*p == L'"') {
+      quoted = !quoted;
+      if (!open)
+        arguments.emplace_back();
+      open = true;
+    } else if (!quoted && (*p == L' ' || *p == L'\t')) {
+      open = false;
+    } else {
+      if (!open)
+        arguments.emplace_back();
+      open = true;
+      arguments.back() += *p;
+    }
+  }
+  std::wstring mod;
+  for (size_t i = 0; i + 1 < arguments.size(); ++i)
+    if (_wcsicmp(arguments[i].c_str(), L"-game") == 0 && !arguments[i + 1].empty())
+      mod = arguments[i + 1];
+  if (mod.empty()) {
+    wchar_t exe[MAX_PATH] = {};
+    GetModuleFileNameW(nullptr, exe, MAX_PATH);
+    std::wstring name = exe;
+    name.erase(0, name.find_last_of(L"\\/") + 1);
+    name.erase(std::min(name.size(), std::min(name.find(L'.'), name.find(L"_win"))));
+    const bool named = !name.empty() && GetFileAttributesW((g_root + L"\\" + name + L"\\gameinfo.txt").c_str()) !=
+                                            INVALID_FILE_ATTRIBUTES;
+    mod = named ? name : L"hl2";
+  }
+  std::replace(mod.begin(), mod.end(), L'/', L'\\');
+  while (mod.size() > 3 && mod.back() == L'\\')
+    mod.pop_back();
+  return isAbsolute(mod) ? mod : g_root + L"\\" + mod;
+}
+
+// The mod's gameinfo.txt SearchPaths, in order: the game, mod and platform
+// paths (not gamebin, nor game_lv's low violence package). A path is below
+// the game root (|all_source_engine_paths| too) or the mod's directory
+// (|gameinfo_path|) unless absolute; "<dir>/*" is each of its
+// subdirectories and packages, "<name>.vpk" the package <name>_dir.vpk.
+bool addGameInfoPaths(const std::wstring &mod) {
+  std::vector<uint8_t> bytes;
+  if (!readFile(mod + L"\\gameinfo.txt", bytes, 0, ~0ull))
+    return false;
+  // Tokens: quoted strings, braces, words; "//" comments to the line's end.
+  std::vector<std::string> tokens;
+  for (size_t i = 0; i < bytes.size();) {
+    const char c = char(bytes[i]);
+    if (c == ' ' || c == '\t' || c == '\r' || c == '\n') {
+      ++i;
+    } else if (c == '/' && i + 1 < bytes.size() && bytes[i + 1] == '/') {
+      while (i < bytes.size() && bytes[i] != '\n')
+        ++i;
+    } else if (c == '"') {
+      size_t end = ++i;
+      while (end < bytes.size() && bytes[end] != '"')
+        ++end;
+      tokens.emplace_back(bytes.begin() + i, bytes.begin() + end);
+      i = end + 1;
+    } else if (c == '{' || c == '}') {
+      tokens.emplace_back(1, c);
+      ++i;
+    } else {
+      size_t end = i;
+      while (end < bytes.size() && !std::strchr(" \t\r\n\"{}", char(bytes[end])))
+        ++end;
+      tokens.emplace_back(bytes.begin() + i, bytes.begin() + end);
+      i = end;
+    }
+  }
+  size_t at = 0;
+  while (at < tokens.size() && _stricmp(tokens[at].c_str(), "SearchPaths") != 0)
+    ++at;
+  if (at + 1 >= tokens.size() || tokens[at + 1] != "{")
+    return false;
+  std::vector<std::wstring> added;
+  for (at += 2; at + 1 < tokens.size() && tokens[at] != "}"; at += 2) {
+    bool content = false;
+    for (std::string keys = normalize(tokens[at]); !keys.empty();) {
+      const size_t plus = keys.find('+');
+      const std::string key = keys.substr(0, plus);
+      content = content || key == "game" || key == "mod" || key == "platform";
+      keys = plus == std::string::npos ? std::string() : keys.substr(plus + 1);
+    }
+    if (!content)
+      continue;
+    std::wstring path = widen(tokens[at + 1]), base = g_root;
+    auto below = [&](const std::wstring &variable, const std::wstring &directory) {
+      if (_wcsnicmp(path.c_str(), variable.c_str(), variable.size()) == 0) {
+        path.erase(0, variable.size());
+        base = directory;
+      }
+    };
+    below(L"|all_source_engine_paths|", g_root);
+    below(L"|gameinfo_path|", mod);
+    std::replace(path.begin(), path.end(), L'/', L'\\');
+    const bool each = path.size() >= 2 && path.compare(path.size() - 2, 2, L"\\*") == 0;
+    if (each)
+      path.erase(path.size() - 2);
+    while (!path.empty() && (path.back() == L'\\' || path == L"."))
+      path.pop_back();
+    if (path.empty())
+      path = base;
+    else if (!isAbsolute(path))
+      path = base + L"\\" + path;
+    const bool package = !each && path.size() > 4 && _wcsicmp(path.c_str() + path.size() - 4, L".vpk") == 0;
+    if (package && (path.size() < 8 || _wcsicmp(path.c_str() + path.size() - 8, L"_dir.vpk") != 0))
+      path.insert(path.size() - 4, L"_dir");
+    if (std::any_of(added.begin(), added.end(),
+                    [&](const std::wstring &previous) { return _wcsicmp(previous.c_str(), path.c_str()) == 0; }))
+      continue;
+    added.push_back(path);
+    each ? addEachIn(path) : package ? addVpk(path) : addLoose(path);
+  }
+  return !added.empty();
 }
 #endif
 
@@ -359,6 +491,19 @@ void index() {
   addVpk(g_root + L"\\sourceengine\\content_hl2_dir.vpk");
   addVpk(g_root + L"\\sourceengine\\content_cstrike_dir.vpk");
   addVpk(g_root + L"\\garrysmod\\fallbacks_dir.vpk");
+#elif defined(PROXY_GAME_SDK2013)
+  // Source SDK 2013 (Source SDK Base 2013 and its mods, Team Fortress 2,
+  // Entropy : Zero 2): the mod's own search paths (its gameinfo.txt); without
+  // one, Half-Life 2's and the platform's content.
+  if (const std::wstring mod = modDirectory(); !addGameInfoPaths(mod)) {
+    addEachIn(mod + L"\\custom");
+    addLoose(mod);
+    for (const wchar_t *vpk : {L"hl2_textures", L"hl2_sound_vo_english", L"hl2_sound_misc", L"hl2_misc"})
+      addVpk(g_root + L"\\hl2\\" + vpk + L"_dir.vpk");
+    addVpk(g_root + L"\\platform\\platform_misc_dir.vpk");
+    addLoose(g_root + L"\\hl2");
+    addLoose(g_root + L"\\platform");
+  }
 #elif defined(PROXY_GAME_L4D2)
   // left4dead2/gameinfo.txt SearchPaths: each directory loose, then its
   // pak01_dir.vpk.
@@ -368,20 +513,6 @@ void index() {
     addLoose(base);
     addVpk(base + L"\\pak01_dir.vpk");
   }
-#elif defined(PROXY_GAME_TF2)
-  // tf/gameinfo.txt SearchPaths (game paths, in order; TF2 x64 layout: the
-  // exe sits in the game root): tf/custom/*, TF2's packages, Half-Life 2's
-  // and the platform's, then tf, hl2 and platform loose, downloads last.
-  addEach(L"tf\\custom");
-  for (const wchar_t *vpk : {L"tf2_textures", L"tf2_sound_vo_english", L"tf2_sound_misc", L"tf2_misc"})
-    addVpk(g_root + L"\\" + std::wstring(L"tf\\") + vpk + L"_dir.vpk");
-  for (const wchar_t *vpk : {L"hl2_textures", L"hl2_sound_vo_english", L"hl2_sound_misc", L"hl2_misc"})
-    addVpk(g_root + L"\\" + std::wstring(L"hl2\\") + vpk + L"_dir.vpk");
-  addVpk(g_root + L"\\" + L"platform\\platform_misc_dir.vpk");
-  addLoose(g_root + L"\\" + L"tf");
-  addLoose(g_root + L"\\" + L"hl2");
-  addLoose(g_root + L"\\" + L"platform");
-  addLoose(g_root + L"\\" + L"tf\\download");
 #elif defined(PROXY_GAME_PORTAL2)
   // portal2/gameinfo.txt has the mod alone ("|gameinfo_path|."); the engine
   // mounts update and the DLC folders before it (the highest first, as L4D2
@@ -401,30 +532,6 @@ void index() {
   addVpk(g_root + L"\\" + L"platform\\platform_misc_dir.vpk");
   addEach(L"hl2rtx\\mapbase\\mapbase_hl2");
   addVpk(g_root + L"\\" + L"hl2rtx\\mapbase\\mapbase_shared\\shared_content_v7_0_dir.vpk");
-  addLoose(g_root + L"\\" + L"hl2");
-  addLoose(g_root + L"\\" + L"platform");
-#elif defined(PROXY_GAME_EZ2)
-  // Entropy : Zero 2 search paths (entropyzero2/gameinfo.txt)
-  addEach(L"entropyzero2\\custom");
-  addEach(L"ep2\\custom");
-  addEach(L"episodic\\custom");
-  addEach(L"hl2\\custom");
-  // Workshop addons (|gameinfo_path|../../../workshop/content/1583720/*).
-  addEach(L"..\\..\\workshop\\content\\1583720");
-  addEach(L"entropyzero2\\ez2");
-  addLoose(g_root + L"\\" + L"entropyzero2");
-  addEach(L"mapbase\\episodic");
-  addEach(L"mapbase\\hl2");
-  addEach(L"mapbase\\css_weapons_in_hl2\\content");
-  addLoose(g_root + L"\\" + L"mapbase\\css_weapons_in_hl2");
-  addVpk(g_root + L"\\" + L"mapbase\\shared\\shared_content_v7_0_dir.vpk");
-  addVpk(g_root + L"\\" + L"ep2\\ep2_pak_dir.vpk");
-  addVpk(g_root + L"\\" + L"episodic\\ep1_pak_dir.vpk");
-  for (const wchar_t *vpk : {L"hl2_pak", L"hl2_textures", L"hl2_sound_vo_english", L"hl2_sound_misc", L"hl2_misc"})
-    addVpk(g_root + L"\\" + std::wstring(L"hl2\\") + vpk + L"_dir.vpk");
-  addVpk(g_root + L"\\" + L"platform\\platform_misc_dir.vpk");
-  addLoose(g_root + L"\\" + L"ep2");
-  addLoose(g_root + L"\\" + L"episodic");
   addLoose(g_root + L"\\" + L"hl2");
   addLoose(g_root + L"\\" + L"platform");
 #elif defined(PROXY_GAME_FOF)

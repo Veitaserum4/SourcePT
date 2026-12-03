@@ -12,6 +12,7 @@
 
 #include "client/encoder.h"
 #include "client/transport.h"
+#include "client/ui_remote.h"
 
 #include <cstring>
 #include <mutex>
@@ -220,10 +221,44 @@ REMIXAPI remixapi_ErrorCode REMIXAPI_CALL remixapi_Present(const remixapi_Presen
     endScene();
   if (present)
     present();
+  // The game's plugin UI callbacks (client/ui_remote.cpp), run here outside
+  // the lock (they may call the API): their widget lists go with the frame.
+  static ui::Lists lists;
+  bool uiRecorded = false;
+  if (ui::registered()) {
+    const proto::Header *header = nullptr;
+    {
+      Lock guard;
+      if (ready())
+        header = state().transport.header();
+    }
+    if (header && header->ui.exports) {
+      ui::record(header, header->uiState.load(std::memory_order_acquire) != REMIXAPI_UI_STATE_NONE, lists);
+      uiRecorded = true;
+    }
+  }
   remixapi_ErrorCode result;
   {
     GUARD();
     auto &s = state();
+    if (uiRecorded) {
+      if (lists.titleChanged) {
+        Encoder &e = begin(Op::UiTitle, sizeof(proto::ArgsStrings));
+        e.setArgs(proto::ArgsStrings{e.cstr(lists.title.c_str()), 0});
+        post(e);
+      }
+      const struct {
+        bool has;
+        const std::vector<uint8_t> &bytes;
+        uint32_t list;
+      } sent[] = {{lists.hasOverlay, lists.overlay, uir::kOverlay}, {lists.hasDraw, lists.draw, uir::kDraw}};
+      for (const auto &l : sent)
+        if (l.has) {
+          Encoder &e = begin(Op::UiCommands, sizeof(proto::ArgsUi));
+          e.setArgs(proto::ArgsUi{e.bytes(l.bytes.data(), l.bytes.size()), uint32_t(l.bytes.size()), l.list});
+          post(e);
+        }
+    }
     s.transport.throttleFrames(s.framesSubmitted, s.maxQueuedFrames);
     Encoder &e = begin(Op::Present, sizeof(proto::ArgsInfo));
     e.setArgs(proto::ArgsInfo{e.structure(S_PresentInfo, info)});
@@ -404,9 +439,9 @@ REMIXAPI remixapi_UIState REMIXAPI_CALL remixapi_GetUIState(void) {
   Lock guard;
   if (!ready())
     return REMIXAPI_UI_STATE_NONE;
-  uint32_t value = REMIXAPI_UI_STATE_NONE;
-  call(begin(Op::GetUIState), &value, sizeof(value));
-  return static_cast<remixapi_UIState>(value);
+  // The state after the last frame the host executed (proto::Header): no
+  // round trip, which would wait for the queued frames.
+  return static_cast<remixapi_UIState>(state().transport.header()->uiState.load(std::memory_order_acquire));
 }
 
 REMIXAPI remixapi_ErrorCode REMIXAPI_CALL remixapi_SetUIState(remixapi_UIState ui) {
@@ -965,7 +1000,7 @@ remixapi_SetVisibilityPartitionEXT(const remixapi_VisibilityPartitionEXT *partit
   return call(e);
 }
 
-// Input for the runtime's own UI (F12 menu): the game forwards its window's
+// Input for the runtime's own UI and its shortcuts: the game forwards its window's
 // events, which the host replays as SDL events on the runtime window.
 // type: 0 mouse move, 1 mouse button (code 1 left, 2 middle, 3 right),
 // 2 wheel, 3 key (code: Windows virtual key), 4 text (code: UTF-32),

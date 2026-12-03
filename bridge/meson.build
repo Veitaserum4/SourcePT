@@ -35,7 +35,7 @@ if cpu == 'x86'
   endif
 
   client = shared_library('remix_bridge',
-    'src/client/api.cpp', 'src/client/encoder.cpp', 'src/client/transport.cpp',
+    'src/client/api.cpp', 'src/client/encoder.cpp', 'src/client/transport.cpp', 'src/client/ui_remote.cpp',
     include_directories: inc,
     name_prefix: '',
     cpp_args: ['-DNOMINMAX', '-D_CRT_SECURE_NO_WARNINGS'],
@@ -56,7 +56,7 @@ elif cpu == 'x86_64'
     host_link_args += ['-municode', '-mwindows']
   endif
 
-  executable('openremix_bridge_host', 'src/host/main.cpp', 'src/host/profiler.cpp', 'src/host/input.cpp',
+  executable('openremix_bridge_host', 'src/host/main.cpp', 'src/host/profiler.cpp', 'src/host/input.cpp', 'src/host/ui_remote.cpp',
     include_directories: inc + [include_directories(get_option('sdl_include'), is_system: true)],
     cpp_args: host_cpp_args,
     link_args: host_link_args,

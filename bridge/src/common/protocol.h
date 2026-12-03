@@ -3,6 +3,8 @@
 #include <cstddef>
 #include <cstdint>
 
+#include "common/ui_remote.h"
+
 // Shared-memory transport between the x86 client (in the game process) and
 // the x64 host (which owns the OpenRemix runtime).
 //
@@ -69,6 +71,14 @@ struct alignas(64) Header {
   std::atomic<int32_t> hostPassStatsResult;
   std::atomic<uint64_t> hostPassStatsSeq;
   alignas(8) uint8_t hostPassStats[256];
+  // remixapi_GetUIState: the runtime's own shortcut opens and closes its UI
+  // while the host pumps the injected input, so the game's window procedure
+  // asks often.
+  std::atomic<uint32_t> uiState;
+  // The plugin UI's answers (common/ui_remote.h), under a sequence lock (odd
+  // while the host writes).
+  std::atomic<uint64_t> uiSeq;
+  uir::Shared ui;
 };
 static_assert(sizeof(Header) <= kHeaderSize);
 inline constexpr uint32_t kHostPassesUnavailable = 0xffffffffu;
@@ -169,6 +179,9 @@ enum class Op : uint32_t {
   StoreBatch,  // ArgsBatch: the batch's records
   ReplayBatch, // ArgsHandle
   DeleteBatch, // ArgsHandle
+  // The plugin UI (common/ui_remote.h).
+  UiCommands, // ArgsUi: this frame's widget list
+  UiTitle,    // ArgsStrings: a, the tab's title
   Count,
 };
 
@@ -224,6 +237,7 @@ struct ArgsVisibility {
   uint32_t nodeCount, leafCount, clusterCount, rowBytes;
 };
 struct ArgsBatch { uint64_t id; uint64_t data; uint64_t size; };
+struct ArgsUi { uint64_t data; uint32_t size; uint32_t list; }; // uir::List
 // A region of a texture: tightly packed rows (rowPitch = width * texel size).
 struct ArgsRegion { uint64_t handle; uint64_t pixels; uint32_t x, y, width, height, format, rowPitch; };
 // ids: count uint64_t client ids; infos: count InstanceInfo images.
@@ -250,7 +264,7 @@ inline const char *opName(Op op) {
       "AddSceneInstances", "SetSceneInstance", "ChangeSceneInstances", "RemoveSceneInstances",
       "DrawSceneInstances", "RegisterHostShader", "DestroyHostShader", "SubmitHostPasses", "UpdateHostTarget",
       "UpdateHostVolume", "ConfigureUSDMods", "GetUSDModsDiagnostic", "InjectInput",
-      "SetVisibilityPartition", "StoreBatch", "ReplayBatch", "DeleteBatch"};
+      "SetVisibilityPartition", "StoreBatch", "ReplayBatch", "DeleteBatch", "UiCommands", "UiTitle"};
   static_assert(sizeof(names) / sizeof(names[0]) == static_cast<size_t>(Op::Count));
   return static_cast<uint32_t>(op) < static_cast<uint32_t>(Op::Count) ? names[static_cast<uint32_t>(op)]
                                                                       : "?";

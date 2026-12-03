@@ -10,6 +10,7 @@
 #include "common/protocol.h"
 #include "host/input.h"
 #include "host/profiler.h"
+#include "host/ui_remote.h"
 
 #include <shellapi.h>
 
@@ -140,6 +141,7 @@ private:
 
   HMODULE m_lib = nullptr;
   remixapi_Interface m_api = {};
+  UiReplay m_ui; // the game's plugin UI (common/ui_remote.h)
   PFN_remixapi_PollInputEvents m_pollInput = nullptr;
   PFN_remixapi_SetTextInputEnabled m_textInput = nullptr;
   PFN_remixapi_GetWindowMetrics m_metrics = nullptr;
@@ -255,6 +257,8 @@ bool Host::loadRuntime() {
   static_assert(sizeof(statNames) / sizeof(statNames[0]) == static_cast<size_t>(StatKind::Count));
   for (size_t i = 0; i < static_cast<size_t>(StatKind::Count); ++i)
     m_stats[i] = proc<StatFn>(m_lib, statNames[i]);
+  m_ui.load(m_lib, m_header);
+  g_log.write("host: plugin UI exports %s", m_ui.usable() ? "found" : "missing (no plugin tab)");
   m_header->hostState.store(static_cast<uint32_t>(HostState::Ready));
   g_log.write("host: runtime loaded, ready");
   return true;
@@ -262,6 +266,8 @@ bool Host::loadRuntime() {
 
 // The header's cached answers for per-frame getters (proto::Header).
 void Host::refreshCachedGetters() {
+  if (m_api.GetUIState)
+    m_header->uiState.store(static_cast<uint32_t>(m_api.GetUIState()), std::memory_order_release);
   if (m_passesEnabled) {
     remixapi_Bool on = 0;
     if (m_passesEnabled(&on) == REMIXAPI_ERROR_CODE_SUCCESS)
@@ -462,6 +468,7 @@ void Host::execute(const Record *rec, uint32_t size) {
     // SDL event queue, which nothing else pumps for a borrowed window.
     if (takeInputPending())
       api.PumpEvents();
+    m_ui.beforePresent();
     logReconstruction();
     r = api.Present(arg<remixapi_PresentInfo>(A((ArgsInfo *)nullptr).info, S_PresentInfo));
     refreshCachedGetters();
@@ -882,6 +889,17 @@ void Host::execute(const Record *rec, uint32_t size) {
     reply(seq, r, out, uint32_t(strnlen(out, 4095)));
     return;
   }
+  case Op::UiCommands: {
+    const auto &a = A((ArgsUi *)nullptr);
+    if (const auto *data = static_cast<const uint8_t *>(resolve(a.data)))
+      m_ui.setList(a.list, data, a.size);
+    r = REMIXAPI_ERROR_CODE_SUCCESS;
+    break;
+  }
+  case Op::UiTitle:
+    m_ui.setTitle(static_cast<const char *>(resolve(A((ArgsStrings *)nullptr).a)));
+    r = REMIXAPI_ERROR_CODE_SUCCESS;
+    break;
   case Op::InjectInput:
     injectInput(A((ArgsInput *)nullptr));
     r = REMIXAPI_ERROR_CODE_SUCCESS;
