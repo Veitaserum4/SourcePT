@@ -1618,8 +1618,10 @@ void countPbr(const PbrMaps &maps) {
 remixapi_MaterialHandle materialFor(const void *texture, const engine_materials::Shading &s, bool nearest = false,
                                     bool skinned = false) {
   using engine_materials::Shading;
-  if (const int slot = screenSlot(texture); slot >= 0)
+  if (const int slot = screenSlot(texture); slot >= 0) {
+    d3d::noteSceneSample(texture); // stays a screen camera's (d3d::nativeTarget)
     return screenMaterial(slot);
+  }
   const bool tinted = s.albedo[0] != 1 || s.albedo[1] != 1 || s.albedo[2] != 1;
   if (s.mode == Shading::Lit && !s.pbr.active && !tinted)
     return materialFor(texture, 0, nearest);
@@ -6523,6 +6525,13 @@ void onDraw(const Draw &d) {
     ++g_stats.depthOnly; // depth prepass / shadow depth
     return;
   }
+  // A screen camera's 2D skybox (dynamic-buffer opaque draws inside
+  // DrawWorldLists, as isSkyDraw catches for the main view): drop it rather
+  // than submitting a reflection-only box around the screen camera that
+  // blocks the runtime's sky (and shows as a white box for painted skyboxes).
+  if (screenView && !d.fixedFunction && g_worldLists > 0 && g_portalWorldLists == 0 && !d.blend &&
+      d.streams[0].dynamic)
+    return;
   // The engine's portal surfaces (Portal 2, models/portals/...: the stencil
   // hole, the render-target mesh, the static overlays) where the portals are
   // ray portals (portal2.h): an opaque one is no instance (it would cover the
