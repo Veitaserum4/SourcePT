@@ -1019,6 +1019,18 @@ void refreshPartialTexture(const void *texture);
 // for the draw's (a key of g_textures, no D3D texture), or null; and the
 // transform its instance takes (scale, offset: g_drawTexcoord).
 const void *twoTextureFor(const Draw &d, float texcoord[4]);
+// The same material where the runtime multiplies the two textures itself
+// (remixapi_MaterialColorModulationEXT; twoTextureModulation, below the
+// render-target contents): the second texture, the rows that take the mesh's
+// coordinates to its own, and its scroll in UV a second. g_drawModulation:
+// onDraw's draw has one, which its material takes (ensureEmissive).
+struct DrawModulation {
+  uint64_t texture = 0;
+  float transform[6] = {1, 0, 0, 0, 1, 0};
+  float scroll[2] = {};
+};
+const DrawModulation *g_drawModulation = nullptr;
+bool twoTextureModulation(const Draw &d, DrawModulation &out, float texcoord[4]);
 // What an additive lit glass material shows on its glass (additiveOverlayFor,
 // below the render-target contents): the texture that stands for the draw's,
 // or null. g_overlayDraw: onDraw is drawing that layer, on this side of the
@@ -1460,6 +1472,9 @@ EmissiveMaterial *ensureEmissive(RemixTexture &t, const engine_materials::Shadin
     uint16_t albedo[3]; // Shading::albedo, 1/1024 steps
     uint8_t metalColor[4]; // pbr::Material::metalColor, 1/255 steps; [3] whether it has one
     uint8_t blur; // pbr::Material::blur, 1/16 mips
+    // g_drawModulation: the second texture, its rows and scroll.
+    uint64_t second;
+    float secondRows[8];
   } key;
   std::memset(&key, 0, sizeof(key)); // hashed as bytes
   key.mask = maskHash;
@@ -1491,6 +1506,11 @@ EmissiveMaterial *ensureEmissive(RemixTexture &t, const engine_materials::Shadin
       key.metalColor[3] = 1;
     }
     key.blur = uint8_t(std::lround(std::clamp(p.blur, 0.0f, 15.9375f) * 16));
+  }
+  if (g_drawModulation) {
+    key.second = g_drawModulation->texture;
+    std::copy_n(g_drawModulation->transform, 6, key.secondRows);
+    std::copy_n(g_drawModulation->scroll, 2, key.secondRows + 6);
   }
   uint64_t hash = XXH3_64bits_withSeed(&key, sizeof(key), t.hash);
   if (s.reflectionReceiverKey)
@@ -1575,6 +1595,18 @@ EmissiveMaterial *ensureEmissive(RemixTexture &t, const engine_materials::Shadin
     enable.enabled = 0; // The rough Forward+ fallback must not opt path tracing into GGX.
     enable.pNext = chain;
     chain = &enable;
+  }
+  remixapi_MaterialColorModulationEXT second = {};
+  second.sType = REMIXAPI_STRUCT_TYPE_MATERIAL_COLOR_MODULATION_EXT;
+  wchar_t secondPath[32];
+  if (key.second) {
+    swprintf(secondPath, 32, L"0x%llX", static_cast<unsigned long long>(key.second));
+    second.texture = secondPath;
+    std::copy_n(key.secondRows, 3, second.transform[0]);
+    std::copy_n(key.secondRows + 3, 3, second.transform[1]);
+    std::copy_n(key.secondRows + 6, 2, second.scroll);
+    second.pNext = chain;
+    chain = &second;
   }
   remixapi_MaterialReflectionBindingEXT reflection{
       REMIXAPI_STRUCT_TYPE_MATERIAL_REFLECTION_BINDING_EXT, chain, s.reflectionSceneId, s.reflectionVolumeId};
@@ -6413,6 +6445,17 @@ void onDraw(const Draw &d) {
       nameStarts(engine_materials::bound().shader, "unlittwotexture"))
   {
     float texcoord[4] = {1, 1, 0, 0};
+    DrawModulation modulation;
+    if (twoTextureModulation(d, modulation, texcoord)) {
+      Draw first = d;
+      first.texture1 = nullptr;
+      g_drawModulation = &modulation;
+      g_drawTexcoord = texcoord[0] != 1 || texcoord[1] != 1 || texcoord[2] != 0 || texcoord[3] != 0 ? texcoord : nullptr;
+      onDraw(first);
+      g_drawTexcoord = nullptr;
+      g_drawModulation = nullptr;
+      return;
+    }
     if (const void *both = twoTextureFor(d, texcoord)) {
       Draw composed = d;
       composed.texture0 = both;
@@ -10704,6 +10747,143 @@ const void *additiveOverlayFor() {
 }
 } // namespace
 
+// UnlitTwoTexture where the runtime has remixapi_MaterialColorModulationEXT:
+// nothing is made each frame. The draw keeps its base texture, whose
+// transform (a scale and an offset: c48, c49) its instance takes as it is
+// every frame (remixapi_InstanceInfoTexcoordTransformEXT); the material
+// multiplies it by the second texture, read through that one's rows (c50,
+// c51) and moved at a constant rate. A material is made once and a proxy
+// moves the transforms every frame, so their rates are measured here: an
+// offset's change over a quarter of a second, kept until it is off by a
+// twentieth (a LinearRamp proxy's rate), and the second texture is given one
+// (see the rate below; its phase is the runtime's clock's, not the game's).
+// A second texture that stands still keeps its offset. Both textures are
+// sampled whole, with their
+// mips, by every screen every frame: twoTextureFor's product was a quarter of
+// the texels, made for one screen a frame.
+// False (twoTextureFor then makes the product): a runtime without the
+// extension, OPENREMIX_PROXY_TWO_TEXTURE=1, a base transform that turns, a
+// second texture the scene has not.
+// Render thread.
+struct TwoTextureRate {
+  double began = 0, seen = -1;
+  float from[2] = {}, scroll[2] = {};
+  float baseFrom[2] = {}, baseScroll[2] = {}; // the first texture's offset likewise
+  bool measured = false;
+};
+std::unordered_map<std::string, TwoTextureRate> g_twoTextureRates; // by material
+uint32_t g_twoTextureModulated = 0;                                // draws since the last dump
+std::string g_twoTextureLast;                                      // the last draw's values (statistics)
+namespace {
+bool twoTextureModulation(const Draw &d, DrawModulation &out, float texcoord[4]) {
+  static const bool enabled = [] {
+    char v[8] = {};
+    const bool set = GetEnvironmentVariableA("OPENREMIX_PROXY_TWO_TEXTURE", v, sizeof(v)) != 0;
+    return !(set && (v[0] == '0' || v[0] == '1' || v[0] == '2')) &&
+           GetProcAddress(game::runtimeModule(), "remixapi_MaterialColorModulationSupportedEXT") != nullptr;
+  }();
+  if (!enabled || !g_ready)
+    return false;
+  const char *name = engine_materials::currentName();
+  if (!name || !*name)
+    return false;
+  float rows[16] = {1, 0, 0, 0, 0, 1, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0};
+  const float *constants = d.vsConstants + 48 * 4;
+  if (std::all_of(constants, constants + 16, [](float x) { return std::isfinite(x) && std::abs(x) < 1e6f; }))
+    for (int pair = 0; pair < 2; ++pair)
+      if ((constants[pair * 8] != 0 || constants[pair * 8 + 1] != 0) &&
+          (constants[pair * 8 + 4] != 0 || constants[pair * 8 + 5] != 0))
+        std::copy_n(constants + pair * 8, 8, rows + pair * 8);
+  if (rows[1] != 0 || rows[4] != 0 || rows[0] == 0 || rows[5] == 0)
+    return false;
+  for (const float v : {rows[0], rows[5], rows[8], rows[9], rows[12], rows[13]})
+    if (std::abs(v) > 1024)
+      return false;
+  {
+    std::lock_guard<std::recursive_mutex> lock(g_textureLock);
+    const auto record = g_textures.find(d.texture1);
+    if (record == g_textures.end() || !record->second || !record->second->hash)
+      return false;
+    out.texture = record->second->hash;
+  }
+  texcoord[0] = rows[0], texcoord[1] = rows[5];
+  texcoord[2] = rows[3] - std::floor(rows[3]), texcoord[3] = rows[7] - std::floor(rows[7]);
+  const float offset[2] = {rows[11], rows[15]};
+  const double now = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+  TwoTextureRate &rate = g_twoTextureRates[name];
+  const float baseOffset[2] = {rows[3], rows[7]};
+  if (rate.seen < 0 || now - rate.seen > 0.5) { // not drawn for a while: measured anew
+    rate.began = now;
+    std::copy_n(offset, 2, rate.from);
+    std::copy_n(baseOffset, 2, rate.baseFrom);
+  }
+  rate.seen = now;
+  if (now - rate.began >= 0.25) {
+    for (int axis = 0; axis < 2; ++axis) {
+      const float measured = std::round(float((offset[axis] - rate.from[axis]) / (now - rate.began)) * 256) / 256;
+      if (!rate.measured || std::abs(measured - rate.scroll[axis]) > std::max(0.02f, 0.05f * std::abs(rate.scroll[axis])))
+        rate.scroll[axis] = std::clamp(measured, -64.f, 64.f);
+      const float base = std::round(float((baseOffset[axis] - rate.baseFrom[axis]) / (now - rate.began)) * 256) / 256;
+      if (!rate.measured || std::abs(base - rate.baseScroll[axis]) > std::max(0.02f, 0.05f * std::abs(rate.baseScroll[axis])))
+        rate.baseScroll[axis] = std::clamp(base, -64.f, 64.f);
+    }
+    rate.measured = true;
+    rate.began = now;
+    std::copy_n(offset, 2, rate.from);
+    std::copy_n(baseOffset, 2, rate.baseFrom);
+  }
+  out.transform[0] = rows[8], out.transform[1] = rows[9];
+  out.transform[3] = rows[12], out.transform[4] = rows[13];
+  // The rate the second texture is given. Its own would be the game's, and
+  // is lost on the screen: the runtime's motion vectors follow the first
+  // texture (the instance's offset), Ray Reconstruction gathers its frames
+  // along them, and scan lines that run the other way through the text are
+  // averaged out of the picture within a few frames. So the second texture
+  // travels with the first (the first's rate, through the two transforms)
+  // and drifts against it the way the game moves it, but slowly: at most
+  // OPENREMIX_PROXY_TWO_TEXTURE_DRIFT of its own coordinates a second (0.02:
+  // dev/dev_scanline's lines are two texels apart in 256, five line spacings
+  // a second), which the gathered frames still show as lines, crawling down
+  // the screen. (In the game they pass 70 spacings a second: more than one a
+  // frame, which the eye too sees only as a slow crawl.)
+  // OPENREMIX_PROXY_TWO_TEXTURE_SCROLL=own: the game's rate.
+  static const bool ownRate = [] {
+    char v[8] = {};
+    return GetEnvironmentVariableA("OPENREMIX_PROXY_TWO_TEXTURE_SCROLL", v, sizeof(v)) && v[0] == 'o';
+  }();
+  static const float drift = std::clamp(envScale("OPENREMIX_PROXY_TWO_TEXTURE_DRIFT", 0.02f), 0.f, 64.f);
+  float scroll[2] = {rate.scroll[0], rate.scroll[1]};
+  if (!ownRate) {
+    const float with[2] = {
+        rate.baseScroll[0] * out.transform[0] / rows[0] + rate.baseScroll[1] * out.transform[1] / rows[5],
+        rate.baseScroll[0] * out.transform[3] / rows[0] + rate.baseScroll[1] * out.transform[4] / rows[5]};
+    const float against[2] = {scroll[0] - with[0], scroll[1] - with[1]};
+    const float speed = std::hypot(against[0], against[1]);
+    const float kept = speed > drift ? drift / speed : 1;
+    scroll[0] = with[0] + against[0] * kept;
+    scroll[1] = with[1] + against[1] * kept;
+  }
+  for (int axis = 0; axis < 2; ++axis) {
+    // (Until the rates are known the second texture rests at no offset: one
+    // material for that quarter of a second, not one a frame. One that
+    // stands still in the game and here keeps its offset.)
+    const bool rests = rate.measured && rate.scroll[axis] == 0 && scroll[axis] == 0;
+    out.transform[axis * 3 + 2] = rests ? std::round((offset[axis] - std::floor(offset[axis])) * 1024) / 1024 : 0;
+    out.scroll[axis] = rate.measured ? std::round(std::clamp(scroll[axis], -64.f, 64.f) * 256) / 256 : 0;
+  }
+  ++g_twoTextureModulated;
+  if (g_frame % 64 == 0) {
+    char text[320];
+    snprintf(text, sizeof(text), "%s: rows (%g %g %g) (%g %g %g) scroll %g %g | measured %d own %g %g first %g %g | instance %g %g %g %g",
+             name, out.transform[0], out.transform[1], out.transform[2], out.transform[3], out.transform[4], out.transform[5],
+             out.scroll[0], out.scroll[1], int(rate.measured), rate.scroll[0], rate.scroll[1], rate.baseScroll[0],
+             rate.baseScroll[1], texcoord[0], texcoord[1], texcoord[2], texcoord[3]);
+    g_twoTextureLast = text;
+  }
+  return true;
+}
+} // namespace
+
 // A new dynamic record for a render-target texture's first image (or its
 // first of a new size). Returns false when the runtime refused it.
 bool createTargetTexture(TargetPixels &t) {
@@ -11579,6 +11759,10 @@ void dumpStatistics(FILE *out) {
           g_twoTextureRows[3], g_twoTextureRows[4], g_twoTextureRows[5], g_twoTextureRows[6], g_twoTextureRows[7], g_twoTextureRows[8], g_twoTextureRows[9],
           g_twoTextureRows[10], g_twoTextureRows[11], g_twoTextureRows[12], g_twoTextureRows[13], g_twoTextureRows[14], g_twoTextureRows[15]);
   g_twoTextureImages = 0;
+  fprintf(out, "     UnlitTwoTexture draws whose material multiplies the textures itself (remixapi_MaterialColorModulationEXT) since the last dump: %u, materials %zu\n",
+          g_twoTextureModulated, g_twoTextureRates.size());
+  fprintf(out, "       last: %s\n", g_twoTextureLast.c_str());
+  g_twoTextureModulated = 0;
   fprintf(out, "   flat blended draws (3D2D panels) stacked toward the eye in draw order per frame: %.1f "
                "(OPENREMIX_PROXY_PANEL_STACK)\n",
           g_stats.panelLayers.exchange(0) / f);
