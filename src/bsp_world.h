@@ -59,6 +59,9 @@ bool textureMeanColor(const std::string &name, float rgba[4]);
 // A texture's largest mip (first frame) as RGBA8, R in the lowest byte, from
 // its VTF. False for a missing file or a format not read.
 bool textureRgba(const std::string &name, uint32_t &width, uint32_t &height, std::vector<uint8_t> &rgba);
+// Every frame of an animated texture (one of a still one), each RGBA8.
+bool textureRgbaFrames(const std::string &name, uint32_t &width, uint32_t &height,
+                       std::vector<std::vector<uint8_t>> &frames);
 
 // Loads `maps/<mapName>.bsp` from the search paths; an empty name unloads.
 // Returns whether the map's world is now provided from the BSP. The host

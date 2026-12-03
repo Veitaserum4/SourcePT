@@ -10504,6 +10504,11 @@ void refreshPartialTexture(const void *texture) {
 struct TwoTexture {
   uint32_t width = 0, height = 0, width2 = 0, height2 = 0;
   std::vector<uint8_t> base, second; // RGBA8
+  // An animated texture's frames ($frame, $frame2: a Combine force field's
+  // pattern changes as the player nears it), where it has more than one and
+  // was not made smaller; base and second are the ones shown.
+  std::vector<std::vector<uint8_t>> baseFrames, secondFrames;
+  int baseShown = 0, secondShown = 0;
   bool failed = false;
   uint64_t frame = ~0ull;
   float rows[16] = {};
@@ -10571,11 +10576,38 @@ const void *twoTextureFor(const Draw &d, float texcoord[4]) {
         t.width = w;
         t.height = h;
       }
+    } else if (!t.failed) {
+      uint32_t w = 0, h = 0;
+      if (!bsp::textureRgbaFrames(engine_materials::currentTextureName("$basetexture"), w, h, t.baseFrames) ||
+          w != t.width || h != t.height || t.baseFrames.size() < 2 || t.baseFrames.size() > 64)
+        t.baseFrames.clear();
+      if (!bsp::textureRgbaFrames(engine_materials::currentTextureName("$texture2"), w, h, t.secondFrames) ||
+          w != t.width2 || h != t.height2 || t.secondFrames.size() < 2 || t.secondFrames.size() > 64)
+        t.secondFrames.clear();
     }
   }
   auto &t = *slot;
   if (t.failed)
     return nullptr;
+  // The frames the material shows now; another one makes the product anew.
+  bool newFrame = false;
+  const auto show = [&](const char *variable, const std::vector<std::vector<uint8_t>> &frames, int &shown,
+                        std::vector<uint8_t> &pixels) {
+    float value = 0;
+    if (frames.empty() || !engine_materials::currentFloat(variable, value) || !std::isfinite(value))
+      return;
+    const int count = int(frames.size());
+    const int index = ((int(value) % count) + count) % count;
+    if (index == shown)
+      return;
+    shown = index;
+    pixels = frames[size_t(index)];
+    newFrame = true;
+  };
+  show("$frame", t.baseFrames, t.baseShown, t.base);
+  show("$frame2", t.secondFrames, t.secondShown, t.second);
+  if (newFrame) // until its turn comes: the rows it was made with match none
+    t.rows[0] = std::numeric_limits<float>::quiet_NaN();
   float rows[16] = {1, 0, 0, 0, 0, 1, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0};
   const float *constants = d.vsConstants + 48 * 4;
   if (std::all_of(constants, constants + 16, [](float x) { return std::isfinite(x) && std::abs(x) < 1e6f; }))
@@ -10819,7 +10851,10 @@ bool twoTextureModulation(const Draw &d, DrawModulation &out, float texcoord[4])
     return !(set && (v[0] == '0' || v[0] == '1' || v[0] == '2')) &&
            GetProcAddress(game::runtimeModule(), "remixapi_MaterialColorModulationSupportedEXT") != nullptr;
   }();
-  if (!enabled || !g_ready)
+  // (A blended draw's material is not ensureEmissive's and has no second
+  // texture: a Combine force field, additive, was its first texture alone,
+  // white for teal. Those keep twoTextureFor's product.)
+  if (!enabled || !g_ready || d.blend)
     return false;
   const char *name = engine_materials::currentName();
   if (!name || !*name)

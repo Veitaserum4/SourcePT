@@ -5106,6 +5106,18 @@ bool textureRgba(const std::string &name, uint32_t &width, uint32_t &height, std
   return true;
 }
 
+bool textureRgbaFrames(const std::string &name, uint32_t &width, uint32_t &height,
+                       std::vector<std::vector<uint8_t>> &frames) {
+  ensureFileSystem();
+  frames.clear();
+  if (vtfFrames(name, width, height, frames) || frames.empty())
+    return false;
+  for (const auto &frame : frames)
+    if (frame.size() != size_t(width) * height * 4)
+      return false;
+  return true;
+}
+
 bool textureMeanColor(const std::string &name, float rgba[4]) {
   static std::mutex lock;
   static std::unordered_map<std::string, std::array<float, 5>> known; // rgba, found
