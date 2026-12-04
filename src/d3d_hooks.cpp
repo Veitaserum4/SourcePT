@@ -779,6 +779,44 @@ IDirect3DBaseTexture9 *g_textures[16] = {}; // every pixel sampler's texture
 uint32_t g_textureTargets = 0;              // bit n: g_textures[n] is a render-target texture
 DWORD g_samplerStates[16][16] = {};         // [sampler][D3DSAMPLERSTATETYPE]
 D3DVIEWPORT9 g_viewport = {};
+
+#if defined(PROXY_GAME_SDK2013SP_X32)
+// HL2VR: whether a draw into a target of this size with this viewport draws the
+// left eye. Its DXVK stand-in (dxvk_d3d9.dll, loaded with the mod's client)
+// reports the eyes' target; looked for now and then until it is there.
+// The eyes' target (both eyes side by side), once HL2VR's client has made it.
+bool hl2vrEyeTarget(int &w, int &h) {
+  using EyeTargetFn = BOOL (*)(int *, int *);
+  static EyeTargetFn eyeTarget = nullptr;
+  static uint32_t lookups = 0;
+  if (!eyeTarget) {
+    if ((lookups++ & 1023) != 0)
+      return false;
+    const HMODULE stub = GetModuleHandleA("dxvk_d3d9.dll");
+    eyeTarget = stub ? reinterpret_cast<EyeTargetFn>(GetProcAddress(stub, "SourcePT_HL2VREyeTarget")) : nullptr;
+    if (!eyeTarget)
+      return false;
+  }
+  return eyeTarget(&w, &h) != FALSE;
+}
+
+bool hl2vrLeftEye(uint32_t width, uint32_t height, const D3DVIEWPORT9 &viewport) {
+  int w = 0, h = 0;
+  const bool known = hl2vrEyeTarget(w, h);
+  const bool left = known && uint32_t(w) == width && uint32_t(h) == height && viewport.X < uint32_t(w) / 2;
+  // Said once for each kind of draw into a large target (its size, viewport
+  // origin and size): what the eyes' passes look like.
+  static std::vector<uint64_t> said;
+  const uint64_t kind = (uint64_t(width) << 48) ^ (uint64_t(height) << 32) ^ (uint64_t(viewport.X) << 16) ^
+                        uint64_t(viewport.Width) ^ (uint64_t(viewport.Y) << 40);
+  if (width >= 1024 && said.size() < 24 && std::find(said.begin(), said.end(), kind) == said.end()) {
+    said.push_back(kind);
+    diag::stage("HL2VR: eyes' target %s %dx%d; draw into %ux%u, viewport %lu,%lu %lux%lu -> %s", known ? "is" : "not yet",
+                w, h, width, height, viewport.X, viewport.Y, viewport.Width, viewport.Height, left ? "left eye" : "no");
+  }
+  return left;
+}
+#endif
 RECT g_scissor = {};
 DWORD g_renderStates[256] = {};
 // Fixed-function state (game::kFixedFunction; its hooks are installed only
@@ -1950,6 +1988,14 @@ bool captureDraw(D3DPRIMITIVETYPE type, INT baseVertex, UINT minIndex, UINT numV
   d.psBools = g_psBools;
   d.vsBools = g_vsBools;
   d.viewport = g_viewport;
+#if defined(PROXY_GAME_SDK2013SP_X32)
+  // HL2VR draws both eyes side by side into one target (_rt_two_eyes_0), whose
+  // size its DXVK stand-in reports (src/hl2vr/dxvk_d3d9.cpp): the left eye's
+  // half is the main view (the runtime makes the other eye from it), the right
+  // eye's draws stay off target.
+  if (!d.mainTarget && d.target && hl2vrLeftEye(d.targetWidth, d.targetHeight, g_viewport))
+    d.mainTarget = true;
+#endif
   d.scissor = g_scissor;
   d.scissorTest = g_renderStates[D3DRS_SCISSORTESTENABLE] != 0;
   d.forkCategories = g_renderStates[42]; // unused by D3D9; dxvk-remix fork category tag
@@ -1994,6 +2040,15 @@ bool captureDraw(D3DPRIMITIVETYPE type, INT baseVertex, UINT minIndex, UINT numV
                  it->second.version, it->second.dynamic};
   if (!fixedFunction && remix::isSkyDraw(d)) // the capture replays the draw with its shader's constants
     return true;
+#if defined(PROXY_GAME_SDK2013SP_X32)
+  // HL2VR's desktop mirror: an eye's image (a render target) drawn over the
+  // back buffer. Taken as UI it covered the runtime's own view of the scene.
+  if (g_renderTarget0 == g_backBuffer && d.texture0Target) {
+    int w = 0, h = 0;
+    if (hl2vrEyeTarget(w, h))
+      return false;
+  }
+#endif
   remix::onDraw(d);
   return false;
 }
@@ -2760,7 +2815,31 @@ bool install(HMODULE module) {
 #endif
 }
 
-bool backBufferBound() { return g_renderTarget0 == g_backBuffer; }
+#if defined(PROXY_GAME_SDK2013SP_X32)
+// HL2VR: whether the eyes' target is bound (and its left eye's viewport).
+bool hl2vrEyesBound(bool &left) {
+  int w = 0, h = 0;
+  if (!g_renderTargetTexture || !hl2vrEyeTarget(w, h))
+    return false;
+  const auto it = g_targetTextures.find(g_renderTargetTexture);
+  if (it == g_targetTextures.end() || it->second.width != uint32_t(w) || it->second.height != uint32_t(h))
+    return false;
+  left = g_viewport.X < uint32_t(w) / 2;
+  return true;
+}
+#endif
+// The left eye's half of HL2VR's eyes' target stands for the back buffer (the
+// main view's world is drawn there).
+bool backBufferBound() {
+  if (g_renderTarget0 == g_backBuffer)
+    return true;
+#if defined(PROXY_GAME_SDK2013SP_X32)
+  bool left = false;
+  if (hl2vrEyesBound(left))
+    return left;
+#endif
+  return false;
+}
 bool backBufferSize(uint32_t &width, uint32_t &height) {
   D3DSURFACE_DESC desc = {};
   if (!g_backBuffer || FAILED(g_backBuffer->GetDesc(&desc)))
@@ -2770,6 +2849,12 @@ bool backBufferSize(uint32_t &width, uint32_t &height) {
   return true;
 }
 const void *boundTargetTexture() {
+#if defined(PROXY_GAME_SDK2013SP_X32)
+  // HL2VR's eyes are no screen camera's view (the right eye's is dropped).
+  bool left = false;
+  if (hl2vrEyesBound(left))
+    return nullptr;
+#endif
   return g_renderTargetTexture && g_targetTextures.count(g_renderTargetTexture) ? g_renderTargetTexture : nullptr;
 }
 bool targetTexture(const void *texture, uint32_t &width, uint32_t &height, uint32_t &format) {

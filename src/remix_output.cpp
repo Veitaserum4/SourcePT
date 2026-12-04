@@ -8631,6 +8631,22 @@ void onPresent() {
   }
   if (main) {
     g_lastCamera = *main;
+#if defined(PROXY_GAME_SDK2013SP_X32)
+    // HL2VR bring-up: the main camera now and then (eye, forward, projection).
+    {
+      static uint32_t sampled = 0;
+      if ((sampled++ % 600) == 0) {
+        const float *v = main->view, *p = main->projection;
+        float eye[3];
+        for (int i = 0; i < 3; ++i)
+          eye[i] = -(v[12] * v[i * 4] + v[13] * v[i * 4 + 1] + v[14] * v[i * 4 + 2]);
+        diag::stage("camera: views %zu, world views %zu, key %llx, draws %u | eye %.1f %.1f %.1f, forward %.2f %.2f "
+                    "%.2f | proj %.3f %.3f %.3f %.3f | %.3f %.3f %.3f %.3f",
+                    g_views.size(), g_worldViews.size(), static_cast<unsigned long long>(mainKey), main->draws, eye[0],
+                    eye[1], eye[2], v[2], v[6], v[10], p[0], p[5], p[8], p[9], p[10], p[11], p[14], p[15]);
+      }
+    }
+#endif
     // The 3D skybox keeps its own camera: the runtime draws SKY instances with
     // the sky camera behind the world (raster layer 0, path-traced
     // background), as Source does.
