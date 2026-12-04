@@ -492,7 +492,7 @@ bool paintedDraw();
 
 // Render-target textures the scene samples (requestTargetContents). D3D
 // rasterizes nothing else: their 2D draws are let through, and when the
-// target is left its image is read back, reduced to at most kReadSize a side
+// target is left its image is read back, reduced to at most kReadSize on its longer side
 // (a readback costs about 1.3 ms per MiB here, and the upload more).
 // A target that receives 3D draws, or draws that write a depth buffer, is a
 // scene view (water reflection, shadows) and is left alone for good. A 2D
@@ -516,7 +516,9 @@ bool paintedDraw();
 // used to be read in frame N and applied after its Present).
 // OPENREMIX_PROXY_TARGET_READ_DEFER=0 locks at once, as before.
 namespace targetread {
-constexpr uint32_t kReadSize = 256, kMaxSize = 1024, kWantedFrames = 30, kChainFrames = 600;
+// kMaxSize: a screen-sized menu (VRMod's spawn and context menus are drawn
+// at ScrW x ScrH) is read too; kReadSize keeps its text legible.
+constexpr uint32_t kReadSize = 1024, kMaxSize = 4096, kWantedFrames = 30, kChainFrames = 600;
 struct Live {
   bool scene = false, dirty = false;
   bool requested = false, chained = false;
@@ -528,8 +530,24 @@ struct Live {
   D3DFORMAT format = D3DFMT_UNKNOWN;
   bool pending = false;
   uint64_t issued = 0;
+  // Drawn while nothing read it (Unread): read at the next Present.
+  bool readNow = false;
 };
 std::unordered_map<const void *, Live> g_live;
+// Small targets drawn in 2D before (or long after) anything reads them. A VR
+// menu (VRMod's VRUtilMenuOpen) draws its texture once, when it opens, and
+// again only when it changes; the scene asks for the texture only from the
+// next frame on, which used to find it never drawn. Such draws are rasterized
+// anyway, and the first request reads what they left. A target drawn every
+// frame for kUnreadRunFrames without being read (the engine's own
+// post-processing targets) stops being drawn until something asks for it.
+struct Unread {
+  bool scene = false, ignored = false, drawn = false;
+  uint64_t last = 0; // g_d3dFrame of the last draw
+  uint32_t run = 0;  // consecutive frames drawn
+};
+std::unordered_map<const void *, Unread> g_unread;
+constexpr uint32_t kUnreadRunFrames = 300, kUnreadTargets = 64;
 IDirect3DSurface9 *g_small = nullptr; // StretchRect destination, shared (copies are issued in order)
 IDirect3DQuery9 *g_flush = nullptr;   // event query: has D3D submit its queued work without waiting
 uint32_t g_width = 0, g_height = 0;
@@ -557,7 +575,7 @@ void release() {
 }
 bool draw(IDirect3DDevice9 *dev);
 void leave(IDirect3DDevice9 *dev, IDirect3DSurface9 *surface);
-void present();
+void present(IDirect3DDevice9 *dev);
 } // namespace targetread
 
 ULONG STDMETHODCALLTYPE textureRelease(IUnknown *self) {
@@ -567,6 +585,7 @@ ULONG STDMETHODCALLTYPE textureRelease(IUnknown *self) {
       targetread::drop(live->second);
       targetread::g_live.erase(live);
     }
+    targetread::g_unread.erase(self);
     g_targetTextures.erase(self);
     g_nativeTargets.erase(self);
     g_sceneSampled.erase(self);
@@ -1113,7 +1132,7 @@ void refreshBackBuffer(IDirect3DDevice9 *dev) {
 HRESULT STDMETHODCALLTYPE present(IDirect3DDevice9 *dev, const RECT *src, const RECT *dst, HWND wnd,
                                   const RGNDATA *dirty) {
   ++g_stats.frames;
-  targetread::present(); // copies issued in earlier frames; before the frame number changes
+  targetread::present(dev); // copies issued in earlier frames; before the frame number changes
   ++g_d3dFrame;
   const uint64_t t0 = nowUs();
   // The runtime presents into the game window; D3D9's own presentation there
@@ -2302,26 +2321,75 @@ void finish(IDirect3DDevice9 *dev) {
 void wantTargetContents(const void *texture, bool chained);
 
 namespace targetread {
-// The draw into the bound render-target texture is to be rasterized.
-bool draw(IDirect3DDevice9 *dev) {
-  auto it = g_live.find(g_renderTargetTexture);
-  if (it == g_live.end() || it->second.scene)
-    return false;
-  const Live &live = it->second;
-  if (!(live.requested && g_d3dFrame - live.wanted <= kWantedFrames) &&
-      !(live.chained && g_d3dFrame - live.sampled <= kChainFrames))
-    return false;
-  bool scene = remix::drawIsPerspective();
-  if (!scene && g_renderStates[D3DRS_ZENABLE] && g_renderStates[D3DRS_ZWRITEENABLE]) {
+// Small enough to read back, in a format the output takes.
+bool readable(const void *texture) {
+  const auto target = g_targetTextures.find(texture);
+  return target != g_targetTextures.end() && target->second.width <= kMaxSize && target->second.height <= kMaxSize &&
+         (target->second.format == D3DFMT_A8R8G8B8 || target->second.format == D3DFMT_X8R8G8B8);
+}
+
+// A perspective draw, or one writing a bound depth buffer: the target holds a
+// view of the scene, which the scene's own camera traces instead.
+bool sceneDraw(IDirect3DDevice9 *dev) {
+  if (remix::drawIsPerspective())
+    return true;
+  if (g_renderStates[D3DRS_ZENABLE] && g_renderStates[D3DRS_ZWRITEENABLE]) {
     // Writing depth: only with a depth buffer bound (a target made without
     // one has none, whatever the material's depth state).
     IDirect3DSurface9 *depth = nullptr;
     if (SUCCEEDED(dev->GetDepthStencilSurface(&depth)) && depth) {
       depth->Release();
-      scene = true;
+      return true;
     }
   }
-  if (scene) {
+  return false;
+}
+
+// A 2D draw into a target nothing reads now (see Unread).
+bool unreadDraw(IDirect3DDevice9 *dev) {
+  const void *const texture = g_renderTargetTexture;
+  if (!readable(texture))
+    return false;
+  auto it = g_unread.find(texture);
+  if (it == g_unread.end()) {
+    if (g_unread.size() >= kUnreadTargets)
+      return false;
+    it = g_unread.emplace(texture, Unread{}).first;
+  }
+  Unread &unread = it->second;
+  if (unread.scene || unread.ignored)
+    return false;
+  if (sceneDraw(dev)) {
+    unread.scene = true;
+    unread.drawn = false;
+    return false;
+  }
+  if (unread.last != g_d3dFrame) {
+    unread.run = unread.last && g_d3dFrame - unread.last == 1 ? unread.run + 1 : 1;
+    unread.last = g_d3dFrame;
+    if (unread.run > kUnreadRunFrames) {
+      unread.ignored = true;
+      unread.drawn = false;
+      return false;
+    }
+  }
+  unread.drawn = true;
+  ++g_draws;
+  return true;
+}
+
+// The draw into the bound render-target texture is to be rasterized.
+bool draw(IDirect3DDevice9 *dev) {
+  auto it = g_live.find(g_renderTargetTexture);
+  if (it != g_live.end() && it->second.scene)
+    return false;
+  if (it == g_live.end())
+    return unreadDraw(dev);
+  const Live &live = it->second;
+  if (!(live.requested && g_d3dFrame - live.wanted <= kWantedFrames) &&
+      !(live.chained && g_d3dFrame - live.sampled <= kChainFrames))
+    return unreadDraw(dev);
+  if (sceneDraw(dev)) {
     it->second.scene = true;
     return false;
   }
@@ -2352,12 +2420,10 @@ void collect(const void *texture, Live &live) {
   g_collectUs += nowUs() - t0;
 }
 
+void read(IDirect3DDevice9 *dev, const void *texture, Live &live, IDirect3DSurface9 *surface);
+
 // Render target 0 is about to leave `surface` (level 0 of the bound texture).
 void leave(IDirect3DDevice9 *dev, IDirect3DSurface9 *surface) {
-  static const bool defer = [] {
-    char v[8] = {};
-    return !(GetEnvironmentVariableA("OPENREMIX_PROXY_TARGET_READ_DEFER", v, sizeof(v)) && v[0] == '0');
-  }();
   const void *const texture = g_renderTargetTexture;
   auto it = g_live.find(texture);
   if (it == g_live.end() || !it->second.dirty || !surface)
@@ -2368,8 +2434,20 @@ void leave(IDirect3DDevice9 *dev, IDirect3DSurface9 *surface) {
   // is drawn, not read.
   if (live.scene || !(live.requested && g_d3dFrame - live.wanted <= kWantedFrames))
     return;
+  read(dev, texture, live, surface);
+}
+
+// Copies level 0 of `texture` (`surface`) for reading in a later frame.
+void read(IDirect3DDevice9 *dev, const void *texture, Live &live, IDirect3DSurface9 *surface) {
+  static const bool defer = [] {
+    char v[8] = {};
+    return !(GetEnvironmentVariableA("OPENREMIX_PROXY_TARGET_READ_DEFER", v, sizeof(v)) && v[0] == '0');
+  }();
   const TargetTexture &target = g_targetTextures[texture];
-  const uint32_t width = std::min(target.width, kReadSize), height = std::min(target.height, kReadSize);
+  // At most kReadSize on the longer side, the aspect kept.
+  const uint32_t longer = std::max(target.width, target.height);
+  const uint32_t width = longer <= kReadSize ? target.width : std::max(1u, target.width * kReadSize / longer);
+  const uint32_t height = longer <= kReadSize ? target.height : std::max(1u, target.height * kReadSize / longer);
   // The image of an earlier frame first: its surface receives the new copy.
   // (A copy issued earlier in this frame is not waited for: the new one
   // replaces it.)
@@ -2433,10 +2511,25 @@ void leave(IDirect3DDevice9 *dev, IDirect3DSurface9 *surface) {
 
 // The frame ends: the images of targets that were not left again since the
 // frame before (a screen that stopped changing still gets its last image).
-void present() {
+void present(IDirect3DDevice9 *dev) {
   for (auto &[texture, live] : g_live)
     if (live.pending && live.issued != g_d3dFrame)
       collect(texture, live);
+  // Targets first asked for this frame that were drawn before (Unread): their
+  // contents now, read during the next frame.
+  for (auto &[texture, live] : g_live) {
+    if (!live.readNow)
+      continue;
+    live.readNow = false;
+    if (live.scene || texture == g_renderTargetTexture)
+      continue;
+    IDirect3DSurface9 *surface = nullptr;
+    auto *d3dTexture = static_cast<IDirect3DTexture9 *>(const_cast<void *>(texture));
+    if (FAILED(d3dTexture->GetSurfaceLevel(0, &surface)) || !surface)
+      continue;
+    read(dev, texture, live, surface);
+    surface->Release();
+  }
 }
 } // namespace targetread
 
@@ -2458,6 +2551,12 @@ void wantTargetContents(const void *texture, bool chained) {
   } else {
     it->second.requested = true;
     it->second.wanted = g_d3dFrame;
+  }
+  // Drawn while nothing read it: what it holds now (targetread::present).
+  if (auto unread = targetread::g_unread.find(texture); unread != targetread::g_unread.end()) {
+    if (unread->second.drawn)
+      it->second.readNow = true;
+    unread->second = targetread::Unread{};
   }
 }
 
