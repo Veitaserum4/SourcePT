@@ -2,6 +2,9 @@
 #include "material_parameters.h"
 #include "bsp_world.h"
 #include "game.h"
+#ifdef PROXY_GAME_GMOD
+#include "gmod_build.h"
+#endif
 #include "remix_output.h"
 #ifndef PROXY_GAME_GMOD
 #include "pe_module.h"
@@ -140,18 +143,14 @@ namespace proxy::engine_materials {
 namespace {
 
 #ifdef PROXY_GAME_GMOD
-constexpr uintptr_t kMaterialVtable = 0xadf68, kVarVtable = 0xb3420;
+// The classes, their functions and IShaderAPI::Bind are found in the running
+// build by gmod_build.cpp (its materialSystem()).
 constexpr unsigned kSlotGetName = 0, kSlotParamCount = 40, kSlotParams = 41, kSlotShaderName = 49;
 constexpr unsigned kVarGetName = 1, kVarGetString = 6, kVarIsDefined = 17, kVarGetInt = 26, kVarGetFloat = 27,
                    kVarGetVec = 29;
-constexpr uintptr_t kGetName = 0xe840, kParamCount = 0x11e40, kParams = 0xf080, kShaderName = 0xf030;
-constexpr uintptr_t kVarName = 0x26b80, kVarString = 0x26c10, kVarDefined = 0x270f0, kVarInt = 0x268b0,
-                    kVarFloat = 0x26790, kVarVec = 0x26fd0;
-constexpr uintptr_t kSubRectVtable = 0xaf1a0, kSubRectName = 0x15570, kSubRectInPage = 0xffc0, kSubRectPage = 0x12af0;
 constexpr unsigned kSlotInPage = 7, kSlotPage = 10;
 constexpr size_t kSubRectPageOffset = 0x8, kSubRectNameOffset = 0x14;
 constexpr unsigned kSlotBind = 114;
-constexpr uintptr_t kBind = 0x11620;
 
 // CMaterial: m_VarCount, m_pShaderParams, m_Name (CUtlSymbol), m_pShader.
 constexpr size_t kMaterialCount = 0x32, kMaterialParams = 0x38, kMaterialName = 0x28, kMaterialShader = 0x20;
@@ -198,58 +197,6 @@ constexpr int kFlagVertexColor = 1 << 4, kFlagVertexAlpha = 1 << 5, kFlagSelfIll
               kFlagAlphaTest = 1 << 8, kFlagDecal = 1 << 16, kFlagEnvmapSphere = 1 << 17,
               kFlagBaseAlphaEnvmapMask = 1 << 20, kFlagTranslucent = 1 << 21, kFlagNormalAlphaEnvmapMask = 1 << 22,
               kFlagEnvmapMode = 1 << 25;
-
-#ifdef PROXY_GAME_GMOD
-struct Expected {
-  bool shaderApi; // else materialsystem.dll
-  uintptr_t rva;
-  const char *bytes; // hex, space separated
-  const char *what;
-};
-constexpr Expected kExpected[] = {
-    // mov rsi,rcx; mov rdi,rdx; mov rcx,[rcx+0x2d10] (m_pMaterial); ... InMaterialPage on both
-    {true, 0x11620,
-     "48 89 74 24 10 57 48 83 EC 20 48 8B F1 48 8B FA 48 8B 89 10 2D 00 00 48 85 C9 74 47 48 85 D2 74 42 48 8B 01 FF "
-     "50 38",
-     "Bind entry"},
-    // mov rax,[rsi]; mov rcx,rsi; call [rax+0x398] (FlushBufferedPrimitives, slot 115); mov [rsi+0x2d10],rdi
-    {true, 0x116b0, "48 8B 06 48 8B CE FF 90 98 03 00 00 48 89 BE 10 2D 00 00", "Bind flushes, then stores"},
-    // add rcx,0x28; jmp CUtlSymbol::String
-    {false, kGetName, "48 83 C1 28 E9", "CMaterial::GetName"},
-    {false, kParamCount, "0F B6 41 32 C3", "CMaterial::ShaderParamCount"},
-    {false, kParams, "48 8B 41 38 C3", "CMaterial::GetShaderParams"},
-    // PrecacheVars (returns at once on a precached material); mov rcx,[rbx+0x20]; ... jmp [rax] / "shader not loaded"
-    {false, kShaderName,
-     "40 53 48 83 EC 30 48 8B 01 45 33 C9 45 33 C0 C7 44 24 20 00 00 00 00 33 D2 48 8B D9 FF 90 00 02 00 00 48 8B 4B "
-     "20 48 85 C9 74 0B 48 8B 01 48 83 C4 30 5B 48 FF 20",
-     "CMaterial::GetShaderName"},
-    // movzx ebx, word [rcx+0x26] (the name symbol); 0xffff: none
-    {false, kVarName, "40 53 48 83 EC 20 0F B7 59 26 B8 FF FF 00 00 66 3B D8", "CMaterialVar::GetName"},
-    {false, kVarDefined, "0F B6 41 24 24 0F 3C 06 0F 95 C0 C3", "CMaterialVar::IsDefined"},
-    // ...; mov eax,[rbx+0x10]; add rsp,0x20; pop rbx; ret
-    {false, kVarInt,
-     "40 53 48 83 EC 20 48 8B D9 48 8B 0D 90 47 0B 00 48 8B 01 FF 90 70 04 00 00 48 85 C0 74 18 48 8B 4B 29 48 85 C9 "
-     "74 0F 48 8B 01 48 83 C4 20 5B 48 FF A0 D0 00 00 00 8B 43 10 48 83 C4 20 5B C3",
-     "CMaterialVar::GetIntValueInternal"},
-    // ...; movss xmm0,[rbx+0x14]; ...
-    {false, kVarFloat,
-     "40 53 48 83 EC 20 48 8B D9 48 8B 0D B0 48 0B 00 48 8B 01 FF 90 70 04 00 00 48 85 C0 74 18 48 8B 4B 29 48 85 C9 "
-     "74 0F 48 8B 01 48 83 C4 20 5B 48 FF A0 D8 00 00 00 F3 0F 10 43 14 48 83 C4 20 5B C3",
-     "CMaterialVar::GetFloatValueInternal"},
-    // ...; lea rax,[rbx+0x14]; ...
-    {false, kVarVec,
-     "40 53 48 83 EC 20 48 8B D9 48 8B 0D 70 40 0B 00 48 8B 01 FF 90 70 04 00 00 48 85 C0 74 18 48 8B 4B 29 48 85 C9 "
-     "74 0F 48 8B 01 48 83 C4 20 5B 48 FF A0 E8 00 00 00 48 8D 43 14 48 83 C4 20 5B C3",
-     "CMaterialVar::GetVecValueInternal"},
-    {false, kVarString, "41 56 48 83 EC 30 4C 8B F1", "CMaterialVar::GetStringValue"},
-    // Its jump table entry for type 3 (texture): the case below.
-    {false, 0x26eac, "14 6E 02 00", "GetStringValue texture case"},
-    // mov rcx,[r14+0x39]; cmp rcx,-1; jne +0x12
-    {false, 0x26e14, "49 8B 4E 39 48 83 F9 FF 75 12", "texture var's ITexture"},
-    // mov rax,[rcx]; call [rax]
-    {false, 0x26e30, "48 8B 01 FF 10", "ITexture::GetName call"},
-};
-#endif
 
 struct Module {
   uintptr_t base = 0, size = 0;
@@ -1136,71 +1083,33 @@ bool install(const void *const *shaderApiVtable) {
     return false;
   }
 #ifdef PROXY_GAME_GMOD
-  if (!g_shaderApi.inside(reinterpret_cast<uintptr_t>(shaderApiVtable), (kSlotBind + 1) * sizeof(void *)) ||
-      reinterpret_cast<uintptr_t>(shaderApiVtable[kSlotBind]) != g_shaderApi.base + kBind) {
+  if (!g_shaderApi.inside(reinterpret_cast<uintptr_t>(shaderApiVtable), (kSlotBind + 1) * sizeof(void *))) {
     g_status = "slot mismatch";
     g_detail = "IShaderAPI::Bind";
     return false;
   }
-  struct Slot {
-    uintptr_t vtable;
-    unsigned slot;
-    uintptr_t rva;
-    const char *name;
-  };
-  const Slot slots[] = {
-      {kMaterialVtable, kSlotGetName, kGetName, "CMaterial::GetName"},
-      {kMaterialVtable, kSlotParamCount, kParamCount, "CMaterial::ShaderParamCount"},
-      {kMaterialVtable, kSlotParams, kParams, "CMaterial::GetShaderParams"},
-      {kMaterialVtable, kSlotShaderName, kShaderName, "CMaterial::GetShaderName"},
-      {kVarVtable, kVarGetName, kVarName, "CMaterialVar::GetName"},
-      {kVarVtable, kVarGetString, kVarString, "CMaterialVar::GetStringValue"},
-      {kVarVtable, kVarIsDefined, kVarDefined, "CMaterialVar::IsDefined"},
-      {kVarVtable, kVarGetInt, kVarInt, "CMaterialVar::GetIntValueInternal"},
-      {kVarVtable, kVarGetFloat, kVarFloat, "CMaterialVar::GetFloatValueInternal"},
-      {kVarVtable, kVarGetVec, kVarVec, "CMaterialVar::GetVecValueInternal"},
-  };
-  for (const Slot &s : slots) {
-    const uintptr_t entry = s.vtable + s.slot * sizeof(void *);
-    if (entry + sizeof(void *) > g_materialSystem.size ||
-        *reinterpret_cast<uintptr_t *>(g_materialSystem.base + entry) != g_materialSystem.base + s.rva) {
-      g_status = "slot mismatch";
-      g_detail = s.name;
-      return false;
-    }
+  const gmod_build::Materials &build = gmod_build::materials(shaderApiVtable[kSlotBind]);
+  if (build.failure) {
+    g_status = "not as read in this build";
+    g_detail = build.failure;
+    return false;
   }
-  for (const Expected &expected : kExpected)
-    if (!(expected.shaderApi ? g_shaderApi : g_materialSystem).bytesAt(expected.rva, expected.bytes)) {
-      g_status = "code mismatch";
-      g_detail = expected.what;
-      return false;
-    }
   auto at = [](uintptr_t rva) { return reinterpret_cast<void *>(g_materialSystem.base + rva); };
-  g_materialVtable = g_materialSystem.base + kMaterialVtable;
-  g_varVtable = g_materialSystem.base + kVarVtable;
-  g_materialName = reinterpret_cast<NameFn>(at(kGetName));
-  g_shaderName = reinterpret_cast<NameFn>(at(kShaderName));
-  g_varName = reinterpret_cast<NameFn>(at(kVarName));
-  g_varString = reinterpret_cast<NameFn>(at(kVarString));
-  g_varInt = reinterpret_cast<IntFn>(at(kVarInt));
-  g_varFloat = reinterpret_cast<FloatFn>(at(kVarFloat));
-  g_varVec = reinterpret_cast<VecFn>(at(kVarVec));
+  g_materialVtable = g_materialSystem.base + build.materialVtable;
+  g_varVtable = g_materialSystem.base + build.varVtable;
+  g_materialName = reinterpret_cast<NameFn>(at(build.getName));
+  g_shaderName = reinterpret_cast<NameFn>(at(build.shaderName));
+  g_varName = reinterpret_cast<NameFn>(at(build.varName));
+  g_varString = reinterpret_cast<NameFn>(at(build.varString));
+  g_varInt = reinterpret_cast<IntFn>(at(build.varInt));
+  g_varFloat = reinterpret_cast<FloatFn>(at(build.varFloat));
+  g_varVec = reinterpret_cast<VecFn>(at(build.varVec));
   // Sub-rectangle materials: their page is read instead. On another layout
   // they stay unread, as before.
-  {
-    auto slot = [](unsigned index) {
-      const uintptr_t entry = kSubRectVtable + index * sizeof(void *);
-      return entry + sizeof(void *) <= g_materialSystem.size
-                 ? *reinterpret_cast<uintptr_t *>(g_materialSystem.base + entry) - g_materialSystem.base
-                 : 0;
-    };
-    if (slot(kSlotGetName) == kSubRectName && slot(kSlotInPage) == kSubRectInPage && slot(kSlotPage) == kSubRectPage &&
-        g_materialSystem.bytesAt(kSubRectName, "48 83 C1 14 E9") && g_materialSystem.bytesAt(kSubRectInPage, "B0 01 C3") &&
-        g_materialSystem.bytesAt(kSubRectPage, "48 8B 41 08 C3")) {
-      g_subRectName = reinterpret_cast<NameFn>(at(kSubRectName));
-      g_subRectVtable = g_materialSystem.base + kSubRectVtable;
-      g_subRects = true;
-    }
+  if (build.subRectVtable) {
+    g_subRectName = reinterpret_cast<NameFn>(at(build.subRectName));
+    g_subRectVtable = g_materialSystem.base + build.subRectVtable;
+    g_subRects = true;
   }
   g_status = g_subRects ? "ok (IShaderAPI::Bind read, sub-rectangle materials through their page)"
                         : "ok (IShaderAPI::Bind read; CMaterialSubRect layout not recognized: decal atlases unread)";

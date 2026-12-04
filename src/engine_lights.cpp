@@ -2,6 +2,9 @@
 
 #include "engine_materials.h"
 #include "game.h"
+#ifdef PROXY_GAME_GMOD
+#include "gmod_build.h"
+#endif
 #ifndef PROXY_GAME_GMOD
 #include "x86_engine.h"
 #endif
@@ -44,9 +47,9 @@ void announce(const char *text) { x86::marker(text); }
 #endif
 
 #ifdef PROXY_GAME_GMOD
-// Everything below is for one engine build: each interface must have its
-// vtable, and each slot used its function, at these engine.dll RVAs (checked
-// in install(); a source that does not match stays off).
+// Each interface's class and the function in each slot used are found in the
+// running build by gmod_build.cpp (by RTTI name and by how the function
+// starts); a source whose code is not as read stays off.
 //   CEngineClient (VEngineClient013): 44 LightStyleValue(int) -> float,
 //     51 GetLevelName() -> const char *
 //   CVEfx (VEngineEffects001): 6 int CL_GetActiveDLights(dlight_t *list[32])
@@ -54,10 +57,6 @@ void announce(const char *text) { x86::marker(text); }
 //     16 UpdateFlashlightState(ShadowHandle_t, const FlashlightState_t &),
 //     23 GMOD_StartFlashLight() -> first flashlight to render (0xffff: none;
 //        what r_flashlightrender 0 returns)
-constexpr uintptr_t kClientVtable = 0x3a62e8, kLightStyleValue = 0x7fd00, kGetLevelName = 0x7f370;
-constexpr uintptr_t kEffectsVtable = 0x3d05c8, kGetActiveDLights = 0x1447d0;
-constexpr uintptr_t kShadowMgrVtable = 0x3d0800, kDestroyShadow = 0x14afd0, kUpdateFlashlightState = 0x151930,
-                    kStartFlashlight = 0x14c630;
 constexpr unsigned kSlotStartFlashlight = 23;
 constexpr unsigned kSlotLightStyleValue = 44, kSlotGetLevelName = 51, kSlotGetActiveDLights = 6, kSlotDestroyShadow = 1,
                    kSlotUpdateFlashlightState = 16;
@@ -201,7 +200,7 @@ struct Statistics {
 
 void *slot(void *object, unsigned index) { return (*static_cast<void ***>(object))[index]; }
 #ifdef PROXY_GAME_GMOD
-bool vtableAt(void *object, uintptr_t rva) { return *static_cast<uintptr_t *>(object) == g_engine + rva; }
+bool vtableAt(void *object, uintptr_t rva) { return rva && *static_cast<uintptr_t *>(object) == g_engine + rva; }
 bool slotAt(void *object, unsigned index, uintptr_t rva) {
   return reinterpret_cast<uintptr_t>(slot(object, index)) == g_engine + rva;
 }
@@ -460,25 +459,30 @@ bool install() {
   g_engineEnd = g_engine + nt->OptionalHeader.SizeOfImage;
 
 #ifdef PROXY_GAME_GMOD
+  const gmod_build::Engine &build = gmod_build::engine();
   g_client = factory("VEngineClient013", nullptr);
   if (!g_client)
     g_stylesStatus = "no interface";
-  else if (!vtableAt(g_client, kClientVtable))
+  else if (build.lightStylesFailure)
+    g_stylesStatus = build.lightStylesFailure;
+  else if (!vtableAt(g_client, build.engineClientVtable))
     g_stylesStatus = "vtable mismatch";
-  else if (!slotAt(g_client, kSlotLightStyleValue, kLightStyleValue))
+  else if (!slotAt(g_client, kSlotLightStyleValue, build.lightStyleValue))
     g_stylesStatus = "slot mismatch";
   else {
     g_stylesStatus = "ok";
-    g_level = slotAt(g_client, kSlotGetLevelName, kGetLevelName);
+    g_level = build.getLevelName && slotAt(g_client, kSlotGetLevelName, build.getLevelName);
     g_styles = true;
   }
 
   g_effects = factory("VEngineEffects001", nullptr);
   if (!g_effects)
     g_dlightsStatus = "no interface";
-  else if (!vtableAt(g_effects, kEffectsVtable))
+  else if (build.dlightsFailure)
+    g_dlightsStatus = build.dlightsFailure;
+  else if (!vtableAt(g_effects, build.effectsVtable))
     g_dlightsStatus = "vtable mismatch";
-  else if (!slotAt(g_effects, kSlotGetActiveDLights, kGetActiveDLights))
+  else if (!slotAt(g_effects, kSlotGetActiveDLights, build.getActiveDLights))
     g_dlightsStatus = "slot mismatch";
   else {
     g_dlightsStatus = "ok";
@@ -490,10 +494,12 @@ bool install() {
   g_shadowMgr = factory("VEngineShadowMgr002", nullptr);
   if (!g_shadowMgr)
     g_projectedStatus = "no interface";
-  else if (!vtableAt(g_shadowMgr, kShadowMgrVtable))
+  else if (build.projectedFailure)
+    g_projectedStatus = build.projectedFailure;
+  else if (!vtableAt(g_shadowMgr, build.shadowMgrVtable))
     g_projectedStatus = "vtable mismatch";
-  else if (!slotAt(g_shadowMgr, kSlotDestroyShadow, kDestroyShadow) ||
-           !slotAt(g_shadowMgr, kSlotUpdateFlashlightState, kUpdateFlashlightState))
+  else if (!slotAt(g_shadowMgr, kSlotDestroyShadow, build.destroyShadow) ||
+           !slotAt(g_shadowMgr, kSlotUpdateFlashlightState, build.updateFlashlightState))
     g_projectedStatus = "slot mismatch";
   // Destroy first: an update is never recorded without its destroy.
   else if (!hookSlot(g_shadowMgr, kSlotDestroyShadow, reinterpret_cast<void *>(&destroyShadow), g_destroyOriginal) ||
@@ -504,7 +510,7 @@ bool install() {
     g_projectedStatus = "ok (hooked)";
     g_projected = true;
     // Only once the lights are taken at the source.
-    if (!slotAt(g_shadowMgr, kSlotStartFlashlight, kStartFlashlight) ||
+    if (!build.startFlashlight || !slotAt(g_shadowMgr, kSlotStartFlashlight, build.startFlashlight) ||
         !hookSlot(g_shadowMgr, kSlotStartFlashlight, reinterpret_cast<void *>(&startFlashlight),
                   g_startFlashlightOriginal))
       g_projectedStatus = "ok (hooked; engine flashlight passes not suppressed)";
