@@ -11,6 +11,7 @@
 #include "host/input.h"
 #include "host/profiler.h"
 #include "host/ui_remote.h"
+#include "host/xr.h"
 
 #include <shellapi.h>
 
@@ -140,6 +141,7 @@ private:
   uint64_t m_failures = 0;
 
   HMODULE m_lib = nullptr;
+  bridge::host::Xr m_xr; // the game's VR (common/xr.h)
   remixapi_Interface m_api = {};
   UiReplay m_ui; // the game's plugin UI (common/ui_remote.h)
   PFN_remixapi_PollInputEvents m_pollInput = nullptr;
@@ -904,6 +906,24 @@ void Host::execute(const Record *rec, uint32_t size) {
     injectInput(A((ArgsInput *)nullptr));
     r = REMIXAPI_ERROR_CODE_SUCCESS;
     break;
+  case Op::XrStart: {
+    xr::StartReply out{};
+    m_xr.start(m_lib, out);
+    reply(seq, out.ok ? REMIXAPI_ERROR_CODE_SUCCESS : REMIXAPI_ERROR_CODE_FEATURE_UNAVAILABLE, &out, sizeof(out));
+    return;
+  }
+  case Op::XrFrame: {
+    xr::Snapshot out{};
+    const bool ok = m_xr.frame(out);
+    reply(seq, ok ? REMIXAPI_ERROR_CODE_SUCCESS : REMIXAPI_ERROR_CODE_GENERAL_FAILURE, &out, sizeof(out));
+    return;
+  }
+  case Op::XrHaptic: {
+    const auto &a = A((ArgsF4 *)nullptr);
+    m_xr.haptic({a.v[0] > .5f ? 1u : 0u, a.v[1], a.v[2], a.v[3]});
+    r = REMIXAPI_ERROR_CODE_SUCCESS;
+    break;
+  }
   default:
     g_log.write("host: unknown op %u", static_cast<unsigned>(op));
     r = REMIXAPI_ERROR_CODE_INVALID_ARGUMENTS;

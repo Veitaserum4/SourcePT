@@ -18,7 +18,7 @@
 namespace bridge::proto {
 
 inline constexpr uint32_t kMagic = 0x5242524f; // "ORBR"
-inline constexpr uint32_t kVersion = 2; // 2: scene instances, host passes, texture updates
+inline constexpr uint32_t kVersion = 3; // 2: scene instances, host passes, texture updates; 3: XR (common/xr.h)
 inline constexpr uint32_t kHeaderSize = 4096;
 inline constexpr uint32_t kReplySize = 64 * 1024;
 inline constexpr uint32_t kDefaultRingSize = 64u * 1024u * 1024u;
@@ -182,6 +182,11 @@ enum class Op : uint32_t {
   // The plugin UI (common/ui_remote.h).
   UiCommands, // ArgsUi: this frame's widget list
   UiTitle,    // ArgsStrings: a, the tab's title
+  // OpenXR for the game's VR (common/xr.h; no runtime counterpart: the host
+  // drives the runtime's session through remix_xr_ext.h).
+  XrStart,  // reply: xr::StartReply
+  XrFrame,  // reply: xr::Snapshot (waits for the headset's next frame)
+  XrHaptic, // xr::HapticArgs
   Count,
 };
 
@@ -264,7 +269,7 @@ inline const char *opName(Op op) {
       "AddSceneInstances", "SetSceneInstance", "ChangeSceneInstances", "RemoveSceneInstances",
       "DrawSceneInstances", "RegisterHostShader", "DestroyHostShader", "SubmitHostPasses", "UpdateHostTarget",
       "UpdateHostVolume", "ConfigureUSDMods", "GetUSDModsDiagnostic", "InjectInput",
-      "SetVisibilityPartition", "StoreBatch", "ReplayBatch", "DeleteBatch", "UiCommands", "UiTitle"};
+      "SetVisibilityPartition", "StoreBatch", "ReplayBatch", "DeleteBatch", "UiCommands", "UiTitle", "XrStart", "XrFrame", "XrHaptic"};
   static_assert(sizeof(names) / sizeof(names[0]) == static_cast<size_t>(Op::Count));
   return static_cast<uint32_t>(op) < static_cast<uint32_t>(Op::Count) ? names[static_cast<uint32_t>(op)]
                                                                       : "?";

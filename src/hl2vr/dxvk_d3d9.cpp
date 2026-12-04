@@ -23,6 +23,7 @@
 #include <windows.h>
 
 #include <cstdarg>
+#include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <share.h>
@@ -86,13 +87,36 @@ namespace {
       InterlockedExchange(&g_eyeHeight, height);
       logCall(5, "size %d x %d, %d", width, height, n);
     }
-    virtual void wait6(int a, int b) { logCall(6, "(%d, %d)", a, b); } // [6] ret 8
+    // [6] ret 8: as each game frame starts (a: the frame index). The real one
+    // waits for DXVK's submit thread; here SourcePT's OpenVR runtime
+    // (openvr_api.dll) begins the headset's frame, which paces the game.
+    virtual void wait6(int a, int b) {
+      logCall(6, "(%d, %d)", a, b);
+      using FrameFn = void (*)(uint32_t);
+      static FrameFn frame = [] {
+        const HMODULE openvr = GetModuleHandleA("openvr_api.dll");
+        return openvr ? reinterpret_cast<FrameFn>(GetProcAddress(openvr, "SourcePT_OpenVRFrame")) : nullptr;
+      }();
+      if (frame)
+        frame(uint32_t(a));
+    }
     virtual void pose7(const float *m) {                            // [7] ret 4
       if (m)
         logCall(7, "head %.3f %.3f %.3f", m[3], m[7], m[11]);
     }
-    virtual void submit8(unsigned lo, unsigned hi, void *a, void *b) { // [8] ret 0x10
+    // [8] ret 0x10: the frame's head poses (a: for rendering, b: for the
+    // game; one TrackedDevicePose_t each), which the real one fills from
+    // SteamVR's WaitGetPoses on its submit thread: here from SourcePT's
+    // OpenVR runtime, for the frame [6] began.
+    virtual void submit8(unsigned lo, unsigned hi, void *a, void *b) {
       logCall(8, "frame %llu, %p, %p", (unsigned long long)hi << 32 | lo, a, b);
+      using PosesFn = void (*)(void *, void *);
+      static PosesFn poses = [] {
+        const HMODULE openvr = GetModuleHandleA("openvr_api.dll");
+        return openvr ? reinterpret_cast<PosesFn>(GetProcAddress(openvr, "SourcePT_OpenVRPoses")) : nullptr;
+      }();
+      if (poses)
+        poses(a, b);
     }
     virtual void flag9(int on) { logCall(9, "flag %d", on & 0xff); } // [9] ret 4
     virtual void floats10(int a, int b, int c, int d, int e, int f, int g) { // [10] ret 0x1c

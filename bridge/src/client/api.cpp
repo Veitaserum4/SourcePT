@@ -13,6 +13,7 @@
 #include "client/encoder.h"
 #include "client/transport.h"
 #include "client/ui_remote.h"
+#include "common/xr.h"
 
 #include <cstring>
 #include <mutex>
@@ -1186,6 +1187,31 @@ __declspec(dllexport) remixapi_ErrorCode REMIXAPI_CALL openremix_bridge_DeleteBa
 __declspec(dllexport) uint32_t REMIXAPI_CALL openremix_bridge_GetAsyncErrorCount(void) {
   Lock guard;
   return state().started ? state().transport.asyncErrors() : 0;
+}
+
+// The game's VR (common/xr.h), for an OpenVR shim in the game: the runtime's
+// OpenXR session, claimed by the host.
+__declspec(dllexport) remixapi_ErrorCode REMIXAPI_CALL openremix_bridge_XrStart(bridge::xr::StartReply *out) {
+  if (!out)
+    return REMIXAPI_ERROR_CODE_INVALID_ARGUMENTS;
+  GUARD();
+  return call(begin(Op::XrStart), out, sizeof(*out));
+}
+
+// Waits for the headset's next frame (the host begins it) and samples it.
+__declspec(dllexport) remixapi_ErrorCode REMIXAPI_CALL openremix_bridge_XrFrame(bridge::xr::Snapshot *out) {
+  if (!out)
+    return REMIXAPI_ERROR_CODE_INVALID_ARGUMENTS;
+  GUARD();
+  return call(begin(Op::XrFrame), out, sizeof(*out));
+}
+
+__declspec(dllexport) remixapi_ErrorCode REMIXAPI_CALL openremix_bridge_XrHaptic(uint32_t hand, float amplitude,
+                                                                                float seconds, float frequency) {
+  GUARD();
+  Encoder &e = begin(Op::XrHaptic, sizeof(proto::ArgsF4));
+  e.setArgs(proto::ArgsF4{{hand ? 1.f : 0.f, amplitude, seconds, frequency}});
+  return post(e);
 }
 
 } // extern "C"

@@ -56,8 +56,12 @@ elif cpu == 'x86_64'
     host_link_args += ['-municode', '-mwindows']
   endif
 
+  # The game's VR (src/host/xr.cpp) takes the OpenXR headers OpenRemix pins.
+  openxr_inc = remix_inc / '..' / '..' / 'third_party' / 'openxr' / 'OpenXR-SDK' / 'include'
   executable('openremix_bridge_host', 'src/host/main.cpp', 'src/host/profiler.cpp', 'src/host/input.cpp', 'src/host/ui_remote.cpp',
-    include_directories: inc + [include_directories(get_option('sdl_include'), is_system: true)],
+    'src/host/xr.cpp',
+    include_directories: inc + [include_directories(get_option('sdl_include'), is_system: true),
+                                include_directories(openxr_inc, is_system: true)],
     cpp_args: host_cpp_args,
     link_args: host_link_args,
     win_subsystem: 'windows',

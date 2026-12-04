@@ -5,6 +5,9 @@ EXPORTS
   openremix_bridge_EndRecording
   openremix_bridge_GetAsyncErrorCount
   openremix_bridge_ReplayBatch
+  openremix_bridge_XrFrame
+  openremix_bridge_XrHaptic
+  openremix_bridge_XrStart
   remixapi_AddSceneInstancesEXT
   remixapi_AutoInstancePersistentLights
   remixapi_ChangeSceneInstancesEXT
