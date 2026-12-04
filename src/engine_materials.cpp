@@ -140,18 +140,18 @@ namespace proxy::engine_materials {
 namespace {
 
 #ifdef PROXY_GAME_GMOD
-constexpr uintptr_t kMaterialVtable = 0xadf08, kVarVtable = 0xb3260;
+constexpr uintptr_t kMaterialVtable = 0xadf68, kVarVtable = 0xb3420;
 constexpr unsigned kSlotGetName = 0, kSlotParamCount = 40, kSlotParams = 41, kSlotShaderName = 49;
 constexpr unsigned kVarGetName = 1, kVarGetString = 6, kVarIsDefined = 17, kVarGetInt = 26, kVarGetFloat = 27,
                    kVarGetVec = 29;
-constexpr uintptr_t kGetName = 0xe7e0, kParamCount = 0x11cd0, kParams = 0xf020, kShaderName = 0xefd0;
-constexpr uintptr_t kVarName = 0x26b10, kVarString = 0x26ba0, kVarDefined = 0x27080, kVarInt = 0x26840,
-                    kVarFloat = 0x26720, kVarVec = 0x26f60;
-constexpr uintptr_t kSubRectVtable = 0xaf050, kSubRectName = 0x15420, kSubRectInPage = 0xfe50, kSubRectPage = 0x12980;
+constexpr uintptr_t kGetName = 0xe840, kParamCount = 0x11e40, kParams = 0xf080, kShaderName = 0xf030;
+constexpr uintptr_t kVarName = 0x26b80, kVarString = 0x26c10, kVarDefined = 0x270f0, kVarInt = 0x268b0,
+                    kVarFloat = 0x26790, kVarVec = 0x26fd0;
+constexpr uintptr_t kSubRectVtable = 0xaf1a0, kSubRectName = 0x15570, kSubRectInPage = 0xffc0, kSubRectPage = 0x12af0;
 constexpr unsigned kSlotInPage = 7, kSlotPage = 10;
 constexpr size_t kSubRectPageOffset = 0x8, kSubRectNameOffset = 0x14;
 constexpr unsigned kSlotBind = 114;
-constexpr uintptr_t kBind = 0x11540;
+constexpr uintptr_t kBind = 0x11620;
 
 // CMaterial: m_VarCount, m_pShaderParams, m_Name (CUtlSymbol), m_pShader.
 constexpr size_t kMaterialCount = 0x32, kMaterialParams = 0x38, kMaterialName = 0x28, kMaterialShader = 0x20;
@@ -208,12 +208,12 @@ struct Expected {
 };
 constexpr Expected kExpected[] = {
     // mov rsi,rcx; mov rdi,rdx; mov rcx,[rcx+0x2d10] (m_pMaterial); ... InMaterialPage on both
-    {true, 0x11540,
+    {true, 0x11620,
      "48 89 74 24 10 57 48 83 EC 20 48 8B F1 48 8B FA 48 8B 89 10 2D 00 00 48 85 C9 74 47 48 85 D2 74 42 48 8B 01 FF "
      "50 38",
      "Bind entry"},
     // mov rax,[rsi]; mov rcx,rsi; call [rax+0x398] (FlushBufferedPrimitives, slot 115); mov [rsi+0x2d10],rdi
-    {true, 0x115d0, "48 8B 06 48 8B CE FF 90 98 03 00 00 48 89 BE 10 2D 00 00", "Bind flushes, then stores"},
+    {true, 0x116b0, "48 8B 06 48 8B CE FF 90 98 03 00 00 48 89 BE 10 2D 00 00", "Bind flushes, then stores"},
     // add rcx,0x28; jmp CUtlSymbol::String
     {false, kGetName, "48 83 C1 28 E9", "CMaterial::GetName"},
     {false, kParamCount, "0F B6 41 32 C3", "CMaterial::ShaderParamCount"},
@@ -228,26 +228,26 @@ constexpr Expected kExpected[] = {
     {false, kVarDefined, "0F B6 41 24 24 0F 3C 06 0F 95 C0 C3", "CMaterialVar::IsDefined"},
     // ...; mov eax,[rbx+0x10]; add rsp,0x20; pop rbx; ret
     {false, kVarInt,
-     "40 53 48 83 EC 20 48 8B D9 48 8B 0D 00 48 0B 00 48 8B 01 FF 90 70 04 00 00 48 85 C0 74 18 48 8B 4B 29 48 85 C9 "
+     "40 53 48 83 EC 20 48 8B D9 48 8B 0D 90 47 0B 00 48 8B 01 FF 90 70 04 00 00 48 85 C0 74 18 48 8B 4B 29 48 85 C9 "
      "74 0F 48 8B 01 48 83 C4 20 5B 48 FF A0 D0 00 00 00 8B 43 10 48 83 C4 20 5B C3",
      "CMaterialVar::GetIntValueInternal"},
     // ...; movss xmm0,[rbx+0x14]; ...
     {false, kVarFloat,
-     "40 53 48 83 EC 20 48 8B D9 48 8B 0D 20 49 0B 00 48 8B 01 FF 90 70 04 00 00 48 85 C0 74 18 48 8B 4B 29 48 85 C9 "
+     "40 53 48 83 EC 20 48 8B D9 48 8B 0D B0 48 0B 00 48 8B 01 FF 90 70 04 00 00 48 85 C0 74 18 48 8B 4B 29 48 85 C9 "
      "74 0F 48 8B 01 48 83 C4 20 5B 48 FF A0 D8 00 00 00 F3 0F 10 43 14 48 83 C4 20 5B C3",
      "CMaterialVar::GetFloatValueInternal"},
     // ...; lea rax,[rbx+0x14]; ...
     {false, kVarVec,
-     "40 53 48 83 EC 20 48 8B D9 48 8B 0D E0 40 0B 00 48 8B 01 FF 90 70 04 00 00 48 85 C0 74 18 48 8B 4B 29 48 85 C9 "
+     "40 53 48 83 EC 20 48 8B D9 48 8B 0D 70 40 0B 00 48 8B 01 FF 90 70 04 00 00 48 85 C0 74 18 48 8B 4B 29 48 85 C9 "
      "74 0F 48 8B 01 48 83 C4 20 5B 48 FF A0 E8 00 00 00 48 8D 43 14 48 83 C4 20 5B C3",
      "CMaterialVar::GetVecValueInternal"},
     {false, kVarString, "41 56 48 83 EC 30 4C 8B F1", "CMaterialVar::GetStringValue"},
     // Its jump table entry for type 3 (texture): the case below.
-    {false, 0x26e3c, "A4 6D 02 00", "GetStringValue texture case"},
+    {false, 0x26eac, "14 6E 02 00", "GetStringValue texture case"},
     // mov rcx,[r14+0x39]; cmp rcx,-1; jne +0x12
-    {false, 0x26da4, "49 8B 4E 39 48 83 F9 FF 75 12", "texture var's ITexture"},
+    {false, 0x26e14, "49 8B 4E 39 48 83 F9 FF 75 12", "texture var's ITexture"},
     // mov rax,[rcx]; call [rax]
-    {false, 0x26dc0, "48 8B 01 FF 10", "ITexture::GetName call"},
+    {false, 0x26e30, "48 8B 01 FF 10", "ITexture::GetName call"},
 };
 #endif
 

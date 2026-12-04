@@ -18,16 +18,16 @@
 // client.dll of one build; every address below is an RVA checked at install):
 //
 //  * World: R_BuildWorldLists (engine) calls R_SetupAreaBits and then walks
-//    the BSP (RecursiveWorldNode, 0xf6fe0 / 0xf7210). A node is skipped when
+//    the BSP (RecursiveWorldNode, 0xf7d40 / 0xf7f70). A node is skipped when
 //    its visframe is not the current one (PVS: untouched) and when
-//    R_CullNode (0x135ea0) says so: the node's area is not in
+//    R_CullNode (0x136ff0) says so: the node's area is not in
 //    g_RenderAreaBits (untouched), or its box is outside the frustum (the
 //    view's, or the area's portal-narrowed one), tested by the function
-//    R_CullNode ends in (0x135f20). That function is made to return "not
+//    R_CullNode ends in (0x137070). That function is made to return "not
 //    culled". (r_frustumcullworld 0 is alive but skips R_CullNode altogether,
 //    the area test with it, and does nothing for entities.)
-//  * Area portals: R_SetupAreaBits (0x136500) flows from the view's area
-//    through the portals (R_FlowThroughArea, 0x136140). A portal is passed
+//  * Area portals: R_SetupAreaBits (0x137650) flows from the view's area
+//    through the portals (R_FlowThroughArea, 0x137290). A portal is passed
 //    when it is open (cl.m_chAreaPortalBits), the server says the area behind
 //    is connected (cl.m_chAreaBits), the view origin is in front of its plane
 //    and its screen rectangle intersects the rectangle the flow came through.
@@ -38,9 +38,9 @@
 //    flood fill (the rectangles no longer differ, and without it the number
 //    of paths through a well connected map would explode). Closed portals
 //    and the server's area bits decide as before.
-//  * Entities: CClientLeafSystem::BuildRenderablesList (client 0x210800)
+//  * Entities: CClientLeafSystem::BuildRenderablesList (client 0x211180)
 //    collects the renderables of the leaves the world walk listed
-//    (CollateRenderablesInLeaf, 0x210b90), and drops each one whose box
+//    (CollateRenderablesInLeaf, 0x211510), and drops each one whose box
 //    fails engine->DoesBoxTouchAreaFrustum (r_PortalTestEnts, the default;
 //    IVEngineClient slot 58) or engine->CullBox (slot 33), and props and
 //    models that engine->IsOccluded (slot 69, func_occluder brushes seen
@@ -49,11 +49,11 @@
 //    engine (beams, temporary entities, the shadow list) is answered as
 //    before.
 //  * Brush entities (func_breakable, func_door, func_brush, ...): R_DrawBrushModel
-//    (0xf5e20) hands their opaque faces to CBrushBatchRender::
-//    DrawOpaqueBrushModel (0xf1f80), which marks each plane of the model the
+//    (0xf6b50) hands their opaque faces to CBrushBatchRender::
+//    DrawOpaqueBrushModel (0xf2ba0), which marks each plane of the model the
 //    view origin is behind (dot < -0.01, BACKFACE_EPSILON) unless it draws
 //    shadow depth, and leaves out the faces on those planes; and their
-//    translucent faces to a walk of the model's nodes (0xf0d80) that lists a
+//    translucent faces to a walk of the model's nodes (0xf1990) that lists a
 //    node's faces only on the side of its plane the view is on (unless
 //    SURFDRAW_NOCULL). The path tracer lost every face turned away from the
 //    camera (shadows, reflections, light through them), and the mesh changed
@@ -125,34 +125,34 @@ template <size_t N> const char *mismatch(const Module &module, const Expected (&
 
 // ---- engine.dll ----
 
-constexpr uintptr_t kRenderViewVtable = 0x3cdcc0, kBuildWorldLists = 0x152780;
+constexpr uintptr_t kRenderViewVtable = 0x3d1190, kBuildWorldLists = 0x153a00;
 constexpr unsigned kSlotBuildWorldLists = 12; // IVRenderView
-constexpr uintptr_t kEngineClientVtable = 0x3a3078, kCullBox = 0x7d300, kDoesBoxTouchAreaFrustum = 0x7e410,
-                    kIsOccluded = 0x7f590;
+constexpr uintptr_t kEngineClientVtable = 0x3a62e8, kCullBox = 0x7d890, kDoesBoxTouchAreaFrustum = 0x7e9a0,
+                    kIsOccluded = 0x7fb20;
 constexpr unsigned kSlotCullBox = 33, kSlotDoesBoxTouchAreaFrustum = 58, kSlotIsOccluded = 69; // IVEngineClient
 
 constexpr Expected kBuildWorldListsCode[] = {
     // mov rcx,[g_EngineRenderer]; movzx eax,byte [rsp+0x30] (bShadowDepth, the
     // 6th argument); mov [rsp+0x30],al; mov r10,[rcx]; jmp [r10+0x38]
-    {0x152780, "48 8B 0D 71 16 38 00 0F B6 44 24 30 88 44 24 30 4C 8B 11 49 FF 62 38", "BuildWorldLists thunk"},
+    {0x153a00, "48 8B 0D F1 43 38 00 0F B6 44 24 30 88 44 24 30 4C 8B 11 49 FF 62 38", "BuildWorldLists thunk"},
     // R_BuildWorldLists: mov ecx,edi; call R_SetupAreaBits
-    {0xf5ac2, "8B CF E8 37 0A 04 00", "R_BuildWorldLists calls R_SetupAreaBits"},
+    {0xf67f2, "8B CF E8 57 0E 04 00", "R_BuildWorldLists calls R_SetupAreaBits"},
 };
 constexpr Expected kCullBoxCode[] = {
     // mov rax,r8; mov rcx,rdx; mov rdx,rax; lea r8,[g_Frustum]; jmp R_CullBox
-    {0x7d300, "49 8B C0 48 8B CA 48 8B D0 4C 8D 05 B0 07 76 00 E9 AB 2E 22 00", "CullBox"},
+    {0x7d890, "49 8B C0 48 8B CA 48 8B D0 4C 8D 05 A0 41 76 00 E9 3B 5B 22 00", "CullBox"},
 };
 constexpr Expected kAreaFrustumCode[] = {
     // mov ecx,r9d (area); call GetAreaFrustum; ...; call R_CullBox; test al,al; sete al
-    {0x7e410,
-     "48 89 5C 24 08 57 48 83 EC 20 41 8B C9 49 8B D8 48 8B FA E8 68 6D 0B 00 4C 8B C0 48 8B D3 48 8B CF E8 8A 1D 22 "
+    {0x7e9a0,
+     "48 89 5C 24 08 57 48 83 EC 20 41 8B C9 49 8B D8 48 8B FA E8 38 79 0B 00 4C 8B C0 48 8B D3 48 8B CF E8 1A 4A 22 "
      "00 48 8B 5C 24 30 84 C0 0F 94 C0 48 83 C4 20 5F C3",
      "DoesBoxTouchAreaFrustum"},
 };
 constexpr Expected kIsOccludedCode[] = {
     // call OcclusionSystem(); ...; jmp [r9+0x10] (IOcclusionSystem::IsOccluded)
-    {0x7f590,
-     "48 89 5C 24 08 57 48 83 EC 20 49 8B D8 48 8B FA E8 DB 6D 0A 00 4C 8B C3 48 8B D7 48 8B C8 4C 8B 08 48 8B 5C 24 "
+    {0x7fb20,
+     "48 89 5C 24 08 57 48 83 EC 20 49 8B D8 48 8B FA E8 5B 79 0A 00 4C 8B C3 48 8B D7 48 8B C8 4C 8B 08 48 8B 5C 24 "
      "30 48 83 C4 20 5F 49 FF 61 10",
      "IsOccluded"},
 };
@@ -160,43 +160,43 @@ constexpr Expected kWorldFrustumCode[] = {
     // R_CullNode(frustum, node, &clipMask): rex push rbx; cmp byte
     // [g_bViewerInSolidSpace],0; ...; jne frustum; movsx r10,word [rdx+0x10]
     // (node->area); test r10w,r10w; jle frustum
-    {0x135ea0, "40 53 80 3D 3F EF 6A 00 00 4D 8B D8 48 8B DA 75 56 4C 0F BF 52 10 66 45 85 D2 7E 4B", "R_CullNode"},
+    {0x136ff0, "40 53 80 3D 6F 1D 6B 00 00 4D 8B D8 48 8B DA 75 56 4C 0F BF 52 10 66 45 85 D2 7E 4B", "R_CullNode"},
     // lea rcx,[g_RenderAreaBits]; test [rax+rcx],r8b; jne +4; mov al,1; pop rbx; ret
-    {0x135ed2, "48 8D 0D 37 E3 6A 00 44 84 04 08 75 04 B0 01 5B C3", "R_CullNode area test"},
+    {0x137022, "48 8D 0D 67 11 6B 00 44 84 04 08 75 04 B0 01 5B C3", "R_CullNode area test"},
     // mov r8,rcx; mov rdx,r11; mov rcx,rbx; pop rbx; jmp +0xa (the frustum test)
-    {0x135f07, "4C 8B C1 49 8B D3 48 8B CB 5B E9 0A 00 00 00", "R_CullNode tail"},
+    {0x137057, "4C 8B C1 49 8B D3 48 8B CB 5B E9 0A 00 00 00", "R_CullNode tail"},
     // mov r9d,[rdx]; xorps xmm3,xmm3; mov eax,r9d; and eax,0x80000000
-    {0x135f20, "44 8B 0A 0F 57 DB 41 8B C1 25 00 00 00 80", "frustum test"},
+    {0x137070, "44 8B 0A 0F 57 DB 41 8B C1 25 00 00 00 80", "frustum test"},
     // RecursiveWorldNode, both variants: lea rcx,[g_Frustum]; call R_CullNode; test al,al; jne
-    {0xf7063, "48 8D 0D 56 6A 6E 00 E8 31 EE 03 00 84 C0 0F 85", "RecursiveWorldNode calls R_CullNode"},
-    {0xf7290, "48 8D 0D 29 68 6E 00 E8 04 EC 03 00 84 C0 0F 85", "RecursiveWorldNode (other) calls R_CullNode"},
+    {0xf7dc3, "48 8D 0D 76 9C 6E 00 E8 21 F2 03 00 84 C0 0F 85", "RecursiveWorldNode calls R_CullNode"},
+    {0xf7ff0, "48 8D 0D 49 9A 6E 00 E8 F4 EF 03 00 84 C0 0F 85", "RecursiveWorldNode (other) calls R_CullNode"},
 };
 constexpr Expected kAreaFlowCode[] = {
-    {0x136140, "48 89 5C 24 10 48 89 6C 24 18 48 89 74 24 20 57 41 54 41 55 41 56 41 57 48 81 EC 90 03 00 00",
+    {0x137290, "48 89 5C 24 10 48 89 6C 24 18 48 89 74 24 20 57 41 54 41 55 41 56 41 57 48 81 EC 90 03 00 00",
      "R_FlowThroughArea"},
     // movzx eax,byte [r15+rcx+g_RenderAreaBits]; bts eax,r13d; mov [...],al
-    {0x136255, "41 0F B6 84 0F 10 42 7E 00 44 0F AB E8 41 88 84 0F 10 42 7E 00", "area marked visible"},
+    {0x1373a5, "41 0F B6 84 0F 90 81 7E 00 44 0F AB E8 41 88 84 0F 90 81 7E 00", "area marked visible"},
     // the same for g_AreaStack
-    {0x13626a, "41 0F B6 84 0F B0 45 7E 00 44 0F AB E8 41 88 84 0F B0 45 7E 00", "area put on the stack"},
+    {0x1373ba, "41 0F B6 84 0F 30 85 7E 00 44 0F AB E8 41 88 84 0F 30 85 7E 00", "area put on the stack"},
     // test [r10+rax+g_AreaStack],r9b; jne next
-    {0x13630f, "45 84 8C 02 B0 45 7E 00 0F 85", "area on the stack test"},
+    {0x13745f, "45 84 8C 02 30 85 7E 00 0F 85", "area on the stack test"},
     // test [r8+rax+cl.m_chAreaPortalBits],dl; je next
-    {0x13633b, "41 84 94 00 39 2E 67 00 0F 84", "portal open test"},
+    {0x13748b, "41 84 94 00 B9 6D 67 00 0F 84", "portal open test"},
     // comiss xmm2,xmm7 (-0.1); jb next
-    {0x136385, "0F 2F D7 0F 82 04 01 00 00", "portal side test"},
+    {0x1374d5, "0F 2F D7 0F 82 04 01 00 00", "portal side test"},
     // test [r10+rax+cl.m_chAreaBits],r9b; je next
-    {0x136395, "45 84 8C 02 19 2E 67 00 0F 84", "area connected test"},
+    {0x1374e5, "45 84 8C 02 99 6D 67 00 0F 84", "area connected test"},
     // comiss xmm2,xmm0 (tolerance); jbe full rectangle; mov r9,r15 (GetPortalScreenExtents follows)
-    {0x1363b2, "0F 2F D0 76 1F 4D 8B CF", "portal extents branch"},
+    {0x137502, "0F 2F D0 76 1F 4D 8B CF", "portal extents branch"},
     // movaps xmm0,[full rectangle]; movups [rsp+0x30],xmm0
-    {0x1363d6, "0F 28 05 33 69 29 00 0F 11 44 24 30", "full rectangle"},
-    {0x3ccd10, "00 00 80 BF 00 00 80 3F 00 00 80 3F 00 00 80 BF", "full rectangle constant"},
-    {0x13648d, "E8 AE FC FF FF", "recursion"},
+    {0x137526, "0F 28 05 B3 8C 29 00 0F 11 44 24 30", "full rectangle"},
+    {0x3d01e0, "00 00 80 BF 00 00 80 3F 00 00 80 3F 00 00 80 BF", "full rectangle constant"},
+    {0x1375dd, "E8 AE FC FF FF", "recursion"},
     // btr of the area's g_AreaStack bit on the way out
-    {0x1364c8, "48 8D 0D 31 9B EC FF 41 0F B6 84 0F B0 45 7E 00", "area taken off the stack"},
+    {0x137618, "48 8D 0D E1 89 EC FF 41 0F B6 84 0F 30 85 7E 00", "area taken off the stack"},
     // R_SetupAreaBits: movups [g_RenderAreaBits],xmm0 (both halves); calls the flow
-    {0x1365a3, "0F 11 05 66 DC 6A 00 0F 11 05 6F DC 6A 00", "R_SetupAreaBits clears the visible areas"},
-    {0x136abb, "E8 80 F6 FF FF", "R_SetupAreaBits calls R_FlowThroughArea"},
+    {0x1376f3, "0F 11 05 96 0A 6B 00 0F 11 05 9F 0A 6B 00", "R_SetupAreaBits clears the visible areas"},
+    {0x137c0b, "E8 80 F6 FF FF", "R_SetupAreaBits calls R_FlowThroughArea"},
 };
 
 // Engine code rewritten while BuildWorldLists runs (main thread).
@@ -210,46 +210,46 @@ struct CodePatch {
   std::atomic<const char *> state{"not installed"};
 };
 // mov r9d,[rdx] -> xor al,al; ret
-CodePatch g_worldFrustum{"WorldFrustum", 0x135f20, 3, {0x44, 0x8B, 0x0A}, {0x32, 0xC0, 0xC3}};
+CodePatch g_worldFrustum{"WorldFrustum", 0x137070, 3, {0x44, 0x8B, 0x0A}, {0x32, 0xC0, 0xC3}};
 
 // Brush entities' back faces (applied once, for good).
 constexpr Expected kBrushFacesCode[] = {
     // DrawOpaqueBrushModel: movss xmm6,[BACKFACE_EPSILON]; ...; test r13d,r13d
     // (shadow depth: no test); jne
-    {0xf212c, "F3 0F 10 35 78 64 2D 00", "DrawOpaqueBrushModel epsilon"},
-    {0xf2164, "45 85 ED 75 37", "DrawOpaqueBrushModel shadow depth test"},
+    {0xf2d51, "F3 0F 10 35 D3 8C 2D 00", "DrawOpaqueBrushModel epsilon"},
+    {0xf2d84, "45 85 ED 75 37", "DrawOpaqueBrushModel shadow depth test"},
     // the five plane tests, unrolled: comiss xmm2,xmm6; jae facing; then
     // planes[i] = 1 (left out) or 0
-    {0xf218d, "0F 2F D6 73 0E 48 8B 42 F8 C6 84 0D 90 02 00 00 01", "plane test 1"},
-    {0xf21d5, "0F 2F D6 73 0D 48 8B 02 C6 84 0D 91 02 00 00 01", "plane test 2"},
-    {0xf221b, "0F 2F D6 73 0E 48 8B 42 08 C6 84 0D 92 02 00 00 01", "plane test 3"},
-    {0xf2263, "0F 2F D6 73 04 B0 01 EB 02 33 C0 88 84 0D 93 02 00 00", "plane test 4"},
-    {0xf22d9, "0F 2F D6 73 04 B0 01 EB 02 33 C0 41 88 00", "plane test 5"},
+    {0xf2dad, "0F 2F D6 73 0E 48 8B 42 F8 C6 84 0D 90 02 00 00 01", "plane test 1"},
+    {0xf2df5, "0F 2F D6 73 0D 48 8B 02 C6 84 0D 91 02 00 00 01", "plane test 2"},
+    {0xf2e3b, "0F 2F D6 73 0E 48 8B 42 08 C6 84 0D 92 02 00 00 01", "plane test 3"},
+    {0xf2e83, "0F 2F D6 73 04 B0 01 EB 02 33 C0 88 84 0D 93 02 00 00", "plane test 4"},
+    {0xf2ef9, "0F 2F D6 73 04 B0 01 EB 02 33 C0 41 88 00", "plane test 5"},
     // the translucent walk: bt eax,9 (SURFDRAW_NOCULL); jb list; shr eax,6
-    // (SURFDRAW_PLANEBACK); and eax,1; cmp eax,r14d (the view's side); jne next
-    {0xf0eaa, "0F BA E0 09 72 0F C1 E8 06 83 E0 01 41 3B C6 0F 85 B9 00 00 00", "translucent side test"},
+    // (SURFDRAW_PLANEBACK); and eax,1; cmp eax,r15d (the view's side); jne next
+    {0xf1aae, "0F BA E0 09 72 0F C1 E8 06 83 E0 01 41 3B C7 0F 85 88 00 00 00", "translucent side test"},
 };
 // jae facing -> jmp facing; jne next -> 6-byte nop
 CodePatch g_brushFaces[] = {
-    {"BrushPlane1", 0xf2190, 1, {0x73}, {0xEB}},
-    {"BrushPlane2", 0xf21d8, 1, {0x73}, {0xEB}},
-    {"BrushPlane3", 0xf221e, 1, {0x73}, {0xEB}},
-    {"BrushPlane4", 0xf2266, 1, {0x73}, {0xEB}},
-    {"BrushPlane5", 0xf22dc, 1, {0x73}, {0xEB}},
+    {"BrushPlane1", 0xf2db0, 1, {0x73}, {0xEB}},
+    {"BrushPlane2", 0xf2df8, 1, {0x73}, {0xEB}},
+    {"BrushPlane3", 0xf2e3e, 1, {0x73}, {0xEB}},
+    {"BrushPlane4", 0xf2e86, 1, {0x73}, {0xEB}},
+    {"BrushPlane5", 0xf2efc, 1, {0x73}, {0xEB}},
     {"BrushTranslucentSide",
-     0xf0eb9,
+     0xf1abd,
      6,
-     {0x0F, 0x85, 0xB9, 0x00, 0x00, 0x00},
+     {0x0F, 0x85, 0x88, 0x00, 0x00, 0x00},
      {0x66, 0x0F, 0x1F, 0x44, 0x00, 0x00}},
 };
 // The three of R_FlowThroughArea go together.
 CodePatch g_areaFlow[] = {
-    // g_AreaStack (0x7e45b0) -> g_RenderAreaBits (0x7e4210) in the test's displacement
-    {"AreaFlowVisited", 0x136313, 2, {0xB0, 0x45}, {0x10, 0x42}},
+    // g_AreaStack (0x7e8530) -> g_RenderAreaBits (0x7e8190) in the test's displacement
+    {"AreaFlowVisited", 0x137463, 2, {0x30, 0x85}, {0x90, 0x81}},
     // jb next -> 6-byte nop
-    {"AreaFlowSide", 0x136388, 6, {0x0F, 0x82, 0x04, 0x01, 0x00, 0x00}, {0x66, 0x0F, 0x1F, 0x44, 0x00, 0x00}},
+    {"AreaFlowSide", 0x1374d8, 6, {0x0F, 0x82, 0x04, 0x01, 0x00, 0x00}, {0x66, 0x0F, 0x1F, 0x44, 0x00, 0x00}},
     // jbe full rectangle -> jmp
-    {"AreaFlowExtents", 0x1363b5, 1, {0x76}, {0xEB}},
+    {"AreaFlowExtents", 0x137505, 1, {0x76}, {0xEB}},
 };
 
 void arm(CodePatch &patch) {
@@ -476,7 +476,7 @@ bool isOccluded(void *self, const float *mins, const float *maxs) {
 // SetupRenderInfo_t: m_pWorldListInfo 0x00 (m_LeafCount at +4), m_pRenderList
 // 0x08, flags 0x34 (1 detail objects, 2 translucent objects: clear only for
 // shadow depth). CClientRenderablesList: 14 groups of 0x4000 entries, their
-// counts at 0x380010. Group 6 and 7 get one placeholder per leaf.
+// counts at 0x383a60. Group 6 and 7 get one placeholder per leaf.
 constexpr size_t kInfoFlags = 0x34, kListCounts = 0x380010;
 constexpr uint8_t kTranslucentObjects = 2;
 constexpr int kGroups = 14;
@@ -523,32 +523,32 @@ void buildRenderablesList(void *self, const uint8_t *info) {
 // IVRenderView::DrawBrushModel (slot 0) and DrawBrushModelEx (slot 51, its
 // mode 0 both, 1 translucent only, 2 opaque only) are thin calls of
 // R_DrawBrushModel(entity, model, origin, angles, depthMode, bDrawOpaque,
-// bDrawTranslucent) (0xf5e20), which the client's brush entities draw
+// bDrawTranslucent) (0xf6b50), which the client's brush entities draw
 // through. In a view of the back buffer, an entity at full blend and white
 // colour modulation whose model the BSP world built (bsp::takeBrushEntity)
 // is drawn there instead: the engine draws only its translucent faces (no
 // face loop, batches or draw calls for the rest). The shadow depth variant
 // (slot 44) and every other view are left alone.
-constexpr uintptr_t kDrawBrushModel = 0x152540, kDrawBrushModelEx = 0x152580, kRDrawBrushModel = 0xf5e20,
-                    kGetBlend = 0x1526a0, kGetColorModulation = 0x152710;
+constexpr uintptr_t kDrawBrushModel = 0x1537c0, kDrawBrushModelEx = 0x153800, kRDrawBrushModel = 0xf6b50,
+                    kGetBlend = 0x153920, kGetColorModulation = 0x153990;
 constexpr unsigned kSlotDrawBrushModel = 0, kSlotDrawBrushModelEx = 51, kSlotGetBlend = 5,
                    kSlotGetColorModulation = 7; // IVRenderView
 // model_t: brush.firstmodelsurface +0x68, brush.nummodelsurfaces +0x6c.
 constexpr size_t kModelFirstSurface = 0x68, kModelSurfaceCount = 0x6c;
 constexpr Expected kBrushDrawCode[] = {
     // DrawBrushModel: depthMode 0, both passes; call R_DrawBrushModel
-    {0x152547, "C6 44 24 30 01 4C 8B 4C 24 70", "DrawBrushModel"},
-    {0x15256a, "E8 B1 38 FA FF", "DrawBrushModel calls R_DrawBrushModel"},
+    {0x1537c7, "C6 44 24 30 01 4C 8B 4C 24 70", "DrawBrushModel"},
+    {0x1537ea, "E8 61 33 FA FF", "DrawBrushModel calls R_DrawBrushModel"},
     // DrawBrushModelEx: bDrawOpaque = mode != 1, bDrawTranslucent = mode != 2
-    {0x152586, "83 7C 24 78 01", "DrawBrushModelEx opaque test"},
-    {0x15259c, "83 7C 24 78 02", "DrawBrushModelEx translucent test"},
-    {0x1525bd, "E8 5E 38 FA FF", "DrawBrushModelEx calls R_DrawBrushModel"},
-    {0xf5e20, "48 89 6C 24 20 57 41 54 41 57 48 83 EC 40", "R_DrawBrushModel"},
+    {0x153806, "83 7C 24 78 01", "DrawBrushModelEx opaque test"},
+    {0x15381c, "83 7C 24 78 02", "DrawBrushModelEx translucent test"},
+    {0x15383d, "E8 0E 33 FA FF", "DrawBrushModelEx calls R_DrawBrushModel"},
+    {0xf6b50, "48 89 6C 24 20 57 41 54 41 57 48 83 EC 40", "R_DrawBrushModel"},
     // DrawOpaqueBrushModel reads model->brush.firstmodelsurface
-    {0xf1f9e, "48 63 43 68", "firstmodelsurface"},
+    {0xf2be5, "48 63 43 68", "firstmodelsurface"},
     // GetBlend: movss xmm0,[r_blend]; ret. GetColorModulation: three floats out
-    {0x1526a0, "F3 0F 10 05 88 93 6C 00 C3", "GetBlend"},
-    {0x152710, "F3 0F 10 05 F0 2B 38 00 F3 0F 11 02", "GetColorModulation"},
+    {0x153920, "F3 0F 10 05 88 C0 6C 00 C3", "GetBlend"},
+    {0x153990, "F3 0F 10 05 70 59 38 00 F3 0F 11 02", "GetColorModulation"},
 };
 
 using DrawBrushModelFn = void (*)(void *self, void *entity, const uint8_t *model, const float *origin,
@@ -644,27 +644,27 @@ void installBrushDraws(void *renderView) {
 
 // ---- client.dll ----
 
-constexpr uintptr_t kLeafSystemVtable = 0x6c4708, kBuildRenderablesList = 0x210800, kClientEnginePointer = 0x952418;
+constexpr uintptr_t kLeafSystemVtable = 0x6c6ae8, kBuildRenderablesList = 0x211180, kClientEnginePointer = 0x954618;
 constexpr unsigned kSlotBuildRenderablesList = 15; // CClientLeafSystem
 constexpr Expected kBuildRenderablesCode[] = {
-    {0x210800, "48 8B C4 48 83 EC 58 48 89 70 20 48 8B F2 48 89", "BuildRenderablesList"},
+    {0x211180, "48 8B C4 48 83 EC 58 48 89 70 20 48 8B F2 48 89", "BuildRenderablesList"},
     // movsxd r14,[rax+4] (m_pWorldListInfo->m_LeafCount)
-    {0x21086a, "4C 63 70 04", "leaf count"},
-    {0x21089b, "E8 F0 02 00 00", "BuildRenderablesList calls CollateRenderablesInLeaf"},
+    {0x2111ea, "4C 63 70 04", "leaf count"},
+    {0x21121b, "E8 F0 02 00 00", "BuildRenderablesList calls CollateRenderablesInLeaf"},
     // test byte [rsi+0x34],2
-    {0x2108ab, "F6 46 34 02", "translucent objects flag"},
-    {0x210b90, "40 55 41 54 41 55 41 56 41 57 48 81 EC 90 00 00 00", "CollateRenderablesInLeaf"},
-    {0x210d8c, "F6 45 34 02", "translucent objects flag (leaf)"},
+    {0x21122b, "F6 46 34 02", "translucent objects flag"},
+    {0x211510, "40 55 41 54 41 55 41 56 41 57 48 81 EC 90 00 00 00", "CollateRenderablesInLeaf"},
+    {0x21170c, "F6 45 34 02", "translucent objects flag (leaf)"},
     // mov rax,[rcx]; call [rax+0x1d0]; test al,al; je next
-    {0x210e09, "48 8B 01 FF 90 D0 01 00 00 84 C0 0F 84", "DoesBoxTouchAreaFrustum call"},
+    {0x211789, "48 8B 01 FF 90 D0 01 00 00 84 C0 0F 84", "DoesBoxTouchAreaFrustum call"},
     // mov rcx,[engine]
-    {0x210e1c, "48 8B 0D F5 15 74 00", "engine pointer"},
+    {0x21179c, "48 8B 0D 75 2E 74 00", "engine pointer"},
     // mov rax,[rcx]; call [rax+0x108]; test al,al; jne next
-    {0x210e2d, "48 8B 01 FF 90 08 01 00 00 84 C0 0F 85", "CullBox call"},
+    {0x2117ad, "48 8B 01 FF 90 08 01 00 00 84 C0 0F 85", "CullBox call"},
     // mov rax,[rcx]; call [rax+0x228]; test al,al; jne next
-    {0x210e55, "48 8B 01 FF 90 28 02 00 00 84 C0 0F 85", "IsOccluded call"},
-    // movsxd rax,[rdx+0x380010] (the group's count)
-    {0x210f00, "48 63 82 10 00 38 00", "render list counts"},
+    {0x2117d5, "48 8B 01 FF 90 28 02 00 00 84 C0 0F 85", "IsOccluded call"},
+    // movsxd rax,[rdx+0x381750] (the group's count)
+    {0x211880, "48 63 82 10 00 38 00", "render list counts"},
 };
 
 // Main thread, once client.dll is there.

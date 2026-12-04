@@ -36,12 +36,12 @@
 namespace proxy::engine_shadows {
 namespace {
 
-constexpr uintptr_t kShadowMgrVtable = 0x3cd330;
+constexpr uintptr_t kShadowMgrVtable = 0x3d0800;
 // IShadowMgr slots (SDK 2013 order up to here; verified by disassembly).
 constexpr unsigned kSlotProjectShadow = 3, kSlotGetInfo = 5, kSlotAddShadowToBrushModel = 7,
                    kSlotAddShadowToModel = 10, kSlotSetFalloffBias = 15, kSlotCreateShadowEx = 19;
-constexpr uintptr_t kProjectShadow = 0x14cbb0, kGetInfo = 0x14b760, kAddShadowToBrushModel = 0x146540,
-                    kAddShadowToModel = 0x1466e0, kSetFalloffBias = 0x14f6d0, kCreateShadowEx = 0x149a30;
+constexpr uintptr_t kProjectShadow = 0x14de40, kGetInfo = 0x14c9e0, kAddShadowToBrushModel = 0x147a00,
+                    kAddShadowToModel = 0x147ba0, kSetFalloffBias = 0x150960, kCreateShadowEx = 0x14acc0;
 
 // Shadow_t: 0x160 bytes, ShadowInfo_t first (m_FalloffBias at 0x5c), m_Flags
 // (unsigned short) at 0x88 with SHADOW_FLASHLIGHT = 2, SHADOW_DISABLED = 4.
@@ -57,26 +57,26 @@ struct Expected {
 };
 constexpr Expected kExpected[] = {
     // GetInfo: movzx eax,dx; imul rax,rax,0x160; add rax,[rcx+0x10]; ret
-    {0x14b760, "0F B7 C2 48 69 C0 60 01 00 00 48 03 41 10 C3", "GetInfo"},
+    {0x14c9e0, "0F B7 C2 48 69 C0 60 01 00 00 48 03 41 10 C3", "GetInfo"},
     // SetFalloffBias: ...; mov [rdx+rax+0x5c],r8b; ret
-    {0x14f6d0, "0F B7 C2 48 69 D0 60 01 00 00 48 8B 41 10 44 88 44 02 5C C3", "SetFalloffBias"},
+    {0x150960, "0F B7 C2 48 69 D0 60 01 00 00 48 8B 41 10 44 88 44 02 5C C3", "SetFalloffBias"},
     // ProjectShadow: mov rax,rsp; sub rsp,0xa8 (so the 7th argument,
     // nLeafCount, is [rsp+0xe0] inside and [rsp+0x38] on entry)
-    {0x14cbb0, "48 8B C4 48 81 EC A8 00 00 00", "ProjectShadow frame"},
+    {0x14de40, "48 8B C4 48 81 EC A8 00 00 00", "ProjectShadow frame"},
     // imul rdi,r14,0x160; add rdi,[rbp+0x10]; test byte [rdi+0x88],4; jne end
-    {0x14cc3e, "49 69 FE 60 01 00 00 48 03 7D 10 F6 87 88 00 00 00 04 0F 85", "ProjectShadow flags"},
+    {0x14dece, "49 69 FE 60 01 00 00 48 03 7D 10 F6 87 88 00 00 00 04 0F 85", "ProjectShadow flags"},
     // cmp [rsp+0xe0],ebx (0); je end: no leaves, nothing projected
-    {0x14ce6f, "39 9C 24 E0 00 00 00 0F 84", "ProjectShadow leaf count"},
+    {0x14e0ff, "39 9C 24 E0 00 00 00 0F 84", "ProjectShadow leaf count"},
     // CreateShadowEx: mov eax,[rsp+0x80] (5th argument: creation flags)
-    {0x149bb1, "8B 84 24 80 00 00 00", "CreateShadowEx flags argument"},
+    {0x14ae41, "8B 84 24 80 00 00 00", "CreateShadowEx flags argument"},
     // mov [r14+0x88],ax
-    {0x149be2, "66 41 89 86 88 00 00 00", "CreateShadowEx flags member"},
+    {0x14ae72, "66 41 89 86 88 00 00 00", "CreateShadowEx flags member"},
     // test al,2; je (not a flashlight)
-    {0x149c0c, "A8 02 0F 84", "CreateShadowEx flashlight flag"},
+    {0x14ae9c, "A8 02 0F 84", "CreateShadowEx flashlight flag"},
     // CreateShadow (slot 0): mov r10,[rcx]; jmp [r10+0x98] (slot 19)
-    {0x149a20, "4C 8B 11 49 FF A2 98 00 00 00", "CreateShadow forwards to CreateShadowEx"},
+    {0x14acb0, "4C 8B 11 49 FF A2 98 00 00 00", "CreateShadow forwards to CreateShadowEx"},
     // AddShadowToBrushModel: movzx r14d,byte [r15+rbx+0x88]; shr r14b,1; and r14b,1
-    {0x1465cb, "45 0F B6 B4 1F 88 00 00 00 41 D0 EE 41 80 E6 01", "AddShadowToBrushModel flashlight flag"},
+    {0x147a8b, "45 0F B6 B4 1F 88 00 00 00 41 D0 EE 41 80 E6 01", "AddShadowToBrushModel flashlight flag"},
 };
 
 uintptr_t g_engine = 0, g_engineSize = 0;

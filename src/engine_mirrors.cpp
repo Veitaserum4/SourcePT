@@ -7,7 +7,7 @@
 #include <cstring>
 
 // client.dll (GMod x64): CViewRender::ViewDrawScene asks
-// IsReflectiveGlassInView (0x1db050) whether a reflective glass entity faces
+// IsReflectiveGlassInView (0x1dbd50) whether a reflective glass entity faces
 // the camera inside the frustum, and if so draws a CReflectiveGlassView (the
 // scene mirrored through the glass's plane, into _rt_WaterReflection) and a
 // CRefractiveGlassView (the scene behind it, into _rt_WaterRefraction), each
@@ -19,10 +19,10 @@
 namespace proxy::engine_mirrors {
 namespace {
 
-constexpr uintptr_t kCall = 0x30db4d;
+constexpr uintptr_t kCall = 0x30ef0d;
 // mov [r12+0x143],al; mov rax,[rcx]; call [rax]; mov rax,[...]
 constexpr uint8_t kOriginal[] = {0x41, 0x88, 0x84, 0x24, 0x43, 0x01, 0x00, 0x00, 0x48,
-                                 0x8B, 0x01, 0xFF, 0x10, 0x48, 0x8B, 0x05, 0x47, 0x36};
+                                 0x8B, 0x01, 0xFF, 0x10, 0x48, 0x8B, 0x05, 0x87, 0x42};
 constexpr size_t kCallOffset = 8; // the call's first byte in kOriginal
 constexpr uint8_t kPatched[5] = {0x0F, 0x1F, 0x44, 0x00, 0x00};
 struct Expected {
@@ -31,9 +31,9 @@ struct Expected {
 };
 constexpr Expected kExpected[] = {
     // lea rax,[CRefractiveGlassView vtable]; mov [r12],rax (the view the call draws)
-    {0x30d9db, "\x48\x8D\x05\x16\x53\x3E\x00\x49\x89\x04\x24"},
+    {0x30ed9b, "\x48\x8D\x05\x0E\x63\x3E\x00\x49\x89\x04\x24"},
     // the reflection's AddViewToScene (kept); new CRefractiveGlassView
-    {0x30d96f, "\x48\x8B\x01\xFF\x10\xB9\x48\x01\x00\x00"},
+    {0x30ed2f, "\x48\x8B\x01\xFF\x10\xB9\x48\x01\x00\x00"},
 };
 
 const char *g_state = "not installed";

@@ -54,10 +54,10 @@ void announce(const char *text) { x86::marker(text); }
 //     16 UpdateFlashlightState(ShadowHandle_t, const FlashlightState_t &),
 //     23 GMOD_StartFlashLight() -> first flashlight to render (0xffff: none;
 //        what r_flashlightrender 0 returns)
-constexpr uintptr_t kClientVtable = 0x3a3078, kLightStyleValue = 0x7f770, kGetLevelName = 0x7ede0;
-constexpr uintptr_t kEffectsVtable = 0x3cd0f8, kGetActiveDLights = 0x143320;
-constexpr uintptr_t kShadowMgrVtable = 0x3cd330, kDestroyShadow = 0x149d40, kUpdateFlashlightState = 0x1506a0,
-                    kStartFlashlight = 0x14b3a0;
+constexpr uintptr_t kClientVtable = 0x3a62e8, kLightStyleValue = 0x7fd00, kGetLevelName = 0x7f370;
+constexpr uintptr_t kEffectsVtable = 0x3d05c8, kGetActiveDLights = 0x1447d0;
+constexpr uintptr_t kShadowMgrVtable = 0x3d0800, kDestroyShadow = 0x14afd0, kUpdateFlashlightState = 0x151930,
+                    kStartFlashlight = 0x14c630;
 constexpr unsigned kSlotStartFlashlight = 23;
 constexpr unsigned kSlotLightStyleValue = 44, kSlotGetLevelName = 51, kSlotGetActiveDLights = 6, kSlotDestroyShadow = 1,
                    kSlotUpdateFlashlightState = 16;
@@ -285,7 +285,7 @@ bool finite3(const float *v) { return std::isfinite(v[0]) && std::isfinite(v[1])
 
 #ifdef PROXY_GAME_GMOD
 // As the engine hands a dlight to models (WorldLightFromDynamicLight, engine
-// 0x1e37a0): colour = byte * 2^exponent / 255, quadratic falloff only,
+// 0x1e52c0): colour = byte * 2^exponent / 255, quadratic falloff only,
 // 1 / (max(minlight, 1) * max(radius, 0.1)^2); a spot when m_OuterAngle > 0.
 // The world (lightmaps: AddSingleDynamicLight, engine/gl_lightmap.cpp) is
 // lit by that falloff less a little, minlight * (radius^2 / d^2 - 1), no more
