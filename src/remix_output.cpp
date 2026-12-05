@@ -2027,6 +2027,7 @@ struct Instance {
 #endif
 };
 std::vector<Instance> g_instances;
+std::atomic<uint64_t> g_skyMoved{0}; // sky-view instances moved into the path-traced skybox (statistics)
 
 // The stencil buffer no longer exists (D3D rasterizes nothing), so stencil
 // use is emulated from the draws' state. Draws that write a value mark a
@@ -8911,8 +8912,34 @@ void onPresent() {
       return id;
     };
     std::unordered_map<uint64_t, bool> seen; // multipass draws: the first pass wins
-    // A path-traced 3D skybox comes from the BSP: the sky view's draws repeat it.
+    // A path-traced 3D skybox comes from the BSP, in world space around the
+    // map. What the engine still draws in its sky view is what the BSP does
+    // not hold (particles, translucent faces, entities: the rest is skipped or
+    // dropped as in the main view) and goes where that skybox stands:
+    // p_world = (p_sky - sky origin) * scale. The view is the engine's sky
+    // view when its camera is the main one's by the same rule.
     const bool skyTraced = bsp::skyTracedReach() > 0;
+    float skyToWorld[3][4] = {}, skyUnit = 1;
+    bool skyMoves = false;
+    {
+      float origin[3], scale = 0;
+      if (skyTraced && sky && sky != &skyFromMain && bsp::skyCamera(origin, scale) && scale > 0) {
+        float distance2 = 0;
+        for (int i = 0; i < 3; ++i) {
+          const float eye = -(main->view[12] * main->view[i * 4] + main->view[13] * main->view[i * 4 + 1] +
+                              main->view[14] * main->view[i * 4 + 2]);
+          const float skyEye = -(sky->view[12] * sky->view[i * 4] + sky->view[13] * sky->view[i * 4 + 1] +
+                                 sky->view[14] * sky->view[i * 4 + 2]);
+          const float d = skyEye - (origin[i] + eye / scale);
+          distance2 += d * d;
+          skyToWorld[i][i] = scale;
+          skyToWorld[i][3] = -origin[i] * scale;
+        }
+        skyMoves = distance2 < 4.0f * 4.0f;
+        skyUnit = scale;
+      }
+    }
+    const bool skyBackdrop = bsp::skyBackdrop();
     for (const auto &inst : g_instances)
       if (inst.stencilRole == kStencilInside && inst.depthTest && roles[inst.view] == Role::ViewModel &&
           g_stencilGroups[inst.stencilGroup].glassSources)
@@ -9024,9 +9051,24 @@ void onPresent() {
         portalBody = true;
         ++g_portalViewStats.mainBodies;
       }
+      const bool skyInWorld = role == Role::Sky && skyMoves && &g_views[inst.view] == sky;
       if ((role == Role::ViewModel && &g_views[inst.view] != viewModel) ||
-          (role == Role::Sky && (&g_views[inst.view] != sky || skyTraced)))
+          (role == Role::Sky && !skyInWorld && (&g_views[inst.view] != sky || skyTraced)))
         continue;
+      if (skyInWorld) {
+        if (inst.bones.empty())
+          premultiply(skyToWorld, inst.transform);
+        else
+          for (auto &bone : inst.bones)
+            premultiply(skyToWorld, bone.matrix);
+        for (float &distance : inst.spriteSoft)
+          distance *= skyUnit;
+        // A sprite there keeps the colour the engine gave it, as one drawn by
+        // the sky camera does (the runtime lights no SKY sprite): the cells
+        // that light sprites are around the camera and do not reach it.
+        inst.spriteFlags &= ~uint32_t(REMIXAPI_SPRITE_LIT_EXT);
+        ++g_skyMoved;
+      }
       if (role == Role::ViewModel && !rasterViewModel) {
         if (inst.bones.empty())
           premultiply(viewModelTransform, inst.transform);
@@ -9117,7 +9159,7 @@ void onPresent() {
         ++g_stats.duplicate;
         continue;
       }
-      if (role == Role::Sky && inst.texture0 && g_skyBrightness != 1.0f)
+      if (role == Role::Sky && !skyInWorld && inst.texture0 && g_skyBrightness != 1.0f)
         inst.material = materialFor(inst.texture0, g_skyBrightness);
       remixapi_InstanceInfoMaterialEXT material = {};
       material.sType = REMIXAPI_STRUCT_TYPE_INSTANCE_INFO_MATERIAL_EXT;
@@ -9169,7 +9211,7 @@ void onPresent() {
       // blend state instead.
       // Particles likewise, whatever their blend mode (see submitParticles).
       const bool isAdditive = (inst.blend.alphaBlendEnabled && inst.blend.dstColorBlendFactor == 1) || inst.rasterOnly;
-      const bool isTracked = !isStatic && !isAdditive && inst.persistent && role != Role::Sky;
+      const bool isTracked = !isStatic && !isAdditive && inst.persistent && (role != Role::Sky || skyInWorld);
       if (isAdditive) {
         identity.instanceId = 0;
         identity.classification = REMIXAPI_INSTANCE_RASTER_ONLY_EXT;
@@ -9200,10 +9242,19 @@ void onPresent() {
         info.categoryFlags |= REMIXAPI_INSTANCE_CATEGORY_BIT_THIRD_PERSON_PLAYER_BODY;
       if (role == Role::ViewModel && rasterViewModel)
         info.categoryFlags |= REMIXAPI_INSTANCE_CATEGORY_BIT_VIEW_MODEL;
-      else if (role == Role::Sky)
+      else if (role == Role::Sky && !skyInWorld)
         info.categoryFlags |= REMIXAPI_INSTANCE_CATEGORY_BIT_SKY;
       std::memcpy(info.transform.matrix, inst.transform, sizeof(info.transform.matrix));
       info.doubleSided = !inst.singleSided;
+      // Backdrop like the skybox it is in (seen through the map's sky faces);
+      // an overlay is no surface of the scene.
+      remixapi_InstanceInfoBackdropEXT backdrop = {};
+      if (skyInWorld && skyBackdrop && !isAdditive) {
+        backdrop.sType = REMIXAPI_STRUCT_TYPE_INSTANCE_INFO_BACKDROP_EXT;
+        backdrop.pNext = info.pNext;
+        backdrop.role = REMIXAPI_INSTANCE_BACKDROP_GEOMETRY_EXT;
+        info.pNext = &backdrop;
+      }
       remixapi_InstanceInfoCameraCullingEXT cameraCulling = {};
       if (inst.cameraCullBack) {
         cameraCulling.sType = REMIXAPI_STRUCT_TYPE_INSTANCE_INFO_CAMERA_CULLING_EXT;
@@ -11565,8 +11616,8 @@ void dumpStatistics(FILE *out) {
       modsDiagnostic(diagnostic, sizeof(diagnostic));
     fprintf(out, "   USD mods: configure %d; %s\n", int(g_modsResult), diagnostic);
   }
-  fprintf(out, "   frames with a sky view %.2f (skybox view had the most draws %.2f); main camera from the engine's world view %.2f\n%s",
-          g_stats.skyFrames.exchange(0) / f, g_stats.skyViewDemoted.exchange(0) / f,
+  fprintf(out, "   frames with a sky view %.2f (skybox view had the most draws %.2f; moved into the path-traced skybox: %.1f instances per frame); main camera from the engine's world view %.2f\n%s",
+          g_stats.skyFrames.exchange(0) / f, g_stats.skyViewDemoted.exchange(0) / f, g_skyMoved.exchange(0) / f,
           g_stats.worldViewCameras.exchange(0) / f, g_viewSummary.c_str());
   fprintf(out, "   player body (l4d2-rtx shadow mesh) %.1f\n", g_stats.playerBody.exchange(0) / f);
   fprintf(out, "   rtx.conf texture categories: %zu hashes; ignored/hidden draws %.1f\n", categories::size(),

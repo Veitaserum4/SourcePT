@@ -1111,6 +1111,9 @@ struct World {
   uint32_t faces = 0, displacements = 0, skyFaces = 0, skippedTranslucent = 0, skippedIgnored = 0, keptIgnored = 0, triangles = 0;
   uint32_t propModelsFailed = 0, propParts = 0, skyProps = 0;
   uint32_t skyPropsByLeaf = 0; // of skyProps: told by their leaves (origin in solid)
+  // The 3D skybox's props where the engine draws them (in the skybox, at its
+  // scale), while the skybox is path traced: those draws repeat the props.
+  std::vector<std::array<float, 12>> skyPropRows;
   std::vector<std::string> failedModels;
   std::vector<Light> lights;
   std::vector<std::array<float, 3>> reflectionSeeds;
@@ -2987,6 +2990,7 @@ template <typename InSky> void loadProps(const Bsp &bsp, const InSky &inSky) {
       ++g_world.skyProps;
       if (!g_world.skyTraced)
         continue;
+      std::memcpy(g_world.skyPropRows.emplace_back().data(), prop.transform, sizeof(prop.transform));
       float moved[3];
       skyToWorld(origin, moved);
       for (int r = 0; r < 3; ++r) {
@@ -5394,6 +5398,8 @@ void publishBakeScene(const std::vector<remixapi_LightHandle> &lights,
 
 float skyTracedReach() { return g_active && g_world.skyTraced ? g_world.skyReach : 0; }
 
+bool skyBackdrop() { return g_active && g_world.skyTraced && g_world.backdrop; }
+
 bool skyCamera(float origin[3], float &scale) {
   if (!g_active || !g_world.skyCamera || !g_world.skyFaces)
     return false;
@@ -6380,6 +6386,18 @@ bool isStaticProp(const float *modelRows, const float eye[3]) {
     lastVersion = g_world.submitVersion;
     return lastResult = result;
   };
+  // The engine's own draw of a prop of the path-traced skybox, which has it
+  // already (or left it out: a stand-in of the map).
+  if (skyView && g_world.skyTraced) {
+    for (const auto &rows : g_world.skyPropRows) {
+      bool same = true;
+      for (int k = 0; k < 12 && same; ++k)
+        same = std::fabs(rows[k] - modelRows[k]) < (k % 4 == 3 ? .1f : 2e-3f);
+      if (same)
+        return remember(true);
+    }
+    return remember(false);
+  }
   const float origin[3] = {modelRows[3], modelRows[7], modelRows[11]};
   // The origin's cell, and its neighbors only within the match tolerance of
   // a cell boundary.
