@@ -2028,6 +2028,7 @@ struct Instance {
 };
 std::vector<Instance> g_instances;
 std::atomic<uint64_t> g_skyMoved{0}; // sky-view instances moved into the path-traced skybox (statistics)
+std::atomic<uint64_t> g_skyLit{0};   // unlit draws of that view lit as surfaces (statistics)
 
 // The stencil buffer no longer exists (D3D rasterizes nothing), so stencil
 // use is emulated from the draws' state. Draws that write a value mark a
@@ -7048,8 +7049,11 @@ void onDraw(const Draw &d) {
   if (!skinnedDraw && !d.blend && bsp::isStaticProp(d.vsConstants + kRegModel * 4, eye)) {
 #else
   // (Not the parts the BSP world leaves to these draws: bsp::leftToEngine.)
-  if (!d.blend && !(bound.known && bsp::leftToEngine(engine_materials::currentName())) &&
-      bsp::isStaticProp(d.vsConstants + kRegModel * 4, eye)) {
+  // (In the view of a path-traced skybox, which holds its props whole, the
+  // blended ones too: tree cards.)
+  if ((!d.blend || bsp::tracedSkyboxView(eye)) &&
+      !(bound.known && bsp::leftToEngine(engine_materials::currentName())) &&
+      bsp::isStaticProp(d.vsConstants + kRegModel * 4, eye, d.blend)) {
 #endif
     // Their ambient cubes still feed the sky light estimate (onPresent).
     if (findElement(d.elements, D3DDECLUSAGE_BLENDINDICES, 0) && !d.fixedFunction) // (no ambient cube there)
@@ -7203,6 +7207,15 @@ void onDraw(const Draw &d) {
       shading.base = engine_materials::current().base;
       ++g_stats.luaLitDraws;
     }
+  }
+  // Scenery of a path-traced 3D skybox the engine still draws (tree cards,
+  // far buildings: UnlitGeneric, a skybox being drawn without lighting) is
+  // lit as the surfaces of the skybox it joins (onPresent), by its sun and
+  // sky. Emitted, it glowed white at night.
+  if (shading.mode == engine_materials::Shading::Unlit && bsp::tracedSkyboxView(eye)) {
+    shading = {};
+    shading.base = engine_materials::current().base;
+    ++g_skyLit;
   }
   // Detail sprites (the map's grass, bushes, ...): UnlitGeneric only because
   // the engine lights them itself, with the lighting the map compiler baked at
@@ -11616,8 +11629,8 @@ void dumpStatistics(FILE *out) {
       modsDiagnostic(diagnostic, sizeof(diagnostic));
     fprintf(out, "   USD mods: configure %d; %s\n", int(g_modsResult), diagnostic);
   }
-  fprintf(out, "   frames with a sky view %.2f (skybox view had the most draws %.2f; moved into the path-traced skybox: %.1f instances per frame); main camera from the engine's world view %.2f\n%s",
-          g_stats.skyFrames.exchange(0) / f, g_stats.skyViewDemoted.exchange(0) / f, g_skyMoved.exchange(0) / f,
+  fprintf(out, "   frames with a sky view %.2f (skybox view had the most draws %.2f; moved into the path-traced skybox: %.1f instances per frame, unlit draws lit there %.1f); main camera from the engine's world view %.2f\n%s",
+          g_stats.skyFrames.exchange(0) / f, g_stats.skyViewDemoted.exchange(0) / f, g_skyMoved.exchange(0) / f, g_skyLit.exchange(0) / f,
           g_stats.worldViewCameras.exchange(0) / f, g_viewSummary.c_str());
   fprintf(out, "   player body (l4d2-rtx shadow mesh) %.1f\n", g_stats.playerBody.exchange(0) / f);
   fprintf(out, "   rtx.conf texture categories: %zu hashes; ignored/hidden draws %.1f\n", categories::size(),

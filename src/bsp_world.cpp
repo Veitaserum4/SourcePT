@@ -803,6 +803,11 @@ struct PropPart {
   // CullStatistics::propAlong / propAgainst.)
   remixapi_MeshHandle mesh = nullptr;
   int material = -1;
+  // In a prop of the path-traced 3D skybox: the material lit by the path
+  // tracer (litMaterial). Skybox scenery is UnlitGeneric (tree cards, far
+  // buildings), a skybox being drawn without lighting: emitted, it glowed
+  // white at night.
+  mutable int skyMaterial = -1;
   uint64_t replacementHash = 0;
   std::vector<remixapi_HardcodedVertex> loadVertices; // temporary, released after sky placement clipping
   std::vector<float> positions; // model space, for occluders()
@@ -1113,7 +1118,13 @@ struct World {
   uint32_t skyPropsByLeaf = 0; // of skyProps: told by their leaves (origin in solid)
   // The 3D skybox's props where the engine draws them (in the skybox, at its
   // scale), while the skybox is path traced: those draws repeat the props.
-  std::vector<std::array<float, 12>> skyPropRows;
+  // whole: the model has no part left to the engine (a palm's translucent
+  // fronds are: those draws stay).
+  struct SkyPropRows {
+    std::array<float, 12> rows;
+    bool whole;
+  };
+  std::vector<SkyPropRows> skyPropRows;
   std::vector<std::string> failedModels;
   std::vector<Light> lights;
   std::vector<std::array<float, 3>> reflectionSeeds;
@@ -2990,7 +3001,11 @@ template <typename InSky> void loadProps(const Bsp &bsp, const InSky &inSky) {
       ++g_world.skyProps;
       if (!g_world.skyTraced)
         continue;
-      std::memcpy(g_world.skyPropRows.emplace_back().data(), prop.transform, sizeof(prop.transform));
+      {
+        auto &placed = g_world.skyPropRows.emplace_back();
+        std::memcpy(placed.rows.data(), prop.transform, sizeof(prop.transform));
+        placed.whole = !it->second.engineParts;
+      }
       float moved[3];
       skyToWorld(origin, moved);
       for (int r = 0; r < 3; ++r) {
@@ -3012,6 +3027,8 @@ template <typename InSky> void loadProps(const Bsp &bsp, const InSky &inSky) {
       noteSkyReach(moved);
       ++g_world.skyTracedProps;
       prop.skyTraced = true;
+      for (const auto &part : prop.model->parts)
+        part.skyMaterial = litMaterial(part.material);
     } else prop.model = &it->second;
     prop.id = XXH3_64bits_withSeed(&p, sizeof(p), 0x70726f70ull) | 1;
     g_world.propCells[propCell(origin)].push_back(uint32_t(g_world.props.size()));
@@ -4162,6 +4179,9 @@ bool build(const Bsp &bsp) {
   std::unordered_map<const Geometry *, Geometry *> behindOf;
   std::function<Geometry &(const float *, bool, int, bool, int)> groupFor =
       [&](const float *centroid, bool sky, int materialIndex, bool skybox, int role) -> Geometry & {
+    // (The skybox's unlit faces are lit by the path tracer, as its props: PropPart::skyMaterial.)
+    if (skybox)
+      materialIndex = litMaterial(materialIndex);
     const auto &m = g_world.materials[materialIndex];
     std::array<int32_t, 6> key = {int32_t(std::floor(centroid[0] / kCell)), int32_t(std::floor(centroid[1] / kCell)),
                                   int32_t(std::floor(centroid[2] / kCell)),
@@ -5493,7 +5513,7 @@ void chainCulling(remixapi_InstanceInfo &info, remixapi_InstanceInfoCameraCullin
 // A prop's part as an instance, handed to emit(info, material), which may
 // chain more in front of info.pNext before drawing it.
 template <typename Emit> void describePropPart(const Prop &prop, const PropPart &part, Emit &&emit) {
-  const auto &m = g_world.materials[part.material];
+  const auto &m = g_world.materials[prop.skyTraced && part.skyMaterial >= 0 ? part.skyMaterial : part.material];
   remixapi_InstanceInfoMaterialEXT material = {};
   material.sType = REMIXAPI_STRUCT_TYPE_INSTANCE_INFO_MATERIAL_EXT;
   material.material = m.ref.handle;
@@ -6358,7 +6378,7 @@ bool takeBrushEntity(const void *entity, int firstFace, int numFaces, const floa
 
 void brushViewBegan() { g_brushGeneration.fetch_add(1, std::memory_order_relaxed); }
 
-bool isStaticProp(const float *modelRows, const float eye[3]) {
+bool isStaticProp(const float *modelRows, const float eye[3], bool blended) {
   if (!g_active || g_world.props.empty())
     return false;
   // A view from inside the 3D skybox (its camera's area): the engine draws
@@ -6371,6 +6391,19 @@ bool isStaticProp(const float *modelRows, const float eye[3]) {
     lastSkyView = g_world.skyArea >= 0 && areaAt(eye) == g_world.skyArea;
   }
   const bool skyView = lastSkyView;
+  // The engine's own draw of a prop of the path-traced skybox, which has it
+  // already (or left it out: a stand-in of the map). Not a blended draw of a
+  // model with parts left to the engine: that is one of them.
+  if (skyView && g_world.skyTraced) {
+    for (const auto &placed : g_world.skyPropRows) {
+      bool same = true;
+      for (int k = 0; k < 12 && same; ++k)
+        same = std::fabs(placed.rows[k] - modelRows[k]) < (k % 4 == 3 ? .1f : 2e-3f);
+      if (same)
+        return !blended || placed.whole;
+    }
+    return false;
+  }
   // A model is drawn as several consecutive draws with the same placement:
   // the last answer stands while placement, view and the props' skybox flags
   // are unchanged.
@@ -6386,18 +6419,6 @@ bool isStaticProp(const float *modelRows, const float eye[3]) {
     lastVersion = g_world.submitVersion;
     return lastResult = result;
   };
-  // The engine's own draw of a prop of the path-traced skybox, which has it
-  // already (or left it out: a stand-in of the map).
-  if (skyView && g_world.skyTraced) {
-    for (const auto &rows : g_world.skyPropRows) {
-      bool same = true;
-      for (int k = 0; k < 12 && same; ++k)
-        same = std::fabs(rows[k] - modelRows[k]) < (k % 4 == 3 ? .1f : 2e-3f);
-      if (same)
-        return remember(true);
-    }
-    return remember(false);
-  }
   const float origin[3] = {modelRows[3], modelRows[7], modelRows[11]};
   // The origin's cell, and its neighbors only within the match tolerance of
   // a cell boundary.
@@ -6450,6 +6471,8 @@ static bool skyView(const float eye[3]) {
   }
   return last;
 }
+
+bool tracedSkyboxView(const float eye[3]) { return g_active && g_world.skyTraced && skyView(eye); }
 
 bool providesDetailSprites(const float eye[3]) {
   // The sky view's sprites are the 3D skybox's, which loadDetail leaves out.

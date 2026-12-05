@@ -125,7 +125,9 @@ void publishBakeScene(const std::vector<remixapi_LightHandle> &lights,
 // one of the map's static props, which the BSP world draws itself. eye: the
 // view's camera; props the engine draws from inside the 3D skybox are left
 // to it from then on.
-bool isStaticProp(const float *modelRows, const float eye[3]);
+// blended: the draw is (in the view of a path-traced skybox such a draw is
+// the BSP world's only when the model has no part left to the engine).
+bool isStaticProp(const float *modelRows, const float eye[3], bool blended = false);
 
 // Whether a triangle (model-space corners) lies on corners of the func_lod
 // brushes the BSP world bakes: the engine's draw of one, which goes.
@@ -193,6 +195,9 @@ float skyTracedReach();
 // faces only: remixapi_InstanceInfoBackdropEXT), as what else is drawn in it
 // has to be.
 bool skyBackdrop();
+// Whether a view's camera stands in the 3D skybox while that is path traced:
+// what the engine draws there goes into the traced skybox.
+bool tracedSkyboxView(const float eye[3]);
 
 // The BSP material using a texture (for statistics), or empty.
 std::string materialName(uint64_t textureHash);
