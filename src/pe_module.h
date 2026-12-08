@@ -18,6 +18,7 @@ struct Module {
   uintptr_t base = 0, size = 0;
   uintptr_t codeBegin = 0, codeEnd = 0; // RVAs of the first executable section
   bool open(const char *module);
+  bool open(HMODULE module); // `name` stays as it was
   bool has(uintptr_t rva, size_t n) const { return base && rva <= size && n <= size - rva; }
   template <typename T> T *at(uintptr_t rva) const { return reinterpret_cast<T *>(base + rva); }
   bool holds(const void *p) const {
@@ -41,6 +42,9 @@ struct Pattern {
   bool find(const Module &module);
 };
 
+// The first match of `bytes` (as Pattern::bytes) at an RVA in [from, end),
+// both clamped to the module's code; 0 when there is none.
+uintptr_t findNext(const Module &module, uintptr_t from, uintptr_t end, const char *bytes);
 // Whether `bytes` (as Pattern::bytes) are at module+rva.
 bool bytesAt(const Module &module, uintptr_t rva, const char *bytes);
 // The vtable of the class with the MSVC RTTI type name `typeName`

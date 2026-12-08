@@ -498,6 +498,22 @@ std::vector<uint64_t> textureHashes(const std::string &name, uint32_t frame = 0)
   return hashes;
 }
 
+// rtx.conf's categories of a material's base texture, by its hashes
+// (candidates). Half-Life 2 RTX's rtx.conf lists the textures' XXH64 hashes
+// (remix_output's meshKeyTextureHash): those are looked up as well.
+uint32_t textureCategories(const std::string &baseTexture, const std::vector<uint64_t> &candidates) {
+  uint32_t found = 0;
+  for (uint64_t h : candidates)
+    found |= categories::lookup(h);
+#if defined(PROXY_GAME_HL2RTX)
+  if (!baseTexture.empty())
+    for (const bool engine : {false, true})
+      for (uint64_t h : textureHashes(vtfPath(baseTexture), engine, true))
+        found |= categories::lookup(h);
+#endif
+  return found;
+}
+
 // Source water has no stable base texture. Generated packs key it by its
 // normal map; older fixed-function packs used dev/dev_monitor for every body.
 // Preserve both identities without tying SDK resource IDs to replacement IDs.
@@ -803,6 +819,11 @@ struct PropPart {
   // CullStatistics::propAlong / propAgainst.)
   remixapi_MeshHandle mesh = nullptr;
   int material = -1;
+  // In a prop of the path-traced 3D skybox: the material lit by the path
+  // tracer (litMaterial). Skybox scenery is UnlitGeneric (tree cards, far
+  // buildings), a skybox being drawn without lighting: emitted, it glowed
+  // white at night.
+  mutable int skyMaterial = -1;
   uint64_t replacementHash = 0;
   std::vector<remixapi_HardcodedVertex> loadVertices; // temporary, released after sky placement clipping
   std::vector<float> positions; // model space, for occluders()
@@ -1111,6 +1132,15 @@ struct World {
   uint32_t faces = 0, displacements = 0, skyFaces = 0, skippedTranslucent = 0, skippedIgnored = 0, keptIgnored = 0, triangles = 0;
   uint32_t propModelsFailed = 0, propParts = 0, skyProps = 0;
   uint32_t skyPropsByLeaf = 0; // of skyProps: told by their leaves (origin in solid)
+  // The 3D skybox's props where the engine draws them (in the skybox, at its
+  // scale), while the skybox is path traced: those draws repeat the props.
+  // whole: the model has no part left to the engine (a palm's translucent
+  // fronds are: those draws stay).
+  struct SkyPropRows {
+    std::array<float, 12> rows;
+    bool whole;
+  };
+  std::vector<SkyPropRows> skyPropRows;
   std::vector<std::string> failedModels;
   std::vector<Light> lights;
   std::vector<std::array<float, 3>> reflectionSeeds;
@@ -1568,7 +1598,20 @@ bool loadPropModel(const std::string &path, int skin, PropModel &out, bool lit =
       // Without a texture hash (format the proxy does not upload) the part
       // still draws, with the default material.
       const auto &candidates = g_world.materials[material].candidates;
+#if defined(PROXY_GAME_HL2RTX)
+      // Half-Life 2 RTX's mesh keys hold the texture's XXH64 hash
+      // (remix_output's meshKeyTextureHash), read once a material.
+      static std::unordered_map<uint64_t, uint64_t> legacyKeys;
+      uint64_t textureHash = 0;
+      if (!candidates.empty()) {
+        auto [it, added] = legacyKeys.try_emplace(candidates[0], 0);
+        if (added)
+          it->second = textureReplacementHash(g_world.materials[material].baseTexture, candidates[0]);
+        textureHash = it->second ? it->second : candidates[0];
+      }
+#else
       const uint64_t textureHash = candidates.empty() ? 0 : candidates[0];
+#endif
       const size_t vtxMesh = vtxMeshOffset + size_t(m) * 9;
       const int32_t numGroups = i32(vtx, vtxMesh);
       const size_t groupOffset = vtxMesh + i32(vtx, vtxMesh + 4);
@@ -2451,8 +2494,7 @@ int materialByName(const std::string &name, bool brush) {
         m.resolved = m.owned = true;
     }
   }
-  for (uint64_t h : m.candidates)
-    m.categories |= categories::lookup(h);
+  m.categories |= textureCategories(m.baseTexture, m.candidates);
   if (m.categories & (REMIXAPI_INSTANCE_CATEGORY_BIT_IGNORE | REMIXAPI_INSTANCE_CATEGORY_BIT_HIDDEN)) {
     if (!brush) {
       ++g_world.skippedIgnored;
@@ -2529,8 +2571,7 @@ SecondLayer secondLayer(int base, bool use) {
   m.name = name + " ($basetexture2 " + lower(kv.values["$basetexture2"]) + ")";
   m.baseTexture = lower(kv.values["$basetexture2"]);
   m.candidates = textureHashes(m.baseTexture);
-  for (uint64_t h : m.candidates)
-    m.categories |= categories::lookup(h);
+  m.categories |= textureCategories(m.baseTexture, m.candidates);
   m.categories &= ~uint32_t(REMIXAPI_INSTANCE_CATEGORY_BIT_IGNORE | REMIXAPI_INSTANCE_CATEGORY_BIT_HIDDEN);
   m.noCull = g_world.materials[base].noCull;
   m.pointSample = g_world.materials[base].pointSample || texturePointSample(kv.values["$basetexture2"]);
@@ -2987,6 +3028,11 @@ template <typename InSky> void loadProps(const Bsp &bsp, const InSky &inSky) {
       ++g_world.skyProps;
       if (!g_world.skyTraced)
         continue;
+      {
+        auto &placed = g_world.skyPropRows.emplace_back();
+        std::memcpy(placed.rows.data(), prop.transform, sizeof(prop.transform));
+        placed.whole = !it->second.engineParts;
+      }
       float moved[3];
       skyToWorld(origin, moved);
       for (int r = 0; r < 3; ++r) {
@@ -3008,6 +3054,8 @@ template <typename InSky> void loadProps(const Bsp &bsp, const InSky &inSky) {
       noteSkyReach(moved);
       ++g_world.skyTracedProps;
       prop.skyTraced = true;
+      for (const auto &part : prop.model->parts)
+        part.skyMaterial = litMaterial(part.material);
     } else prop.model = &it->second;
     prop.id = XXH3_64bits_withSeed(&p, sizeof(p), 0x70726f70ull) | 1;
     g_world.propCells[propCell(origin)].push_back(uint32_t(g_world.props.size()));
@@ -3118,8 +3166,7 @@ int detailSpriteMaterial() {
   m.noCull = true;
   m.pointSample = std::atoi(kv.values["$pointsample"].c_str()) != 0 || texturePointSample(m.baseTexture);
   m.shading.base = m.baseTexture;
-  for (uint64_t h : m.candidates)
-    m.categories |= categories::lookup(h);
+  m.categories |= textureCategories(m.baseTexture, m.candidates);
   if (m.categories & (REMIXAPI_INSTANCE_CATEGORY_BIT_IGNORE | REMIXAPI_INSTANCE_CATEGORY_BIT_HIDDEN))
     return -1;
   const int slot = int(g_world.materials.size());
@@ -3583,8 +3630,7 @@ int overlayMaterial(const std::string &name, bool &modulate) {
                   texturePointSample(kv.values["$basetexture"]);
   m.baseTexture = lower(kv.values["$basetexture"]);
   m.candidates = textureHashes(m.baseTexture);
-  for (uint64_t h : m.candidates)
-    m.categories |= categories::lookup(h);
+  m.categories |= textureCategories(m.baseTexture, m.candidates);
   if (m.categories & (REMIXAPI_INSTANCE_CATEGORY_BIT_IGNORE | REMIXAPI_INSTANCE_CATEGORY_BIT_HIDDEN))
     return slot;
   modulate = m.modulate;
@@ -4158,6 +4204,9 @@ bool build(const Bsp &bsp) {
   std::unordered_map<const Geometry *, Geometry *> behindOf;
   std::function<Geometry &(const float *, bool, int, bool, int)> groupFor =
       [&](const float *centroid, bool sky, int materialIndex, bool skybox, int role) -> Geometry & {
+    // (The skybox's unlit faces are lit by the path tracer, as its props: PropPart::skyMaterial.)
+    if (skybox)
+      materialIndex = litMaterial(materialIndex);
     const auto &m = g_world.materials[materialIndex];
     std::array<int32_t, 6> key = {int32_t(std::floor(centroid[0] / kCell)), int32_t(std::floor(centroid[1] / kCell)),
                                   int32_t(std::floor(centroid[2] / kCell)),
@@ -5394,6 +5443,8 @@ void publishBakeScene(const std::vector<remixapi_LightHandle> &lights,
 
 float skyTracedReach() { return g_active && g_world.skyTraced ? g_world.skyReach : 0; }
 
+bool skyBackdrop() { return g_active && g_world.skyTraced && g_world.backdrop; }
+
 bool skyCamera(float origin[3], float &scale) {
   if (!g_active || !g_world.skyCamera || !g_world.skyFaces)
     return false;
@@ -5487,7 +5538,7 @@ void chainCulling(remixapi_InstanceInfo &info, remixapi_InstanceInfoCameraCullin
 // A prop's part as an instance, handed to emit(info, material), which may
 // chain more in front of info.pNext before drawing it.
 template <typename Emit> void describePropPart(const Prop &prop, const PropPart &part, Emit &&emit) {
-  const auto &m = g_world.materials[part.material];
+  const auto &m = g_world.materials[prop.skyTraced && part.skyMaterial >= 0 ? part.skyMaterial : part.material];
   remixapi_InstanceInfoMaterialEXT material = {};
   material.sType = REMIXAPI_STRUCT_TYPE_INSTANCE_INFO_MATERIAL_EXT;
   material.material = m.ref.handle;
@@ -6352,7 +6403,7 @@ bool takeBrushEntity(const void *entity, int firstFace, int numFaces, const floa
 
 void brushViewBegan() { g_brushGeneration.fetch_add(1, std::memory_order_relaxed); }
 
-bool isStaticProp(const float *modelRows, const float eye[3]) {
+bool isStaticProp(const float *modelRows, const float eye[3], bool blended) {
   if (!g_active || g_world.props.empty())
     return false;
   // A view from inside the 3D skybox (its camera's area): the engine draws
@@ -6365,6 +6416,19 @@ bool isStaticProp(const float *modelRows, const float eye[3]) {
     lastSkyView = g_world.skyArea >= 0 && areaAt(eye) == g_world.skyArea;
   }
   const bool skyView = lastSkyView;
+  // The engine's own draw of a prop of the path-traced skybox, which has it
+  // already (or left it out: a stand-in of the map). Not a blended draw of a
+  // model with parts left to the engine: that is one of them.
+  if (skyView && g_world.skyTraced) {
+    for (const auto &placed : g_world.skyPropRows) {
+      bool same = true;
+      for (int k = 0; k < 12 && same; ++k)
+        same = std::fabs(placed.rows[k] - modelRows[k]) < (k % 4 == 3 ? .1f : 2e-3f);
+      if (same)
+        return !blended || placed.whole;
+    }
+    return false;
+  }
   // A model is drawn as several consecutive draws with the same placement:
   // the last answer stands while placement, view and the props' skybox flags
   // are unchanged.
@@ -6432,6 +6496,8 @@ static bool skyView(const float eye[3]) {
   }
   return last;
 }
+
+bool tracedSkyboxView(const float eye[3]) { return g_active && g_world.skyTraced && skyView(eye); }
 
 bool providesDetailSprites(const float eye[3]) {
   // The sky view's sprites are the 3D skybox's, which loadDetail leaves out.

@@ -99,3 +99,22 @@ In the game's install directory:
 - Copy in `_build/$GAME/shaderapidx9.dll`.
 - Put the OpenRemix runtime (`remix.dll` and its dependencies) in `openremix/`.
 - x86 games: copy in `bridge/_build/i686/remix_bridge.dll`, and put `bridge/_build/x86_64/openremix_bridge_host.exe` in `openremix/`.
+
+## After a Garry's Mod update
+
+The Garry's Mod proxy finds the engine code it hooks in whatever build is running (`src/gmod_build.cpp`): classes by
+their RTTI names, functions by their vtable slots and how they start, places inside functions by their instructions.
+An update that only moves code needs nothing. When an update changes a hooked function, the hooks of that function
+stay off, the others stay in place, and the game shows which ones for a minute after each map load (and in the
+SourcePT section of the OpenRemix panel).
+
+To see what a build gives without starting the game, the build also makes `gmod-build-check`:
+
+```sh
+_build/gmod-build-check.exe "C:\Program Files (x86)\Steam\steamapps\common\GarrysMod"
+```
+
+It lists every group as found or with what was not as expected, then where each function and patch is, and exits with
+the number of groups not found. A group that fails names the function or instruction to look at in the new
+`engine.dll`, `client.dll` or `materialsystem.dll`; the instructions each one expects are quoted beside its pattern in
+`src/gmod_build.cpp`. `OPENREMIX_PROXY_BUILD_WARNING_TEST=1` shows the in-game warning on a build where nothing failed.

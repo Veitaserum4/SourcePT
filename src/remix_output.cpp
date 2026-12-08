@@ -715,6 +715,7 @@ void createCpuTexture(const void *texture, CpuTexture &cpu) {
   const uint64_t contentHash = dxvk::textureHash(pixels.data(), pixels.size());
   const uint64_t legacyHash = dxvk::legacyTextureHash(pixels.data(), pixels.size());
   noteReplacementKey(contentHash, 'T');
+  noteReplacementKey(legacyHash, 'L');
   uint64_t opaqueHash = 0;
   if (cpu.format == D3DFMT_X8R8G8B8) {
     opaqueHash = dxvk::textureHash(pixels.data(), pixels.size());
@@ -838,6 +839,23 @@ void noteReplacementKey(uint64_t key, char kind = 'M') {
     fprintf(f, "%c %016llX\n", kind, static_cast<unsigned long long>(key));
     fclose(f);
   }
+}
+
+// The texture half of a draw's mesh replacement key (mesh_<hash> = geometry
+// XOR this). Half-Life 2 RTX's mod was captured with NVIDIA's runtime hashing
+// textures by XXH64 (rtx.useObsoleteHashOnTextureUpload), the hash its
+// mat_<hash> keys use too (materialFor's replacement): its mesh keys hold that
+// hash, and none of them matched with XXH3.
+uint64_t meshKeyTextureHash(const void *texture) {
+#if defined(PROXY_GAME_HL2RTX)
+  if (!texture)
+    return 0;
+  std::lock_guard<std::recursive_mutex> lock(g_textureLock);
+  auto it = g_textures.find(texture);
+  return it == g_textures.end() ? 0 : it->second->legacyHash;
+#else
+  return textureHash(texture);
+#endif
 }
 
 // Whether a D3D9 sampler state requests point (nearest) filtering (e.g. for
@@ -1556,6 +1574,13 @@ EmissiveMaterial *ensureEmissive(RemixTexture &t, const engine_materials::Shadin
   remixapi_MaterialInfoEmissionEXT emission = {};
   emission.sType = REMIXAPI_STRUCT_TYPE_MATERIAL_EMISSION_EXT;
   emission.suppressLightGeneration = !lights;
+#if defined(PROXY_GAME_HL2RTX)
+  // Half-Life 2 RTX's mod replaces unlit materials too (its 2D sky's faces,
+  // UnlitGeneric: mat_<hash> HDR maps), as dxvk-remix does whatever the
+  // surface's shading: an emissive one keeps the key as well.
+  if (t.legacyHash)
+    emission.pNext = &replacement;
+#endif
   remixapi_MaterialInfoSelfIlluminationEXT self = {};
   self.sType = REMIXAPI_STRUCT_TYPE_MATERIAL_SELF_ILLUMINATION_EXT;
   self.pNext = &emission;
@@ -2027,6 +2052,8 @@ struct Instance {
 #endif
 };
 std::vector<Instance> g_instances;
+std::atomic<uint64_t> g_skyMoved{0}; // sky-view instances moved into the path-traced skybox (statistics)
+std::atomic<uint64_t> g_skyLit{0};   // unlit draws of that view lit as surfaces (statistics)
 
 // The stencil buffer no longer exists (D3D rasterizes nothing), so stencil
 // use is emulated from the draws' state. Draws that write a value mark a
@@ -2923,6 +2950,9 @@ uint64_t timedGeometryHash(const Draw &d) {
   return dxvk::geometryHash(d);
 }
 
+// buildMesh's *boneCount for a mesh on one bone: 1 | bone << kRigidBoneShift.
+constexpr uint32_t kRigidBoneShift = 16;
+
 remixapi_MeshHandle buildMesh(const Draw &d, uint64_t hash, uint32_t bonesPerVertex, uint32_t *boneCount,
                               float normalOffset = 0, bool vertexColors = false, bool keepBlack = false,
                               float faceNormalSign = 1, bool *usedFaceNormals = nullptr, float flex = 0,
@@ -3190,7 +3220,7 @@ remixapi_MeshHandle buildMesh(const Draw &d, uint64_t hash, uint32_t bonesPerVer
   // with the last weight implied; the shader's bone count selects how many apply.
   std::vector<float> weights;
   std::vector<uint32_t> bones;
-  uint32_t maxBone = 0, maxWeightedBone = 0;
+  uint32_t maxBone = 0, maxWeightedBone = 0, minWeightedBone = UINT32_MAX;
   if (bonesPerVertex) {
     weights.resize(size_t(count) * bonesPerVertex);
     bones.resize(weights.size());
@@ -3231,8 +3261,10 @@ remixapi_MeshHandle buildMesh(const Draw &d, uint64_t hash, uint32_t bonesPerVer
           weights[size_t(v) * bonesPerVertex + j] = weight;
           bones[size_t(v) * bonesPerVertex + j] = bone;
           maxBone = std::max(maxBone, bone);
-          if (weight > 0)
+          if (weight > 0) {
             maxWeightedBone = std::max(maxWeightedBone, bone);
+            minWeightedBone = std::min(minWeightedBone, bone);
+          }
         }
         continue;
       }
@@ -3282,8 +3314,10 @@ remixapi_MeshHandle buildMesh(const Draw &d, uint64_t hash, uint32_t bonesPerVer
         weights[size_t(v) * bonesPerVertex + k] = w[k];
         bones[size_t(v) * bonesPerVertex + k] = bone;
         maxBone = std::max(maxBone, bone);
-        if (weights[size_t(v) * bonesPerVertex + k] > 0)
+        if (weights[size_t(v) * bonesPerVertex + k] > 0) {
           maxWeightedBone = std::max(maxWeightedBone, bone);
+          minWeightedBone = std::min(minWeightedBone, bone);
+        }
       }
     }
     if (maxBone >= boneLimit()) {
@@ -3431,7 +3465,13 @@ remixapi_MeshHandle buildMesh(const Draw &d, uint64_t hash, uint32_t bonesPerVer
   // by that matrix as its instance transform. One mesh and one acceleration
   // structure for all its instances, rigid motion vectors, and nothing for
   // the runtime to skin or to treat as a deforming surface.
-  const bool rigid = bonesPerVertex && maxWeightedBone == 0;
+  // So is a mesh on any one bone (a view model's crowbar on its "base" bone,
+  // the model's 47th): placed by that bone's matrix, as the draw's first
+  // matrix in a palette of the strip's own bones (dxvk-remix's world matrix
+  // 0) would be. A replacement of it, authored over the bind pose, then goes
+  // where the mesh is drawn (*boneCount: 1 | bone << kRigidBoneShift).
+  const bool rigid = bonesPerVertex && (maxWeightedBone == 0 || minWeightedBone == maxWeightedBone);
+  const uint32_t rigidBone = rigid ? maxWeightedBone : 0;
   if (bonesPerVertex && !rigid) {
     surface.skinning_hasvalue = 1;
     surface.skinning_value.bonesPerVertex = bonesPerVertex;
@@ -3441,7 +3481,7 @@ remixapi_MeshHandle buildMesh(const Draw &d, uint64_t hash, uint32_t bonesPerVer
     surface.skinning_value.blendIndices_count = uint32_t(bones.size());
   }
   if (boneCount) // 1: rigid (see above)
-    *boneCount = !bonesPerVertex ? 0 : rigid ? 1 : std::max(maxBone + 1, 2u);
+    *boneCount = !bonesPerVertex ? 0 : rigid ? 1 | rigidBone << kRigidBoneShift : std::max(maxBone + 1, 2u);
   remixapi_MeshInfo info = {};
   info.sType = REMIXAPI_STRUCT_TYPE_MESH_INFO;
   info.hash = hash ? hash : 1;
@@ -6709,7 +6749,11 @@ void onDraw(const Draw &d) {
   uint32_t categories = remixCategories(d.forkCategories) | g_markerCategories;
   // rtx.conf texture categories, by the base texture's dxvk hash.
   const uint64_t baseTextureHash = textureHash(d.texture0);
+  const uint64_t keyTextureHash = meshKeyTextureHash(d.texture0);
   categories |= categories::lookup(baseTextureHash);
+  // (Half-Life 2 RTX's rtx.conf may list the XXH64 hash: see meshKeyTextureHash.)
+  if (keyTextureHash != baseTextureHash)
+    categories |= categories::lookup(keyTextureHash);
   if (categories & (REMIXAPI_INSTANCE_CATEGORY_BIT_IGNORE | REMIXAPI_INSTANCE_CATEGORY_BIT_HIDDEN)) {
     ++g_stats.ignored;
     return;
@@ -7047,8 +7091,11 @@ void onDraw(const Draw &d) {
   if (!skinnedDraw && !d.blend && bsp::isStaticProp(d.vsConstants + kRegModel * 4, eye)) {
 #else
   // (Not the parts the BSP world leaves to these draws: bsp::leftToEngine.)
-  if (!d.blend && !(bound.known && bsp::leftToEngine(engine_materials::currentName())) &&
-      bsp::isStaticProp(d.vsConstants + kRegModel * 4, eye)) {
+  // (In the view of a path-traced skybox, which holds its props whole, the
+  // blended ones too: tree cards.)
+  if ((!d.blend || bsp::tracedSkyboxView(eye)) &&
+      !(bound.known && bsp::leftToEngine(engine_materials::currentName())) &&
+      bsp::isStaticProp(d.vsConstants + kRegModel * 4, eye, d.blend)) {
 #endif
     // Their ambient cubes still feed the sky light estimate (onPresent).
     if (findElement(d.elements, D3DDECLUSAGE_BLENDINDICES, 0) && !d.fixedFunction) // (no ambient cube there)
@@ -7202,6 +7249,15 @@ void onDraw(const Draw &d) {
       shading.base = engine_materials::current().base;
       ++g_stats.luaLitDraws;
     }
+  }
+  // Scenery of a path-traced 3D skybox the engine still draws (tree cards,
+  // far buildings: UnlitGeneric, a skybox being drawn without lighting) is
+  // lit as the surfaces of the skybox it joins (onPresent), by its sun and
+  // sky. Emitted, it glowed white at night.
+  if (shading.mode == engine_materials::Shading::Unlit && bsp::tracedSkyboxView(eye)) {
+    shading = {};
+    shading.base = engine_materials::current().base;
+    ++g_skyLit;
   }
   // Detail sprites (the map's grass, bushes, ...): UnlitGeneric only because
   // the engine lights them itself, with the lighting the map compiler baked at
@@ -7613,6 +7669,9 @@ void onDraw(const Draw &d) {
 
   Instance inst;
   inst.mesh = mesh;
+  // A rigid mesh's bone (buildMesh: 1 | bone << kRigidBoneShift).
+  const uint32_t rigidBone = boneCount >> kRigidBoneShift;
+  boneCount &= (1u << kRigidBoneShift) - 1;
 #ifdef PROXY_GAME_PORTAL2
   if (portal2::enabled())
     if (const char *name = engine_materials::currentName())
@@ -7889,19 +7948,33 @@ void onDraw(const Draw &d) {
   }();
   inst.cameraCullBack = cullModels && !d.blend && !inst.singleSided && d.cullMode == D3DCULL_CCW;
   inst.categories = categories;
-  inst.replacementHash = geometry ? geometry ^ baseTextureHash : 0;
+  inst.replacementHash = geometry ? geometry ^ keyTextureHash : 0;
   inst.persistent = !transientDraw;
   noteReplacementKey(inst.replacementHash);
   inst.texture0 = d.texture0;
   if (boneCount > 1) {
     // Bone matrices map the bind pose straight to world space.
-    inst.bones.resize(boneCount);
-    std::memcpy(inst.bones.data(), boneRows(d), boneCount * sizeof(remixapi_Transform));
+    uint32_t sent = boneCount;
+#if defined(PROXY_GAME_HL2RTX)
+    // All the world matrices the engine has set, not only those this draw's
+    // vertices name: a mod's skinned replacement indexes the palette as
+    // dxvk-remix saw it, and can use bones the original strip does not (a
+    // zombie's body on bone 54, its draw naming fewer). Short, the runtime
+    // left the rest at identity: those vertices streaked to the origin.
+    if (g_ffDraw)
+      sent = std::max(sent, g_ffDraw->boneRows);
+#endif
+    inst.bones.resize(sent);
+    std::memcpy(inst.bones.data(), boneRows(d), sent * sizeof(remixapi_Transform));
     static const float identity[3][4] = {{1, 0, 0, 0}, {0, 1, 0, 0}, {0, 0, 1, 0}};
     std::memcpy(inst.transform, identity, sizeof(inst.transform));
   } else {
-    // The model matrix, which is also bone 0 (a rigid studio model's only one).
-    std::memcpy(inst.transform, d.vsConstants + kRegModel * 4, sizeof(inst.transform));
+    // The model matrix, which is also bone 0 (a rigid studio model's only one),
+    // or the one bone a mesh's vertices are on.
+    if (rigidBone && rigidBone < boneLimit())
+      std::memcpy(inst.transform, boneRows(d) + size_t(rigidBone) * 12, sizeof(inst.transform));
+    else
+      std::memcpy(inst.transform, d.vsConstants + kRegModel * 4, sizeof(inst.transform));
     g_stats.rigidModels += boneCount == 1;
   }
   inst.view = instanceView;
@@ -8927,8 +9000,34 @@ void onPresent() {
       return id;
     };
     std::unordered_map<uint64_t, bool> seen; // multipass draws: the first pass wins
-    // A path-traced 3D skybox comes from the BSP: the sky view's draws repeat it.
+    // A path-traced 3D skybox comes from the BSP, in world space around the
+    // map. What the engine still draws in its sky view is what the BSP does
+    // not hold (particles, translucent faces, entities: the rest is skipped or
+    // dropped as in the main view) and goes where that skybox stands:
+    // p_world = (p_sky - sky origin) * scale. The view is the engine's sky
+    // view when its camera is the main one's by the same rule.
     const bool skyTraced = bsp::skyTracedReach() > 0;
+    float skyToWorld[3][4] = {}, skyUnit = 1;
+    bool skyMoves = false;
+    {
+      float origin[3], scale = 0;
+      if (skyTraced && sky && sky != &skyFromMain && bsp::skyCamera(origin, scale) && scale > 0) {
+        float distance2 = 0;
+        for (int i = 0; i < 3; ++i) {
+          const float eye = -(main->view[12] * main->view[i * 4] + main->view[13] * main->view[i * 4 + 1] +
+                              main->view[14] * main->view[i * 4 + 2]);
+          const float skyEye = -(sky->view[12] * sky->view[i * 4] + sky->view[13] * sky->view[i * 4 + 1] +
+                                 sky->view[14] * sky->view[i * 4 + 2]);
+          const float d = skyEye - (origin[i] + eye / scale);
+          distance2 += d * d;
+          skyToWorld[i][i] = scale;
+          skyToWorld[i][3] = -origin[i] * scale;
+        }
+        skyMoves = distance2 < 4.0f * 4.0f;
+        skyUnit = scale;
+      }
+    }
+    const bool skyBackdrop = bsp::skyBackdrop();
     for (const auto &inst : g_instances)
       if (inst.stencilRole == kStencilInside && inst.depthTest && roles[inst.view] == Role::ViewModel &&
           g_stencilGroups[inst.stencilGroup].glassSources)
@@ -9040,9 +9139,24 @@ void onPresent() {
         portalBody = true;
         ++g_portalViewStats.mainBodies;
       }
+      const bool skyInWorld = role == Role::Sky && skyMoves && &g_views[inst.view] == sky;
       if ((role == Role::ViewModel && &g_views[inst.view] != viewModel) ||
-          (role == Role::Sky && (&g_views[inst.view] != sky || skyTraced)))
+          (role == Role::Sky && !skyInWorld && (&g_views[inst.view] != sky || skyTraced)))
         continue;
+      if (skyInWorld) {
+        if (inst.bones.empty())
+          premultiply(skyToWorld, inst.transform);
+        else
+          for (auto &bone : inst.bones)
+            premultiply(skyToWorld, bone.matrix);
+        for (float &distance : inst.spriteSoft)
+          distance *= skyUnit;
+        // A sprite there keeps the colour the engine gave it, as one drawn by
+        // the sky camera does (the runtime lights no SKY sprite): the cells
+        // that light sprites are around the camera and do not reach it.
+        inst.spriteFlags &= ~uint32_t(REMIXAPI_SPRITE_LIT_EXT);
+        ++g_skyMoved;
+      }
       if (role == Role::ViewModel && !rasterViewModel) {
         if (inst.bones.empty())
           premultiply(viewModelTransform, inst.transform);
@@ -9133,7 +9247,7 @@ void onPresent() {
         ++g_stats.duplicate;
         continue;
       }
-      if (role == Role::Sky && inst.texture0 && g_skyBrightness != 1.0f)
+      if (role == Role::Sky && !skyInWorld && inst.texture0 && g_skyBrightness != 1.0f)
         inst.material = materialFor(inst.texture0, g_skyBrightness);
       remixapi_InstanceInfoMaterialEXT material = {};
       material.sType = REMIXAPI_STRUCT_TYPE_INSTANCE_INFO_MATERIAL_EXT;
@@ -9185,7 +9299,7 @@ void onPresent() {
       // blend state instead.
       // Particles likewise, whatever their blend mode (see submitParticles).
       const bool isAdditive = (inst.blend.alphaBlendEnabled && inst.blend.dstColorBlendFactor == 1) || inst.rasterOnly;
-      const bool isTracked = !isStatic && !isAdditive && inst.persistent && role != Role::Sky;
+      const bool isTracked = !isStatic && !isAdditive && inst.persistent && (role != Role::Sky || skyInWorld);
       if (isAdditive) {
         identity.instanceId = 0;
         identity.classification = REMIXAPI_INSTANCE_RASTER_ONLY_EXT;
@@ -9216,10 +9330,19 @@ void onPresent() {
         info.categoryFlags |= REMIXAPI_INSTANCE_CATEGORY_BIT_THIRD_PERSON_PLAYER_BODY;
       if (role == Role::ViewModel && rasterViewModel)
         info.categoryFlags |= REMIXAPI_INSTANCE_CATEGORY_BIT_VIEW_MODEL;
-      else if (role == Role::Sky)
+      else if (role == Role::Sky && !skyInWorld)
         info.categoryFlags |= REMIXAPI_INSTANCE_CATEGORY_BIT_SKY;
       std::memcpy(info.transform.matrix, inst.transform, sizeof(info.transform.matrix));
       info.doubleSided = !inst.singleSided;
+      // Backdrop like the skybox it is in (seen through the map's sky faces);
+      // an overlay is no surface of the scene.
+      remixapi_InstanceInfoBackdropEXT backdrop = {};
+      if (skyInWorld && skyBackdrop && !isAdditive) {
+        backdrop.sType = REMIXAPI_STRUCT_TYPE_INSTANCE_INFO_BACKDROP_EXT;
+        backdrop.pNext = info.pNext;
+        backdrop.role = REMIXAPI_INSTANCE_BACKDROP_GEOMETRY_EXT;
+        info.pNext = &backdrop;
+      }
       remixapi_InstanceInfoCameraCullingEXT cameraCulling = {};
       if (inst.cameraCullBack) {
         cameraCulling.sType = REMIXAPI_STRUCT_TYPE_INSTANCE_INFO_CAMERA_CULLING_EXT;
@@ -10211,6 +10334,7 @@ void onTextureUpload(const void *texture, uint32_t width, uint32_t height, D3DFO
   const uint64_t contentHash = dxvk::textureHash(pixels.data(), pixels.size());
   const uint64_t legacyHash = dxvk::legacyTextureHash(pixels.data(), pixels.size());
   noteReplacementKey(contentHash, 'T');
+  noteReplacementKey(legacyHash, 'L');
   if (format == D3DFMT_DXT3)
     formats::transcodeBC2toBC3(pixels.data(), pixels.size());
   // The X bytes are whatever the engine's conversion left there (unwritten
@@ -11581,8 +11705,8 @@ void dumpStatistics(FILE *out) {
       modsDiagnostic(diagnostic, sizeof(diagnostic));
     fprintf(out, "   USD mods: configure %d; %s\n", int(g_modsResult), diagnostic);
   }
-  fprintf(out, "   frames with a sky view %.2f (skybox view had the most draws %.2f); main camera from the engine's world view %.2f\n%s",
-          g_stats.skyFrames.exchange(0) / f, g_stats.skyViewDemoted.exchange(0) / f,
+  fprintf(out, "   frames with a sky view %.2f (skybox view had the most draws %.2f; moved into the path-traced skybox: %.1f instances per frame, unlit draws lit there %.1f); main camera from the engine's world view %.2f\n%s",
+          g_stats.skyFrames.exchange(0) / f, g_stats.skyViewDemoted.exchange(0) / f, g_skyMoved.exchange(0) / f, g_skyLit.exchange(0) / f,
           g_stats.worldViewCameras.exchange(0) / f, g_viewSummary.c_str());
   fprintf(out, "   player body (l4d2-rtx shadow mesh) %.1f\n", g_stats.playerBody.exchange(0) / f);
   fprintf(out, "   rtx.conf texture categories: %zu hashes; ignored/hidden draws %.1f\n", categories::size(),

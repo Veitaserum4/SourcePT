@@ -2,6 +2,10 @@
 
 #include "bsp_world.h"
 #include "game.h"
+#ifdef PROXY_GAME_GMOD
+#include "diag.h"
+#include "gmod_build.h"
+#endif
 
 #include <windows.h>
 
@@ -14,6 +18,7 @@
 #include <deque>
 #include <filesystem>
 #include <mutex>
+#include <string>
 #include <type_traits>
 #include <unordered_map>
 #include <vector>
@@ -597,7 +602,70 @@ void drawMapLights() {
     g_ui.textWrapped("Select a light in the list, or in the view with Edit mode on.");
 }
 
+#ifdef PROXY_GAME_GMOD
+// The hooks left off because this build of the game is not as the proxy read
+// it (gmod_build.h): what a game update that changed engine code leaves
+// missing. In the panel always; on the screen for a minute after the list is
+// known, whenever it changes (the client's hooks are found after the
+// engine's) and after each map load.
+constexpr char kBuildWarning[] = "SourcePT: this Garry's Mod update changed engine code the renderer hooks into.";
+constexpr char kBuildWarningOff[] = "Switched off until SourcePT is updated (effects that need them are missing):";
+
+void drawBuildWarningPanel() {
+  const char *failed = gmod_build::failedSummary();
+  if (!*failed)
+    return;
+  g_ui.textColored(1.f, .75f, .25f, 1.f, kBuildWarning);
+  g_ui.textWrapped(kBuildWarningOff);
+  g_ui.textWrapped(failed);
+  g_ui.separator();
+}
+
+void drawBuildWarningOverlay(const std::string &map) {
+  static std::string shown, shownMap;
+  static ULONGLONG since = 0;
+  const char *failed = gmod_build::failedSummary();
+  if (!*failed)
+    return;
+  const ULONGLONG now = GetTickCount64();
+  if (shown != failed) {
+    shown = failed;
+    since = now;
+    diag::stage("engine hooks off in this build of the game: %s", failed);
+  }
+  if (map != shownMap) {
+    shownMap = map;
+    since = now;
+  }
+  if (now - since > 60000)
+    return;
+  // The list, wrapped at its commas.
+  std::vector<std::string> lines = {kBuildWarning, kBuildWarningOff, "   "};
+  for (const char *p = failed; *p;) {
+    const char *comma = std::strstr(p, ", ");
+    const std::string item = comma ? std::string(p, comma + 1) : std::string(p);
+    if (lines.back().size() > 3 && lines.back().size() + item.size() > 96)
+      lines.push_back("   ");
+    lines.back() += (lines.back().size() > 3 ? " " : "") + item;
+    p = comma ? comma + 2 : p + item.size();
+  }
+  float y = 24;
+  for (const std::string &line : lines) {
+    // ImGui colours are ABGR; a dark copy behind for bright scenes.
+    for (int dx = -1; dx <= 1; ++dx)
+      for (int dy = -1; dy <= 1; ++dy)
+        if (dx || dy)
+          g_ui.addText(24.f + float(dx), y + float(dy), 0xff000000u, line.c_str());
+    g_ui.addText(24, y, 0xff40c0ffu, line.c_str());
+    y += 18;
+  }
+}
+#endif
+
 void drawPanel(void *) {
+#ifdef PROXY_GAME_GMOD
+  drawBuildWarningPanel();
+#endif
   std::lock_guard<std::mutex> lock(g_lock);
   if (beginSection("Lighting"))
     drawOptions();
@@ -610,6 +678,9 @@ void drawPanel(void *) {
 // ---- the viewport (overlay callback) ----
 void drawOverlay(void *) {
   std::lock_guard<std::mutex> lock(g_lock);
+#ifdef PROXY_GAME_GMOD
+  drawBuildWarningOverlay(g_map);
+#endif
   if (!g_editMode || !g_haveCamera || g_entries.empty())
     return;
   float width = 0, height = 0;

@@ -8,7 +8,14 @@
 namespace proxy::pe {
 
 bool Module::open(const char *module) {
-  const auto m = reinterpret_cast<uintptr_t>(GetModuleHandleA(module));
+  if (!open(GetModuleHandleA(module)))
+    return false;
+  name = module;
+  return true;
+}
+
+bool Module::open(HMODULE module) {
+  const auto m = reinterpret_cast<uintptr_t>(module);
   if (!m)
     return false;
   const auto *dos = reinterpret_cast<const IMAGE_DOS_HEADER *>(m);
@@ -27,7 +34,6 @@ bool Module::open(const char *module) {
     }
   if (codeEnd <= codeBegin)
     return false;
-  name = module;
   base = m;
   size = nt->OptionalHeader.SizeOfImage;
   return true;
@@ -92,6 +98,38 @@ bool Pattern::find(const Module &module) {
     ++p;
   }
   return count != 0;
+}
+
+uintptr_t findNext(const Module &module, uintptr_t from, uintptr_t end, const char *text) {
+  uint8_t bytes[128];
+  bool mask[128];
+  const size_t n = parse(text, bytes, mask, sizeof(bytes));
+  if (!n || !module.base)
+    return 0;
+  if (from < module.codeBegin)
+    from = module.codeBegin;
+  if (end > module.codeEnd)
+    end = module.codeEnd;
+  if (end < n || from > end - n)
+    return 0;
+  const uint8_t *image = module.at<uint8_t>(0);
+  size_t anchor = 0;
+  while (anchor < n && !mask[anchor])
+    ++anchor;
+  for (uintptr_t at = from; at <= end - n; ++at) {
+    if (anchor < n) {
+      const void *hit = std::memchr(image + at + anchor, bytes[anchor], end - n - at + 1);
+      if (!hit)
+        return 0;
+      at = uintptr_t(static_cast<const uint8_t *>(hit) - image) - anchor;
+    }
+    size_t i = 0;
+    while (i < n && (!mask[i] || image[at + i] == bytes[i]))
+      ++i;
+    if (i == n)
+      return at;
+  }
+  return 0;
 }
 
 bool bytesAt(const Module &module, uintptr_t rva, const char *text) {

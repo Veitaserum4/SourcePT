@@ -1,4 +1,5 @@
 #include "engine_shadows.h"
+#include "gmod_build.h"
 
 #include <windows.h>
 
@@ -30,18 +31,15 @@
 // reuse and level changes need no care. Flashlights pass through every hook
 // untouched.
 //
-// Everything below is for one engine build. In install() the vtable and each
-// slot used must be at these engine.dll RVAs, and the instructions the layout
-// was read from must be these bytes.
+// CShadowMgr, each function used and the instructions the layout was read
+// from are found in the running build by gmod_build.cpp (its shadows()); when
+// one is not as read, nothing here is installed.
 namespace proxy::engine_shadows {
 namespace {
 
-constexpr uintptr_t kShadowMgrVtable = 0x3cd330;
 // IShadowMgr slots (SDK 2013 order up to here; verified by disassembly).
 constexpr unsigned kSlotProjectShadow = 3, kSlotGetInfo = 5, kSlotAddShadowToBrushModel = 7,
                    kSlotAddShadowToModel = 10, kSlotSetFalloffBias = 15, kSlotCreateShadowEx = 19;
-constexpr uintptr_t kProjectShadow = 0x14cbb0, kGetInfo = 0x14b760, kAddShadowToBrushModel = 0x146540,
-                    kAddShadowToModel = 0x1466e0, kSetFalloffBias = 0x14f6d0, kCreateShadowEx = 0x149a30;
 
 // Shadow_t: 0x160 bytes, ShadowInfo_t first (m_FalloffBias at 0x5c), m_Flags
 // (unsigned short) at 0x88 with SHADOW_FLASHLIGHT = 2, SHADOW_DISABLED = 4.
@@ -50,36 +48,7 @@ constexpr uint8_t kFlashlightFlag = 2; // also the CreateShadowEx creation flag
 constexpr uint8_t kTransparentBias = 255;
 constexpr uint16_t kInvalidHandle = 0xffff;
 
-struct Expected {
-  uintptr_t rva;
-  const char *bytes; // hex, space separated
-  const char *what;
-};
-constexpr Expected kExpected[] = {
-    // GetInfo: movzx eax,dx; imul rax,rax,0x160; add rax,[rcx+0x10]; ret
-    {0x14b760, "0F B7 C2 48 69 C0 60 01 00 00 48 03 41 10 C3", "GetInfo"},
-    // SetFalloffBias: ...; mov [rdx+rax+0x5c],r8b; ret
-    {0x14f6d0, "0F B7 C2 48 69 D0 60 01 00 00 48 8B 41 10 44 88 44 02 5C C3", "SetFalloffBias"},
-    // ProjectShadow: mov rax,rsp; sub rsp,0xa8 (so the 7th argument,
-    // nLeafCount, is [rsp+0xe0] inside and [rsp+0x38] on entry)
-    {0x14cbb0, "48 8B C4 48 81 EC A8 00 00 00", "ProjectShadow frame"},
-    // imul rdi,r14,0x160; add rdi,[rbp+0x10]; test byte [rdi+0x88],4; jne end
-    {0x14cc3e, "49 69 FE 60 01 00 00 48 03 7D 10 F6 87 88 00 00 00 04 0F 85", "ProjectShadow flags"},
-    // cmp [rsp+0xe0],ebx (0); je end: no leaves, nothing projected
-    {0x14ce6f, "39 9C 24 E0 00 00 00 0F 84", "ProjectShadow leaf count"},
-    // CreateShadowEx: mov eax,[rsp+0x80] (5th argument: creation flags)
-    {0x149bb1, "8B 84 24 80 00 00 00", "CreateShadowEx flags argument"},
-    // mov [r14+0x88],ax
-    {0x149be2, "66 41 89 86 88 00 00 00", "CreateShadowEx flags member"},
-    // test al,2; je (not a flashlight)
-    {0x149c0c, "A8 02 0F 84", "CreateShadowEx flashlight flag"},
-    // CreateShadow (slot 0): mov r10,[rcx]; jmp [r10+0x98] (slot 19)
-    {0x149a20, "4C 8B 11 49 FF A2 98 00 00 00", "CreateShadow forwards to CreateShadowEx"},
-    // AddShadowToBrushModel: movzx r14d,byte [r15+rbx+0x88]; shr r14b,1; and r14b,1
-    {0x1465cb, "45 0F B6 B4 1F 88 00 00 00 41 D0 EE 41 80 E6 01", "AddShadowToBrushModel flashlight flag"},
-};
-
-uintptr_t g_engine = 0, g_engineSize = 0;
+uintptr_t g_engine = 0;
 std::atomic<bool> g_installed{false};
 std::atomic<const char *> g_status{"not installed"};
 // The mismatch, when there is one: an Expected::what or a slot name.
@@ -209,19 +178,6 @@ openremix_projectShadow:
 namespace proxy::engine_shadows {
 namespace {
 
-bool bytesAt(uintptr_t rva, const char *hex) {
-  const char *p = hex;
-  for (; *p; ++rva) {
-    char *end = nullptr;
-    const unsigned long byte = std::strtoul(p, &end, 16);
-    if (end == p || rva >= g_engineSize || *reinterpret_cast<const uint8_t *>(g_engine + rva) != uint8_t(byte))
-      return false;
-    for (p = end; *p == ' ';)
-      ++p;
-  }
-  return true;
-}
-
 struct Hook {
   unsigned slot;
   uintptr_t rva;
@@ -260,17 +216,19 @@ bool install() {
     return false;
   }
   g_engine = reinterpret_cast<uintptr_t>(engine);
-  const auto *dos = reinterpret_cast<const IMAGE_DOS_HEADER *>(engine);
-  const auto *nt = reinterpret_cast<const IMAGE_NT_HEADERS *>(g_engine + dos->e_lfanew);
-  g_engineSize = nt->OptionalHeader.SizeOfImage;
+  const gmod_build::Engine &build = gmod_build::engine();
+  if (build.failure || build.shadowsFailure) {
+    g_status = "not as read in this build";
+    g_detail = build.failure ? build.failure : build.shadowsFailure;
+    return false;
+  }
 
   void *manager = factory("VEngineShadowMgr002", nullptr);
   if (!manager) {
     g_status = "no interface";
     return false;
   }
-  if (kShadowMgrVtable + 24 * sizeof(void *) > g_engineSize ||
-      *static_cast<uintptr_t *>(manager) != g_engine + kShadowMgrVtable) {
+  if (*static_cast<uintptr_t *>(manager) != g_engine + build.shadowMgrVtable) {
     g_status = "vtable mismatch";
     return false;
   }
@@ -278,16 +236,16 @@ bool install() {
 
   const Hook hooks[] = {
       // The bias first: from then on new shadows never get as far as the rest.
-      {kSlotSetFalloffBias, kSetFalloffBias, reinterpret_cast<void *>(&setFalloffBias), "SetFalloffBias"},
-      {kSlotCreateShadowEx, kCreateShadowEx, reinterpret_cast<void *>(&createShadowEx), "CreateShadowEx"},
-      {kSlotProjectShadow, kProjectShadow, reinterpret_cast<void *>(&openremix_projectShadow), "ProjectShadow"},
-      {kSlotAddShadowToBrushModel, kAddShadowToBrushModel, reinterpret_cast<void *>(&addShadowToBrushModel),
+      {kSlotSetFalloffBias, build.setFalloffBias, reinterpret_cast<void *>(&setFalloffBias), "SetFalloffBias"},
+      {kSlotCreateShadowEx, build.createShadowEx, reinterpret_cast<void *>(&createShadowEx), "CreateShadowEx"},
+      {kSlotProjectShadow, build.projectShadow, reinterpret_cast<void *>(&openremix_projectShadow), "ProjectShadow"},
+      {kSlotAddShadowToBrushModel, build.addShadowToBrushModel, reinterpret_cast<void *>(&addShadowToBrushModel),
        "AddShadowToBrushModel"},
-      {kSlotAddShadowToModel, kAddShadowToModel, reinterpret_cast<void *>(&addShadowToModel), "AddShadowToModel"},
+      {kSlotAddShadowToModel, build.addShadowToModel, reinterpret_cast<void *>(&addShadowToModel), "AddShadowToModel"},
   };
   // The slots must still hold the engine's own functions: anything else
   // (another hook) is not what was verified.
-  if (reinterpret_cast<uintptr_t>(vtable[kSlotGetInfo]) != g_engine + kGetInfo) {
+  if (reinterpret_cast<uintptr_t>(vtable[kSlotGetInfo]) != g_engine + build.getInfo) {
     g_status = "slot mismatch";
     g_detail = "GetInfo";
     return false;
@@ -298,19 +256,13 @@ bool install() {
       g_detail = hook.name;
       return false;
     }
-  for (const Expected &expected : kExpected)
-    if (!bytesAt(expected.rva, expected.bytes)) {
-      g_status = "code mismatch";
-      g_detail = expected.what;
-      return false;
-    }
 
-  g_getInfo = reinterpret_cast<GetInfoFn>(g_engine + kGetInfo);
-  g_setFalloffBias = reinterpret_cast<SetFalloffBiasFn>(g_engine + kSetFalloffBias);
-  g_createShadowEx = reinterpret_cast<CreateShadowExFn>(g_engine + kCreateShadowEx);
-  g_addShadowToBrushModel = reinterpret_cast<AddShadowToBrushModelFn>(g_engine + kAddShadowToBrushModel);
-  g_addShadowToModel = reinterpret_cast<AddShadowToModelFn>(g_engine + kAddShadowToModel);
-  openremix_projectShadowOriginal = reinterpret_cast<void *>(g_engine + kProjectShadow);
+  g_getInfo = reinterpret_cast<GetInfoFn>(g_engine + build.getInfo);
+  g_setFalloffBias = reinterpret_cast<SetFalloffBiasFn>(g_engine + build.setFalloffBias);
+  g_createShadowEx = reinterpret_cast<CreateShadowExFn>(g_engine + build.createShadowEx);
+  g_addShadowToBrushModel = reinterpret_cast<AddShadowToBrushModelFn>(g_engine + build.addShadowToBrushModel);
+  g_addShadowToModel = reinterpret_cast<AddShadowToModelFn>(g_engine + build.addShadowToModel);
+  openremix_projectShadowOriginal = reinterpret_cast<void *>(g_engine + build.projectShadow);
 
   for (size_t i = 0; i < sizeof(hooks) / sizeof(hooks[0]); ++i) {
     if (writeSlot(&vtable[hooks[i].slot], hooks[i].hook))
