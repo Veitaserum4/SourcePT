@@ -3,6 +3,7 @@
 #include <remix/remix_c.h>
 #include <remix/remix_native_ext.h>
 #include <remix/remix_usd_ext.h>
+#include <remix/remix_bake_ext.h>
 #include <remix/remix_reconstruction_ext.h>
 
 #include "common/layouts.gen.h"
@@ -150,6 +151,7 @@ private:
   PFN_remixapi_UpdateTextureEXT m_updateTexture = nullptr;
   PFN_remixapi_UpdateUITextureRegionEXT m_updateUIRegion = nullptr;
   PFN_remixapi_AddSceneInstancesEXT m_addScene = nullptr;
+  PFN_remixapi_SetBakeSceneEXT m_setBakeScene = nullptr;
   PFN_remixapi_SetSceneInstanceEXT m_setScene = nullptr;
   PFN_remixapi_ChangeSceneInstancesEXT m_changeScene = nullptr;
   PFN_remixapi_RemoveSceneInstancesEXT m_removeScene = nullptr;
@@ -219,6 +221,7 @@ bool Host::loadRuntime() {
   m_updateTexture = proc<decltype(m_updateTexture)>(m_lib, "remixapi_UpdateTextureEXT");
   m_updateUIRegion = proc<decltype(m_updateUIRegion)>(m_lib, "remixapi_UpdateUITextureRegionEXT");
   m_addScene = proc<decltype(m_addScene)>(m_lib, "remixapi_AddSceneInstancesEXT");
+  m_setBakeScene = proc<decltype(m_setBakeScene)>(m_lib, "remixapi_SetBakeSceneEXT");
   m_setScene = proc<decltype(m_setScene)>(m_lib, "remixapi_SetSceneInstanceEXT");
   m_changeScene = proc<decltype(m_changeScene)>(m_lib, "remixapi_ChangeSceneInstancesEXT");
   m_removeScene = proc<decltype(m_removeScene)>(m_lib, "remixapi_RemoveSceneInstancesEXT");
@@ -625,6 +628,102 @@ void Host::execute(const Record *rec, uint32_t size) {
         ids[n++] = h;
     if (n)
       r = m_removeScene(ids, n);
+    break;
+  }
+  case Op::SetBakeScene: {
+    // proto::ArgsBakeScene: rebuilt as the version the client gave, its
+    // scene instance and light ids as the runtime's handles. An id the host
+    // does not know (a refused instance) refuses the scene: the game tries
+    // again with what it has then.
+    const auto &a = A((ArgsBakeScene *)nullptr);
+    const auto *h = static_cast<const BakeSceneHeader *>(resolve(a.header));
+    if (!m_setBakeScene) {
+      r = REMIXAPI_ERROR_CODE_FEATURE_UNAVAILABLE;
+      break;
+    }
+    if (!h || h->version < 1 || h->version > REMIXAPI_BAKE_SCENE_RECEIVERS_VERSION_EXT) {
+      r = REMIXAPI_ERROR_CODE_INVALID_ARGUMENTS;
+      break;
+    }
+    bool known = true;
+    auto instances = [&](uint64_t encoded, uint32_t count) {
+      std::vector<uint64_t> out(count);
+      const auto *ids = static_cast<const uint64_t *>(resolve(encoded));
+      for (uint32_t i = 0; i < count && ids; ++i)
+        known &= (out[i] = m_sceneInstances.get(ids[i])) != 0;
+      known &= !count || ids;
+      return out;
+    };
+    const auto sceneInstances = instances(a.instances, h->instanceCount);
+    const auto receivers = instances(a.receivers, h->receiverCount);
+    std::vector<remixapi_LightHandle> lights(h->lightCount);
+    if (const auto *ids = static_cast<const uint64_t *>(resolve(a.lights)))
+      for (uint32_t i = 0; i < h->lightCount; ++i)
+        known &= (lights[i] = static_cast<remixapi_LightHandle>(m_lights.get(ids[i]))) != nullptr;
+    else
+      known &= !h->lightCount;
+    std::vector<remixapi_BakeSurfaceChartEXT> charts(h->chartCount);
+    const auto *wire = static_cast<const BakeChart *>(resolve(a.charts));
+    const auto *texcoords = static_cast<const float *>(resolve(a.texcoords));
+    size_t used = 0;
+    for (uint32_t i = 0; i < h->chartCount && wire; ++i) {
+      const auto &c = wire[i];
+      const uint64_t instance = m_sceneInstances.get(c.instance);
+      known &= instance != 0;
+      if (!texcoords || used + size_t(c.indexCount) * 2 > h->texcoordFloats) {
+        known = false;
+        break;
+      }
+      charts[i] = {instance, c.surfaceIndex, c.instanceIndex, c.firstIndex, c.indexCount, c.width, c.height,
+                   texcoords + used};
+      used += size_t(c.indexCount) * 2;
+    }
+    known &= !h->chartCount || wire;
+    std::vector<remixapi_BakeStyledLightEXT> styled(h->styledCount);
+    if (const auto *ids = static_cast<const BakeStyled *>(resolve(a.styled)))
+      for (uint32_t i = 0; i < h->styledCount; ++i) {
+        styled[i].authoredLight = static_cast<remixapi_LightHandle>(m_lights.get(ids[i].authored));
+        styled[i].runtimeLight = static_cast<remixapi_LightHandle>(m_lights.get(ids[i].runtime));
+        styled[i].style = ids[i].style;
+        known &= styled[i].authoredLight && styled[i].runtimeLight;
+      }
+    else
+      known &= !h->styledCount;
+    if (!known) {
+      g_log.write("host: SetBakeScene refused: an instance or light id is not the runtime's");
+      r = REMIXAPI_ERROR_CODE_INVALID_ARGUMENTS;
+      break;
+    }
+    remixapi_BakeSceneReceiversInfoEXT v{};
+    auto &info = v.styled.reflections.surfaces.bounds.scene;
+    static constexpr uint32_t sizes[] = {0, sizeof(remixapi_BakeSceneInfoEXT), sizeof(remixapi_BakeSceneBoundsInfoEXT),
+                                         sizeof(remixapi_BakeSceneSurfacesInfoEXT),
+                                         sizeof(remixapi_BakeSceneReflectionsInfoEXT),
+                                         sizeof(remixapi_BakeSceneStyledLightsInfoEXT),
+                                         sizeof(remixapi_BakeSceneReceiversInfoEXT)};
+    info.structSize = sizes[h->version];
+    info.version = h->version;
+    info.sceneId = h->sceneId;
+    info.revision = h->revision;
+    info.sceneScale = h->sceneScale;
+    info.state = h->state;
+    info.instanceCount = h->instanceCount;
+    info.instances = sceneInstances.empty() ? nullptr : sceneInstances.data();
+    info.lightCount = h->lightCount;
+    info.lights = lights.empty() ? nullptr : lights.data();
+    std::memcpy(v.styled.reflections.surfaces.bounds.minimum, h->minimum, sizeof(h->minimum));
+    std::memcpy(v.styled.reflections.surfaces.bounds.maximum, h->maximum, sizeof(h->maximum));
+    v.styled.reflections.surfaces.chartRevision = h->chartRevision;
+    v.styled.reflections.surfaces.chartCount = h->chartCount;
+    v.styled.reflections.surfaces.charts = charts.empty() ? nullptr : charts.data();
+    v.styled.reflections.reflectionRevision = h->reflectionRevision;
+    v.styled.reflections.positionCount = h->positionCount;
+    v.styled.reflections.positions = h->positionCount ? static_cast<const float *>(resolve(a.positions)) : nullptr;
+    v.styled.styledLightCount = h->styledCount;
+    v.styled.styledLights = styled.empty() ? nullptr : styled.data();
+    v.receiverCount = h->receiverCount;
+    v.receivers = receivers.empty() ? nullptr : receivers.data();
+    r = m_setBakeScene(&info);
     break;
   }
   case Op::DrawSceneInstances: {
