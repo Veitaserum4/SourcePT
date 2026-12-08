@@ -6321,8 +6321,14 @@ void submit(MaterialLookup lookup, const float *eye) {
       if (!keep && !unit.shown)
         continue;
       describeDetail(unit, [&](const remixapi_InstanceInfo &info) {
-        if (const uint64_t handle = draw(info))
+        if (const uint64_t handle = draw(info)) {
           unit.scene.push_back(handle);
+          // Not bake content: the distance cut hides units as the camera
+          // moves, and the runtime refuses a bake scene holding a hidden
+          // instance. Grass and pebbles don't shape the map's lighting.
+          if (!g_world.bakeInstances.empty() && g_world.bakeInstances.back() == handle)
+            g_world.bakeInstances.pop_back();
+        }
       });
     }
   for (const auto &prop : g_world.props) {
