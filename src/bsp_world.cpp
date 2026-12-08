@@ -498,6 +498,22 @@ std::vector<uint64_t> textureHashes(const std::string &name, uint32_t frame = 0)
   return hashes;
 }
 
+// rtx.conf's categories of a material's base texture, by its hashes
+// (candidates). Half-Life 2 RTX's rtx.conf lists the textures' XXH64 hashes
+// (remix_output's meshKeyTextureHash): those are looked up as well.
+uint32_t textureCategories(const std::string &baseTexture, const std::vector<uint64_t> &candidates) {
+  uint32_t found = 0;
+  for (uint64_t h : candidates)
+    found |= categories::lookup(h);
+#if defined(PROXY_GAME_HL2RTX)
+  if (!baseTexture.empty())
+    for (const bool engine : {false, true})
+      for (uint64_t h : textureHashes(vtfPath(baseTexture), engine, true))
+        found |= categories::lookup(h);
+#endif
+  return found;
+}
+
 // Source water has no stable base texture. Generated packs key it by its
 // normal map; older fixed-function packs used dev/dev_monitor for every body.
 // Preserve both identities without tying SDK resource IDs to replacement IDs.
@@ -1582,7 +1598,20 @@ bool loadPropModel(const std::string &path, int skin, PropModel &out, bool lit =
       // Without a texture hash (format the proxy does not upload) the part
       // still draws, with the default material.
       const auto &candidates = g_world.materials[material].candidates;
+#if defined(PROXY_GAME_HL2RTX)
+      // Half-Life 2 RTX's mesh keys hold the texture's XXH64 hash
+      // (remix_output's meshKeyTextureHash), read once a material.
+      static std::unordered_map<uint64_t, uint64_t> legacyKeys;
+      uint64_t textureHash = 0;
+      if (!candidates.empty()) {
+        auto [it, added] = legacyKeys.try_emplace(candidates[0], 0);
+        if (added)
+          it->second = textureReplacementHash(g_world.materials[material].baseTexture, candidates[0]);
+        textureHash = it->second ? it->second : candidates[0];
+      }
+#else
       const uint64_t textureHash = candidates.empty() ? 0 : candidates[0];
+#endif
       const size_t vtxMesh = vtxMeshOffset + size_t(m) * 9;
       const int32_t numGroups = i32(vtx, vtxMesh);
       const size_t groupOffset = vtxMesh + i32(vtx, vtxMesh + 4);
@@ -2465,8 +2494,7 @@ int materialByName(const std::string &name, bool brush) {
         m.resolved = m.owned = true;
     }
   }
-  for (uint64_t h : m.candidates)
-    m.categories |= categories::lookup(h);
+  m.categories |= textureCategories(m.baseTexture, m.candidates);
   if (m.categories & (REMIXAPI_INSTANCE_CATEGORY_BIT_IGNORE | REMIXAPI_INSTANCE_CATEGORY_BIT_HIDDEN)) {
     if (!brush) {
       ++g_world.skippedIgnored;
@@ -2543,8 +2571,7 @@ SecondLayer secondLayer(int base, bool use) {
   m.name = name + " ($basetexture2 " + lower(kv.values["$basetexture2"]) + ")";
   m.baseTexture = lower(kv.values["$basetexture2"]);
   m.candidates = textureHashes(m.baseTexture);
-  for (uint64_t h : m.candidates)
-    m.categories |= categories::lookup(h);
+  m.categories |= textureCategories(m.baseTexture, m.candidates);
   m.categories &= ~uint32_t(REMIXAPI_INSTANCE_CATEGORY_BIT_IGNORE | REMIXAPI_INSTANCE_CATEGORY_BIT_HIDDEN);
   m.noCull = g_world.materials[base].noCull;
   m.pointSample = g_world.materials[base].pointSample || texturePointSample(kv.values["$basetexture2"]);
@@ -3139,8 +3166,7 @@ int detailSpriteMaterial() {
   m.noCull = true;
   m.pointSample = std::atoi(kv.values["$pointsample"].c_str()) != 0 || texturePointSample(m.baseTexture);
   m.shading.base = m.baseTexture;
-  for (uint64_t h : m.candidates)
-    m.categories |= categories::lookup(h);
+  m.categories |= textureCategories(m.baseTexture, m.candidates);
   if (m.categories & (REMIXAPI_INSTANCE_CATEGORY_BIT_IGNORE | REMIXAPI_INSTANCE_CATEGORY_BIT_HIDDEN))
     return -1;
   const int slot = int(g_world.materials.size());
@@ -3604,8 +3630,7 @@ int overlayMaterial(const std::string &name, bool &modulate) {
                   texturePointSample(kv.values["$basetexture"]);
   m.baseTexture = lower(kv.values["$basetexture"]);
   m.candidates = textureHashes(m.baseTexture);
-  for (uint64_t h : m.candidates)
-    m.categories |= categories::lookup(h);
+  m.categories |= textureCategories(m.baseTexture, m.candidates);
   if (m.categories & (REMIXAPI_INSTANCE_CATEGORY_BIT_IGNORE | REMIXAPI_INSTANCE_CATEGORY_BIT_HIDDEN))
     return slot;
   modulate = m.modulate;
