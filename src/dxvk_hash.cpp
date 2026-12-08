@@ -37,7 +37,9 @@ uint64_t rowsHash(const uint8_t *data, uint32_t pitch, uint32_t rowBytes, uint32
   return XXH3_64bits_digest(&state);
 }
 
-uint64_t geometryHash(const remix::Draw &d) {
+uint64_t geometryHash(const remix::Draw &d) { return geometryHash(d, nullptr); }
+
+uint64_t geometryHash(const remix::Draw &d, uint64_t parts[5]) {
   if (!d.indices.data || !d.elements)
     return 0;
   uint32_t indexCount, topology; // VkPrimitiveTopology
@@ -113,6 +115,10 @@ uint64_t geometryHash(const remix::Draw &d) {
   for (const uint32_t field : descriptor)
     descriptorHash = XXH3_64bits_withSeed(&field, 4, descriptorHash);
 
+  if (parts) {
+    parts[0] = positionHash, parts[1] = indexHash, parts[2] = descriptorHash;
+    parts[3] = indexCount, parts[4] = high - low + 1;
+  }
   uint64_t asset = positionHash;
   asset = XXH64(&indexHash, 8, asset);
   return XXH64(&descriptorHash, 8, asset);

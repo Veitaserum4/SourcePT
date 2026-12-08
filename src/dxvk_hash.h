@@ -24,5 +24,8 @@ uint64_t rowsHash(const uint8_t *data, uint32_t pitch, uint32_t rowBytes, uint32
 // The mesh replacement key is this XOR the base texture's hash. 0 if the draw
 // cannot be hashed (non-indexed, degenerate, unknown data).
 uint64_t geometryHash(const remix::Draw &d);
+// The same, with its parts (dev aid): positions, indices, descriptor hashes
+// and the descriptor's index count and vertex range.
+uint64_t geometryHash(const remix::Draw &d, uint64_t parts[5]);
 
 } // namespace proxy::dxvk

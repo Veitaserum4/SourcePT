@@ -2452,6 +2452,61 @@ uint32_t g_ffMatrices = 0;
 const float *g_ffUv = nullptr, *g_ffGenerated = nullptr;
 // The fixed-function draw onDraw is converting (nullptr: a shader draw).
 const ff::Converted *g_ffDraw = nullptr;
+// The model the engine is drawing ("openremix:model <name>": its studiohdr_t
+// name, relative to models/), empty outside one (sdk2013_x32_engine.cpp).
+std::string g_markerModel;
+
+// A game draw's geometry hash as Half-Life 2 RTX's engine makes it for the
+// same strip of the model being drawn (bsp::modelStrips), where this engine
+// lays the model's buffers out otherwise: the strip with the draw's index
+// count and vertex range, the nearest by its first vertex. 0 when none.
+uint64_t hl2rtxModelGeometry(const Draw &d, uint64_t geometry) {
+  if (g_markerModel.empty() || !geometry)
+    return 0;
+  static std::unordered_map<std::string, std::vector<bsp::ModelStrip>> models;
+  static std::unordered_map<uint64_t, uint64_t> resolved; // geometry ^ model -> its strip's
+  const uint64_t model = XXH3_64bits(g_markerModel.data(), g_markerModel.size());
+  if (auto it = resolved.find(geometry ^ model); it != resolved.end())
+    return it->second;
+  auto found = models.find(g_markerModel);
+  if (found == models.end()) {
+    std::vector<bsp::ModelStrip> strips;
+    bsp::modelStrips("models/" + g_markerModel, strips);
+    found = models.emplace(g_markerModel, std::move(strips)).first;
+  }
+  uint64_t parts[5] = {};
+  dxvk::geometryHash(d, parts);
+  float first[3] = {};
+  const D3DVERTEXELEMENT9 *pos = nullptr;
+  for (auto *e = d.elements; e && e->Stream != 0xff; ++e)
+    if (e->Usage == D3DDECLUSAGE_POSITION && e->UsageIndex == 0) {
+      pos = e;
+      break;
+    }
+  if (pos && pos->Stream < 4 && d.streams[pos->Stream].data && d.indices.data) {
+    const auto &s = d.streams[pos->Stream];
+    uint32_t index = 0;
+    const size_t at0 = size_t(d.startIndex) * (d.indices.is32 ? 4 : 2);
+    if (at0 + 4 <= d.indices.size)
+      std::memcpy(&index, d.indices.data + at0, d.indices.is32 ? 4 : 2);
+    const int64_t at = int64_t(s.offset) + (int64_t(d.baseVertex) + index) * s.stride + pos->Offset;
+    if (at >= 0 && uint64_t(at) + 12 <= s.size)
+      std::memcpy(first, s.data + at, 12);
+  }
+  uint64_t best = 0;
+  float bestDistance = 1e30f;
+  for (const auto &strip : found->second) {
+    if (strip.indexCount != parts[3] || strip.vertexCount != parts[4])
+      continue;
+    float distance = 0;
+    for (int k = 0; k < 3; ++k)
+      distance += (strip.first[k] - first[k]) * (strip.first[k] - first[k]);
+    if (distance < bestDistance)
+      bestDistance = distance, best = strip.geometry;
+  }
+  resolved.emplace(geometry ^ model, best);
+  return best;
+}
 
 // The draw's bones as cModel's rows, and how many it can index: a shader
 // draw's registers (kMaxBones), a fixed-function draw's world matrices.
@@ -7944,9 +7999,56 @@ void onDraw(const Draw &d) {
   }();
   inst.cameraCullBack = cullModels && !d.blend && !inst.singleSided && d.cullMode == D3DCULL_CCW;
   inst.categories = categories;
-  inst.replacementHash = geometry ? geometry ^ keyTextureHash : 0;
+  // Half-Life 2 RTX's key for a model's draw: its strip's in that engine.
+  uint64_t keyGeometry = geometry;
+  if (hl2rtxHashes() && geometry)
+    if (const uint64_t strip = hl2rtxModelGeometry(d, geometry))
+      keyGeometry = strip;
+  inst.replacementHash = keyGeometry ? keyGeometry ^ keyTextureHash : 0;
   inst.persistent = !transientDraw;
   noteReplacementKey(inst.replacementHash);
+  {
+    // Dev aid (OPENREMIX_PROXY_DUMP_KEYS=1): what a draw's key is made of, once
+    // a key (D key geometry texture | position index descriptor hashes | index
+    // count, vertex range, primitive count, type, start index, base vertex,
+    // stride, position type | the first vertex's position), to compare games.
+    static const bool dump = [] {
+      char v[8] = {};
+      return GetEnvironmentVariableA("OPENREMIX_PROXY_DUMP_KEYS", v, sizeof(v)) && v[0] == '1';
+    }();
+    static std::unordered_set<uint64_t> detailed;
+    if (dump && inst.replacementHash && detailed.insert(inst.replacementHash).second) {
+      uint64_t parts[5] = {};
+      const uint64_t recomputed = dxvk::geometryHash(d, parts);
+      const D3DVERTEXELEMENT9 *pos = nullptr;
+      for (auto *e = d.elements; e && e->Stream != 0xff; ++e)
+        if (e->Usage == D3DDECLUSAGE_POSITION && e->UsageIndex == 0) {
+          pos = e;
+          break;
+        }
+      float first[3] = {};
+      uint32_t stride = 0;
+      if (pos && pos->Stream < 4 && d.streams[pos->Stream].data && d.indices.data) {
+        const auto &s = d.streams[pos->Stream];
+        stride = s.stride;
+        uint32_t index = 0;
+        std::memcpy(&index, d.indices.data + size_t(d.startIndex) * (d.indices.is32 ? 4 : 2), d.indices.is32 ? 4 : 2);
+        const int64_t at = int64_t(s.offset) + (int64_t(d.baseVertex) + index) * s.stride + pos->Offset;
+        if (at >= 0 && uint64_t(at) + 12 <= s.size)
+          std::memcpy(first, s.data + at, 12);
+      }
+      if (FILE *f = _wfopen((g_moduleDir + L"\\replacement_details.txt").c_str(), L"a")) {
+        fprintf(f,
+                "D %016llX %016llX %016llX | %016llX %016llX %016llX | %llu %llu %u %d %u %d %u %d | %.3f %.3f %.3f%s\n",
+                (unsigned long long)inst.replacementHash, (unsigned long long)geometry,
+                (unsigned long long)keyTextureHash, (unsigned long long)parts[0], (unsigned long long)parts[1],
+                (unsigned long long)parts[2], (unsigned long long)parts[3], (unsigned long long)parts[4], d.primCount,
+                int(d.type), d.startIndex, int(d.baseVertex), stride, pos ? int(pos->Type) : -1, first[0], first[1],
+                first[2], recomputed == geometry ? "" : " (cached geometry)");
+        fclose(f);
+      }
+    }
+  }
   inst.texture0 = d.texture0;
   if (boneCount > 1) {
     // Bone matrices map the bind pose straight to world space.
@@ -12270,6 +12372,10 @@ bool onMarker(const char *text) {
     if (counter < 0)
       counter = 0;
   };
+  if (const char *v = argument("model")) {
+    g_markerModel = v;
+    return true;
+  }
   if (const char *v = argument("world_lists")) {
     // (A world view after a portal view in the frame is one drawn through a
     // portal, Portal 2's 3D skybox seen through it: never the main camera.)

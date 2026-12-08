@@ -184,6 +184,18 @@ const Occluders &occluders();
 // ignored meshes (the engine still draws those).
 bool providesProp(const float *rows);
 
+// A model's strips at LOD 0 (every body part, body and mesh), each with the
+// dxvk geometry hash of the engine's draw of it as Half-Life 2 RTX's engine
+// makes that draw (the strip group's vertices in VTX order, as static props'
+// keys: loadPropModel): its index count, vertex range, first vertex position.
+struct ModelStrip {
+  uint32_t indexCount = 0, vertexCount = 0;
+  float first[3] = {};
+  uint64_t geometry = 0;
+};
+// path: "models/....mdl". False if its files cannot be read.
+bool modelStrips(const std::string &path, std::vector<ModelStrip> &out);
+
 // The map's sky_camera (3D skybox origin and scale), if any.
 bool skyCamera(float origin[3], float &scale);
 

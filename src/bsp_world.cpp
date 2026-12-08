@@ -498,6 +498,33 @@ std::vector<uint64_t> textureHashes(const std::string &name, uint32_t frame = 0)
   return hashes;
 }
 
+// Dev aid (OPENREMIX_PROXY_DUMP_KEYS=1): a static prop part's mesh key, once,
+// to bin/replacement_keys.txt as remix_output's draws' keys ('P').
+void noteBspKey(uint64_t key) {
+  static const bool dump = [] {
+    char v[8] = {};
+    return GetEnvironmentVariableA("OPENREMIX_PROXY_DUMP_KEYS", v, sizeof(v)) && v[0] == '1';
+  }();
+  if (!dump || !key)
+    return;
+  static std::mutex lock;
+  static std::unordered_set<uint64_t> seen;
+  std::lock_guard<std::mutex> guard(lock);
+  if (!seen.insert(key).second)
+    return;
+  wchar_t path[MAX_PATH] = {};
+  HMODULE self = nullptr;
+  GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                     reinterpret_cast<LPCWSTR>(&noteBspKey), &self);
+  GetModuleFileNameW(self, path, MAX_PATH);
+  std::wstring file(path);
+  file = file.substr(0, file.find_last_of(L"\\/") + 1) + L"replacement_keys.txt";
+  if (FILE *f = _wfopen(file.c_str(), L"a")) {
+    fprintf(f, "P %016llX\n", static_cast<unsigned long long>(key));
+    fclose(f);
+  }
+}
+
 // rtx.conf's categories of a material's base texture, by its hashes
 // (candidates). Half-Life 2 RTX's rtx.conf lists the textures' XXH64 hashes
 // (remix_output's meshKeyTextureHash): those are looked up as well.
@@ -1443,6 +1470,14 @@ int litMaterial(int material);
 int areaAt(const float p[3]);
 namespace {
 
+// A model's VTX. Half-Life 2 RTX's engine draws models from .sw.vtx (the
+// software strips, ordered otherwise than .dx90.vtx's): its mod's keys are
+// those draws', so with its keys (game.h hl2rtxHashes) that file is read
+// where there is one.
+bool readModelStrips(const std::string &base, std::vector<uint8_t> &vtx) {
+  return (hl2rtxHashes() && fs::read(base + ".sw.vtx", vtx)) || fs::read(base + ".dx90.vtx", vtx);
+}
+
 // A static prop's model: body 0 of every body part at LOD 0, a part per VTX
 // strip (vertices in strip-group order from the VVD, indices rebased), each
 // with the dxvk mesh hash of the engine's draw of it. lit: the model is a
@@ -1450,7 +1485,7 @@ namespace {
 bool loadPropModel(const std::string &path, int skin, PropModel &out, bool lit = false) {
   std::vector<uint8_t> mdl, vvd, vtx;
   const std::string base = path.substr(0, path.size() - 4);
-  if (!fs::read(path, mdl) || !fs::read(base + ".vvd", vvd) || !fs::read(base + ".dx90.vtx", vtx) ||
+  if (!fs::read(path, mdl) || !fs::read(base + ".vvd", vvd) || !readModelStrips(base, vtx) ||
       mdl.size() < 240 || vvd.size() < 64 || vtx.size() < 36)
     return false;
   // studiohdr_t
@@ -1696,6 +1731,7 @@ bool loadPropModel(const std::string &path, int skin, PropModel &out, bool lit =
           PropPart part;
           part.material = material;
           part.replacementHash = geometry ^ textureHash;
+          noteBspKey(part.replacementHash);
           if (g_world.api->CreateMesh(&info, &part.mesh) != REMIXAPI_ERROR_CODE_SUCCESS) {
             complete = false;
             continue;
@@ -6617,6 +6653,117 @@ bool providesLight(int type, const float position[3], const float direction[3]) 
       return true;
   }
   return false;
+}
+
+bool modelStrips(const std::string &path, std::vector<ModelStrip> &out) {
+  out.clear();
+  std::vector<uint8_t> mdl, vvd, vtx;
+  const std::string base = path.substr(0, path.size() - 4);
+  if (!fs::read(path, mdl) || !fs::read(base + ".vvd", vvd) || !readModelStrips(base, vtx) ||
+      mdl.size() < 240 || vvd.size() < 64 || vtx.size() < 36)
+    return false;
+  // VVD: LOD 0 vertices through the fixup table (as loadPropModel).
+  const int32_t numFixups = i32(vvd, 48), fixupStart = i32(vvd, 52), vertexStart = i32(vvd, 56);
+  std::vector<uint32_t> vertexMap;
+  if (numFixups > 0) {
+    for (int f = 0; f < numFixups; ++f) {
+      const size_t at = size_t(fixupStart) + size_t(f) * 12;
+      const int32_t lod = i32(vvd, at), source = i32(vvd, at + 4), count = i32(vvd, at + 8);
+      if (lod >= 0 && source >= 0 && count >= 0)
+        for (int32_t v = 0; v < count; ++v)
+          vertexMap.push_back(uint32_t(source + v));
+    }
+  } else {
+    for (int32_t v = 0; v < i32(vvd, 16); ++v)
+      vertexMap.push_back(uint32_t(v));
+  }
+  auto position = [&](uint32_t index) -> const uint8_t * {
+    if (index >= vertexMap.size())
+      return nullptr;
+    const size_t at = size_t(vertexStart) + size_t(vertexMap[index]) * 48 + 16;
+    return at + 12 <= vvd.size() ? vvd.data() + at : nullptr;
+  };
+  const int32_t numBodyParts = i32(mdl, 232), bodyPartIndex = i32(mdl, 236);
+  const int32_t vtxBodyParts = i32(vtx, 28), vtxBodyPartOffset = i32(vtx, 32);
+  for (int b = 0; b < numBodyParts && b < vtxBodyParts; ++b) {
+    const size_t bodyPart = size_t(bodyPartIndex) + size_t(b) * 16; // mstudiobodyparts_t
+    const int32_t numModels = i32(mdl, bodyPart + 4);
+    const size_t vtxBody = size_t(vtxBodyPartOffset) + size_t(b) * 8;
+    const int32_t vtxModels = i32(vtx, vtxBody);
+    for (int k = 0; k < numModels && k < vtxModels; ++k) {
+      const size_t model = bodyPart + i32(mdl, bodyPart + 12) + size_t(k) * 148; // mstudiomodel_t
+      const int32_t numMeshes = i32(mdl, model + 72);
+      const size_t meshIndex = model + i32(mdl, model + 76);
+      const int32_t modelVertex = i32(mdl, model + 84) / 48;
+      const size_t vtxModel = vtxBody + i32(vtx, vtxBody + 4) + size_t(k) * 8;
+      if (i32(vtx, vtxModel) < 1)
+        continue;
+      const size_t vtxLod = vtxModel + i32(vtx, vtxModel + 4);
+      const int32_t vtxMeshes = i32(vtx, vtxLod);
+      const size_t vtxMeshOffset = vtxLod + i32(vtx, vtxLod + 4);
+      for (int m = 0; m < numMeshes && m < vtxMeshes; ++m) {
+        const int32_t meshVertex = i32(mdl, meshIndex + size_t(m) * 116 + 12);
+        const size_t vtxMesh = vtxMeshOffset + size_t(m) * 9;
+        const int32_t numGroups = i32(vtx, vtxMesh);
+        const size_t groupOffset = vtxMesh + i32(vtx, vtxMesh + 4);
+        for (int g = 0; g < numGroups; ++g) {
+          const size_t group = groupOffset + size_t(g) * 25;
+          const int32_t numVerts = i32(vtx, group), vertOffset = i32(vtx, group + 4),
+                        numIndices = i32(vtx, group + 8), indexOffset = i32(vtx, group + 12),
+                        numStrips = i32(vtx, group + 16), stripOffset = i32(vtx, group + 20);
+          if (numVerts <= 0 || numIndices <= 0)
+            continue;
+          std::vector<const uint8_t *> positions(static_cast<size_t>(numVerts));
+          bool ok = true;
+          for (int v = 0; v < numVerts && ok; ++v) {
+            uint16_t original = 0;
+            ok = get(vtx, group + vertOffset + size_t(v) * 9 + 4, original) &&
+                 (positions[v] = position(uint32_t(modelVertex + meshVertex + original))) != nullptr;
+          }
+          std::vector<uint16_t> indices(static_cast<size_t>(numIndices));
+          for (int i = 0; i < numIndices && ok; ++i)
+            ok = get(vtx, group + indexOffset + size_t(i) * 2, indices[i]) && indices[i] < numVerts;
+          if (!ok)
+            continue;
+          for (int st = 0; st < numStrips; ++st) {
+            const size_t strip = group + stripOffset + size_t(st) * 27;
+            const int32_t count = i32(vtx, strip), first = i32(vtx, strip + 4);
+            uint8_t flags = 0;
+            get(vtx, strip + 18, flags);
+            if (count < 3 || first < 0 || first + count > numIndices || (flags & 2))
+              continue;
+            const auto begin = indices.begin() + first, end = begin + count;
+            const auto [lo, hi] = std::minmax_element(begin, end);
+            const uint16_t low = *lo, high = *hi;
+            if (low == high)
+              continue;
+            // dxvk::geometryHash of the draw (as loadPropModel's).
+            std::vector<uint16_t> rebased(begin, end);
+            for (auto &i : rebased)
+              i = uint16_t(i - low);
+            const uint64_t indexHash = XXH3_64bits(rebased.data(), rebased.size() * 2);
+            std::vector<uint16_t> referenced(begin, end);
+            std::sort(referenced.begin(), referenced.end());
+            referenced.erase(std::unique(referenced.begin(), referenced.end()), referenced.end());
+            uint64_t positionHash = 0;
+            for (uint16_t i : referenced)
+              positionHash = XXH3_64bits_withSeed(positions[i], 12, positionHash);
+            const uint32_t descriptor[4] = {uint32_t(count), uint32_t(high - low + 1), 3, 0};
+            uint64_t descriptorHash = 0;
+            for (uint32_t field : descriptor)
+              descriptorHash = XXH3_64bits_withSeed(&field, 4, descriptorHash);
+            ModelStrip s;
+            s.indexCount = uint32_t(count);
+            s.vertexCount = uint32_t(high - low + 1);
+            std::memcpy(s.first, positions[*begin], 12);
+            s.geometry = XXH64(&descriptorHash, 8, XXH64(&indexHash, 8, positionHash));
+            out.push_back(s);
+          }
+        }
+      }
+    }
+  }
+  return !out.empty();
 }
 
 bool providesProp(const float *rows) {

@@ -136,6 +136,35 @@ void PROXY_THISCALL renderOverlays(void *self, int sortGroup) {
   marker("openremix:overlays 0");
 }
 
+// IVModelRender::DrawModelExecute(const DrawModelState_t &, const
+// ModelRenderInfo_t &, matrix3x4_t *): slot 19, __thiscall, pops 12 bytes.
+// With Half-Life 2 RTX's keys (game.h hl2rtxHashes), the model drawn is
+// announced around its draws ("openremix:model <name>", queued with them),
+// so remix_output keys them by the model's files (bsp::modelStrips): this
+// engine orders a model's buffers otherwise than Half-Life 2 RTX's does.
+using DrawModelExecuteFn = void(PROXY_THISCALL *)(void *, const void *, const void *, void *);
+DrawModelExecuteFn g_drawModelExecute = nullptr;
+
+void PROXY_THISCALL drawModelExecute(void *self, const void *state, const void *info, void *bones) {
+  // DrawModelState_t::m_pStudioHdr (first), studiohdr_t::name at +12.
+  const char *name = nullptr;
+  if (state && hl2rtxHashes())
+    if (const auto *header = *static_cast<const uint8_t *const *>(state)) {
+      const char *candidate = reinterpret_cast<const char *>(header + 12);
+      const void *end = std::memchr(candidate, 0, 64);
+      if (end && static_cast<const char *>(end) - candidate > 4)
+        name = candidate;
+    }
+  if (name) {
+    char text[96];
+    std::snprintf(text, sizeof(text), "openremix:model %s", name);
+    marker(text);
+  }
+  g_drawModelExecute(self, state, info, bones);
+  if (name)
+    marker("openremix:model");
+}
+
 struct ForcedCvar {
   const char *name;
   int value;
@@ -355,6 +384,14 @@ bool install() {
                    reinterpret_cast<void **>(&g_renderOverlays));
           proxy::diag::stage("SDK 2013: COverlayMgr::RenderOverlays hooked");
         }
+      }
+
+      // Hook IVModelRender::DrawModelExecute (slot 19)
+      if (void *modelRender = createInterface("engine.dll", "VEngineModel016")) {
+        void **modelVtable = *static_cast<void ***>(modelRender);
+        if (swapSlot(&modelVtable[19], reinterpret_cast<void *>(&drawModelExecute),
+                     reinterpret_cast<void **>(&g_drawModelExecute)))
+          proxy::diag::stage("SDK 2013: IVModelRender::DrawModelExecute hooked");
       }
 
       engine_lights::install();
