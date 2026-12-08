@@ -187,6 +187,7 @@ enum class Op : uint32_t {
   XrStart,  // reply: xr::StartReply
   XrFrame,  // reply: xr::Snapshot (waits for the headset's next frame)
   XrHaptic, // xr::HapticArgs
+  XrUiLayer, // xr::UiLayerArgs
   Count,
 };
 
@@ -269,7 +270,7 @@ inline const char *opName(Op op) {
       "AddSceneInstances", "SetSceneInstance", "ChangeSceneInstances", "RemoveSceneInstances",
       "DrawSceneInstances", "RegisterHostShader", "DestroyHostShader", "SubmitHostPasses", "UpdateHostTarget",
       "UpdateHostVolume", "ConfigureUSDMods", "GetUSDModsDiagnostic", "InjectInput",
-      "SetVisibilityPartition", "StoreBatch", "ReplayBatch", "DeleteBatch", "UiCommands", "UiTitle", "XrStart", "XrFrame", "XrHaptic"};
+      "SetVisibilityPartition", "StoreBatch", "ReplayBatch", "DeleteBatch", "UiCommands", "UiTitle", "XrStart", "XrFrame", "XrHaptic", "XrUiLayer"};
   static_assert(sizeof(names) / sizeof(names[0]) == static_cast<size_t>(Op::Count));
   return static_cast<uint32_t>(op) < static_cast<uint32_t>(Op::Count) ? names[static_cast<uint32_t>(op)]
                                                                       : "?";

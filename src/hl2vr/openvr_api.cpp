@@ -10,9 +10,10 @@
 // - Both eyes are reported at the head (no interpupillary distance) with the
 //   union of the eyes' fields of view: the mod's left eye pass is then the
 //   head's one view the runtime traces (src/d3d_hooks.cpp takes it).
-// - Frames: the mod's DXVK stand-in (dxvk_d3d9.cpp) calls SourcePT_OpenVRFrame
-//   as each game frame starts; that begins the headset's frame (paced by it)
-//   and samples it. Without the stand-in, WaitGetPoses does.
+// - Frames: the mod's DXVK stand-in (dxvk_d3d9.cpp) asks for each frame's head
+//   poses (SourcePT_OpenVRPoses); that begins the headset's frame (paced by it)
+//   and samples it, so the poses the game renders with are the frame's. Without
+//   the stand-in, WaitGetPoses does.
 // - Input: the mod's action manifest and the binding file it ships for the
 //   controllers bound, evaluated here (the binding modes the mod uses).
 // - Submit and the overlays do nothing: the runtime shows its own eyes.
@@ -110,11 +111,13 @@ namespace {
 using XrStartFn = int(__stdcall *)(bridge::xr::StartReply *);
 using XrFrameFn = int(__stdcall *)(bridge::xr::Snapshot *);
 using XrHapticFn = int(__stdcall *)(uint32_t, float, float, float);
+using XrUiLayerFn = int(__stdcall *)(const bridge::xr::UiLayerArgs *);
 
 struct Bridge {
   XrStartFn start = nullptr;
   XrFrameFn frame = nullptr;
   XrHapticFn haptic = nullptr;
+  XrUiLayerFn uiLayer = nullptr;
   bool resolve() {
     if (start)
       return true;
@@ -124,6 +127,7 @@ struct Bridge {
     start = reinterpret_cast<XrStartFn>(GetProcAddress(module, "openremix_bridge_XrStart"));
     frame = reinterpret_cast<XrFrameFn>(GetProcAddress(module, "openremix_bridge_XrFrame"));
     haptic = reinterpret_cast<XrHapticFn>(GetProcAddress(module, "openremix_bridge_XrHaptic"));
+    uiLayer = reinterpret_cast<XrUiLayerFn>(GetProcAddress(module, "openremix_bridge_XrUiLayer"));
     if (!start || !frame || !haptic) {
       start = nullptr;
       return false;
@@ -1192,7 +1196,152 @@ struct InputImpl : vr::StubIVRInput {
 
 struct Applications : vr::StubIVRApplications {};
 Applications g_applications;
-struct Overlay : vr::StubIVROverlay {};
+// The game's overlays (its menus): the one shown last is the runtime's UI quad
+// (the runtime's UI layer holds what the game draws into the overlay's
+// texture: src/d3d_hooks.cpp takes it as UI).
+struct OverlayState {
+  std::string key;
+  bool visible = false;
+  bool headLocked = false;
+  float width = 1.f;
+  float pose[7] = {0, 1.5f, -1.5f, 0, 0, 0, 1};
+  uint64_t shownAt = 0;
+};
+
+void quaternion(const vr::HmdMatrix34_t &m, float out[4]) {
+  const float trace = m.m[0][0] + m.m[1][1] + m.m[2][2];
+  float x, y, z, w;
+  if (trace > 0) {
+    const float s = std::sqrt(trace + 1.f) * 2;
+    w = .25f * s, x = (m.m[2][1] - m.m[1][2]) / s, y = (m.m[0][2] - m.m[2][0]) / s, z = (m.m[1][0] - m.m[0][1]) / s;
+  } else if (m.m[0][0] > m.m[1][1] && m.m[0][0] > m.m[2][2]) {
+    const float s = std::sqrt(1.f + m.m[0][0] - m.m[1][1] - m.m[2][2]) * 2;
+    w = (m.m[2][1] - m.m[1][2]) / s, x = .25f * s, y = (m.m[0][1] + m.m[1][0]) / s, z = (m.m[0][2] + m.m[2][0]) / s;
+  } else if (m.m[1][1] > m.m[2][2]) {
+    const float s = std::sqrt(1.f + m.m[1][1] - m.m[0][0] - m.m[2][2]) * 2;
+    w = (m.m[0][2] - m.m[2][0]) / s, x = (m.m[0][1] + m.m[1][0]) / s, y = .25f * s, z = (m.m[1][2] + m.m[2][1]) / s;
+  } else {
+    const float s = std::sqrt(1.f + m.m[2][2] - m.m[0][0] - m.m[1][1]) * 2;
+    w = (m.m[1][0] - m.m[0][1]) / s, x = (m.m[0][2] + m.m[2][0]) / s, y = (m.m[1][2] + m.m[2][1]) / s, z = .25f * s;
+  }
+  const float n = std::sqrt(x * x + y * y + z * z + w * w);
+  out[0] = x / n, out[1] = y / n, out[2] = z / n, out[3] = w / n;
+}
+
+struct Overlay : vr::StubIVROverlay {
+  std::map<vr::VROverlayHandle_t, OverlayState> overlays;
+  uint64_t shows = 0;
+  bridge::xr::UiLayerArgs sent{};
+
+  void publish() {
+    const OverlayState *top = nullptr;
+    for (const auto &[handle, o] : overlays)
+      if (o.visible && (!top || o.shownAt > top->shownAt))
+        top = &o;
+    bridge::xr::UiLayerArgs args{};
+    if (top) {
+      args.enabled = 1;
+      args.headLocked = top->headLocked;
+      std::memcpy(args.pose, top->pose, sizeof(args.pose));
+      args.width = top->width;
+    }
+    if (std::memcmp(&args, &sent, sizeof(args)) == 0 || !g_bridge.resolve() || !g_bridge.uiLayer)
+      return;
+    sent = args;
+    g_bridge.uiLayer(&args);
+    log("UI layer: %s%s, width %.2f, at %.2f %.2f %.2f", args.enabled ? top->key.c_str() : "none",
+        args.headLocked ? " (head-locked)" : "", args.width, args.pose[0], args.pose[1], args.pose[2]);
+  }
+  vr::EVROverlayError CreateOverlay(const char *key, const char *name, vr::VROverlayHandle_t *handle) override {
+    std::lock_guard lock(g_mutex);
+    if (!handle)
+      return vr::VROverlayError_InvalidParameter;
+    *handle = 0x1000 + overlays.size();
+    overlays[*handle].key = key ? key : "";
+    log("overlay %llx: %s (%s)", static_cast<unsigned long long>(*handle), key ? key : "", name ? name : "");
+    return vr::VROverlayError_None;
+  }
+  vr::EVROverlayError FindOverlay(const char *key, vr::VROverlayHandle_t *handle) override {
+    std::lock_guard lock(g_mutex);
+    for (const auto &[h, o] : overlays)
+      if (key && o.key == key) {
+        if (handle)
+          *handle = h;
+        return vr::VROverlayError_None;
+      }
+    return vr::VROverlayError_UnknownOverlay;
+  }
+  vr::EVROverlayError DestroyOverlay(vr::VROverlayHandle_t handle) override {
+    std::lock_guard lock(g_mutex);
+    overlays.erase(handle);
+    publish();
+    return vr::VROverlayError_None;
+  }
+  vr::EVROverlayError ShowOverlay(vr::VROverlayHandle_t handle) override {
+    std::lock_guard lock(g_mutex);
+    auto it = overlays.find(handle);
+    if (it == overlays.end())
+      return vr::VROverlayError_UnknownOverlay;
+    if (!it->second.visible)
+      it->second.shownAt = ++shows;
+    it->second.visible = true;
+    publish();
+    return vr::VROverlayError_None;
+  }
+  vr::EVROverlayError HideOverlay(vr::VROverlayHandle_t handle) override {
+    std::lock_guard lock(g_mutex);
+    auto it = overlays.find(handle);
+    if (it == overlays.end())
+      return vr::VROverlayError_UnknownOverlay;
+    it->second.visible = false;
+    publish();
+    return vr::VROverlayError_None;
+  }
+  bool IsOverlayVisible(vr::VROverlayHandle_t handle) override {
+    std::lock_guard lock(g_mutex);
+    auto it = overlays.find(handle);
+    return it != overlays.end() && it->second.visible;
+  }
+  vr::EVROverlayError SetOverlayWidthInMeters(vr::VROverlayHandle_t handle, float width) override {
+    std::lock_guard lock(g_mutex);
+    auto it = overlays.find(handle);
+    if (it == overlays.end())
+      return vr::VROverlayError_UnknownOverlay;
+    it->second.width = width;
+    publish();
+    return vr::VROverlayError_None;
+  }
+  vr::EVROverlayError SetOverlayTransformAbsolute(vr::VROverlayHandle_t handle, vr::ETrackingUniverseOrigin,
+                                                  const vr::HmdMatrix34_t *m) override {
+    std::lock_guard lock(g_mutex);
+    auto it = overlays.find(handle);
+    if (it == overlays.end() || !m)
+      return vr::VROverlayError_UnknownOverlay;
+    auto &o = it->second;
+    o.headLocked = false;
+    o.pose[0] = m->m[0][3], o.pose[1] = m->m[1][3], o.pose[2] = m->m[2][3];
+    quaternion(*m, o.pose + 3);
+    publish();
+    return vr::VROverlayError_None;
+  }
+  vr::EVROverlayError SetOverlayTransformTrackedDeviceRelative(vr::VROverlayHandle_t handle,
+                                                               vr::TrackedDeviceIndex_t device,
+                                                               const vr::HmdMatrix34_t *m) override {
+    std::lock_guard lock(g_mutex);
+    auto it = overlays.find(handle);
+    if (it == overlays.end() || !m)
+      return vr::VROverlayError_UnknownOverlay;
+    auto &o = it->second;
+    o.headLocked = device == kHmd;
+    o.pose[0] = m->m[0][3], o.pose[1] = m->m[1][3], o.pose[2] = m->m[2][3];
+    quaternion(*m, o.pose + 3);
+    publish();
+    return vr::VROverlayError_None;
+  }
+  vr::EVROverlayError SetOverlayFlag(vr::VROverlayHandle_t, vr::VROverlayFlags, bool) override {
+    return vr::VROverlayError_None;
+  }
+};
 Overlay g_overlay;
 struct Chaperone : vr::StubIVRChaperone {};
 Chaperone g_chaperone;
@@ -1294,9 +1443,17 @@ void SourcePT_OpenVRFrame(uint32_t index) {
   shim::beginFrame();
 }
 
-// SourcePT: HL2VR's DXVK stand-in, for the frame's head poses (one
-// TrackedDevicePose_t each, for rendering and for the game).
-void SourcePT_OpenVRPoses(void *render, void *game) {
+// SourcePT: HL2VR's DXVK stand-in, for frame `lo, hi`'s head poses (one
+// TrackedDevicePose_t each, for rendering and for the game): the headset's
+// frame begins here, once per frame number.
+void SourcePT_OpenVRPoses(void *render, void *game, uint32_t lo, uint32_t hi) {
+  shim::g_stubDriven = true;
+  static uint64_t lastFrame = ~0ull;
+  const uint64_t frame = uint64_t(hi) << 32 | lo;
+  if (frame != lastFrame) {
+    lastFrame = frame;
+    shim::beginFrame();
+  }
   std::lock_guard lock(shim::g_mutex);
   if (render)
     shim::fillPoses(static_cast<vr::TrackedDevicePose_t *>(render), 1);

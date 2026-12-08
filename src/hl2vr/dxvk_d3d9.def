@@ -2,3 +2,4 @@ LIBRARY dxvk_d3d9
 EXPORTS
   ?dxvkGetHL2VRInterop@@YAPAVIHL2VRInterop@@XZ=hl2vrInterop
   SourcePT_HL2VREyeTarget
+  SourcePT_HL2VROverlayArgs

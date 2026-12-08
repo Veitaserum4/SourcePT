@@ -918,6 +918,10 @@ void Host::execute(const Record *rec, uint32_t size) {
     reply(seq, ok ? REMIXAPI_ERROR_CODE_SUCCESS : REMIXAPI_ERROR_CODE_GENERAL_FAILURE, &out, sizeof(out));
     return;
   }
+  case Op::XrUiLayer:
+    m_xr.uiLayer(m_lib, A((xr::UiLayerArgs *)nullptr));
+    r = REMIXAPI_ERROR_CODE_SUCCESS;
+    break;
   case Op::XrHaptic: {
     const auto &a = A((ArgsF4 *)nullptr);
     m_xr.haptic({a.v[0] > .5f ? 1u : 0u, a.v[1], a.v[2], a.v[3]});

@@ -8,6 +8,7 @@ EXPORTS
   openremix_bridge_XrFrame
   openremix_bridge_XrHaptic
   openremix_bridge_XrStart
+  openremix_bridge_XrUiLayer
   remixapi_AddSceneInstancesEXT
   remixapi_AutoInstancePersistentLights
   remixapi_ChangeSceneInstancesEXT

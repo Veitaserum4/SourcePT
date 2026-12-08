@@ -22,6 +22,8 @@ public:
   // Begins the headset's next frame (waits for it) and samples it.
   bool frame(xr::Snapshot &snapshot);
   void haptic(const xr::HapticArgs &args);
+  // The game's UI as the runtime's quad layer (remixapi_XrSetUiLayerEXT).
+  void uiLayer(HMODULE runtime, const xr::UiLayerArgs &args);
 
 private:
   struct State;

@@ -29,6 +29,8 @@
 #include <unordered_set>
 #include <string>
 #include <vector>
+#include <map>
+#include <array>
 
 namespace proxy::d3d {
 namespace {
@@ -798,6 +800,28 @@ bool hl2vrEyeTarget(int &w, int &h) {
       return false;
   }
   return eyeTarget(&w, &h) != FALSE;
+}
+
+// HL2VR: whether a render-target texture is its UI's (the menus and HUD it
+// shows in the headset as an overlay): one texel wider than the window (as
+// HL2VR makes it), not the eyes'. Its in-world panels have their own sizes.
+bool hl2vrUiTarget(const void *texture) {
+  int eyesW = 0, eyesH = 0;
+  if (!texture || !hl2vrEyeTarget(eyesW, eyesH))
+    return false;
+  const auto it = g_targetTextures.find(texture);
+  uint32_t w = 0, h = 0;
+  if (it == g_targetTextures.end() || !backBufferSize(w, h))
+    return false;
+  // (The window's own size is the engine's full-frame copies of the scene.)
+  const bool ui = it->second.height == h && it->second.width == w + 1 &&
+                  !(it->second.width == uint32_t(eyesW) && it->second.height == uint32_t(eyesH));
+  static const void *said = nullptr;
+  if (ui && said != texture) {
+    said = texture;
+    diag::stage("HL2VR: the UI target is %p (%ux%u)", texture, it->second.width, it->second.height);
+  }
+  return ui;
 }
 
 bool hl2vrLeftEye(uint32_t width, uint32_t height, const D3DVIEWPORT9 &viewport) {
@@ -1995,6 +2019,31 @@ bool captureDraw(D3DPRIMITIVETYPE type, INT baseVertex, UINT minIndex, UINT numV
   // eye's draws stay off target.
   if (!d.mainTarget && d.target && hl2vrLeftEye(d.targetWidth, d.targetHeight, g_viewport))
     d.mainTarget = true;
+  // Its menus and HUD, drawn into its UI target: the UI (as drawn over the
+  // window: a flat draw into a render-target texture is an effect's pass).
+  if (!d.mainTarget && d.target && hl2vrUiTarget(d.target)) {
+    d.mainTarget = true;
+    d.target = nullptr;
+  }
+  {
+    // HL2VR bring-up: draws per target size (2D: no depth test), said every
+    // 600 draws' worth of frames.
+    static std::map<uint64_t, std::array<uint32_t, 2>> counts;
+    static uint32_t draws = 0;
+    const uint64_t key = d.mainTarget && !d.target ? 0 : (uint64_t(d.targetWidth) << 32 | d.targetHeight);
+    auto &c = counts[key];
+    ++c[d.zEnable ? 0 : 1];
+    if (++draws % 20000 == 0) {
+      std::string text;
+      for (const auto &[k, n] : counts) {
+        char item[64];
+        std::snprintf(item, sizeof(item), " %ux%u:%u/%u", uint32_t(k >> 32), uint32_t(k), n[0], n[1]);
+        text += item;
+      }
+      diag::stage("HL2VR draws by target (3D/2D, 0x0 = back buffer):%s", text.c_str());
+      counts.clear();
+    }
+  }
 #endif
   d.scissor = g_scissor;
   d.scissorTest = g_renderStates[D3DRS_SCISSORTESTENABLE] != 0;
@@ -2044,8 +2093,11 @@ bool captureDraw(D3DPRIMITIVETYPE type, INT baseVertex, UINT minIndex, UINT numV
   // HL2VR's desktop mirror: an eye's image (a render target) drawn over the
   // back buffer. Taken as UI it covered the runtime's own view of the scene.
   if (g_renderTarget0 == g_backBuffer && d.texture0Target) {
+    // The mirror: the eyes' or the UI's target drawn over the window.
     int w = 0, h = 0;
-    if (hl2vrEyeTarget(w, h))
+    const auto it = g_targetTextures.find(g_texture0);
+    if (hl2vrEyeTarget(w, h) && it != g_targetTextures.end() &&
+        ((it->second.width == uint32_t(w) && it->second.height == uint32_t(h)) || hl2vrUiTarget(g_texture0)))
       return false;
   }
 #endif

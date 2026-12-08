@@ -91,6 +91,8 @@ struct Xr::State {
   std::array<XrPath, 2> hands{};
   std::array<XrSpace, 2> gripSpaces{}, aimSpaces{};
   XrSpace stage = XR_NULL_HANDLE, view = XR_NULL_HANDLE;
+  XrSpace local = XR_NULL_HANDLE; // the runtime's space (its quad layer's)
+  XrTime lastTime = 0;
   bool stageIsLocal = false; // no STAGE: LOCAL raised by kStandingHeight
   bool attached = false;
   uint64_t frames = 0;
@@ -358,6 +360,7 @@ void Xr::start(HMODULE runtime, xr::StartReply &reply) {
     if (s.session)
       s.destroySpaces();
     s.session = session;
+    s.local = reinterpret_cast<XrSpace>(handles.space);
     XrSessionActionSetsAttachInfo attach{XR_TYPE_SESSION_ACTION_SETS_ATTACH_INFO};
     attach.countActionSets = 1;
     attach.actionSets = &s.set;
@@ -401,6 +404,7 @@ bool Xr::frame(xr::Snapshot &out) {
   s.xrSyncActions(s.session, &sync);
 
   const XrTime time = frame.displayTime;
+  s.lastTime = time;
   const bool head = s.locate(s.view, time, out.head, out.headLinear, out.headAngular) != 0;
   // The eyes, located with the frame in the runtime's space: relative to its
   // head there, then placed on the head here.
@@ -496,6 +500,38 @@ void Xr::haptic(const xr::HapticArgs &args) {
   vibration.duration = args.seconds > 0 ? XrDuration(double(args.seconds) * 1e9) : XR_MIN_HAPTIC_DURATION;
   vibration.frequency = args.frequency > 0 ? args.frequency : XR_FREQUENCY_UNSPECIFIED;
   s.xrApplyHapticFeedback(s.session, &info, reinterpret_cast<const XrHapticBaseHeader *>(&vibration));
+}
+
+void Xr::uiLayer(HMODULE runtime, const xr::UiLayerArgs &args) {
+  auto &s = *m;
+  using SetUiLayerFn = remixapi_ErrorCode(REMIXAPI_CALL *)(const remixapi_XrUiLayerEXT *);
+  static const auto setUiLayer =
+      reinterpret_cast<SetUiLayerFn>(GetProcAddress(runtime, "remixapi_XrSetUiLayerEXT"));
+  if (!setUiLayer || !s.attached)
+    return;
+  remixapi_XrUiLayerEXT layer{};
+  layer.structSize = sizeof(layer);
+  layer.enabled = args.enabled;
+  layer.headLocked = args.headLocked;
+  layer.width = args.width > 0 ? args.width : 1.f;
+  std::memcpy(layer.pose, args.pose, sizeof(layer.pose));
+  if (args.enabled && !args.headLocked && s.local) {
+    // The runtime places the quad in its own space (LOCAL): the stage space's
+    // pose there, composed with the quad's in the stage space.
+    XrSpaceLocation location{XR_TYPE_SPACE_LOCATION};
+    if (XR_SUCCEEDED(s.xrLocateSpace(s.stage, s.local, s.lastTime, &location)) &&
+        (location.locationFlags & XR_SPACE_LOCATION_POSITION_VALID_BIT)) {
+      const XrPosef &p = location.pose;
+      const Quat stage{p.orientation.x, p.orientation.y, p.orientation.z, p.orientation.w};
+      const Vec3 moved = rotate(stage, {args.pose[0], args.pose[1], args.pose[2]});
+      const Quat turned = multiply(stage, {args.pose[3], args.pose[4], args.pose[5], args.pose[6]});
+      layer.pose[0] = p.position.x + moved[0], layer.pose[1] = p.position.y + moved[1],
+      layer.pose[2] = p.position.z + moved[2];
+      for (int i = 0; i < 4; ++i)
+        layer.pose[3 + i] = turned[i];
+    }
+  }
+  setUiLayer(&layer);
 }
 
 } // namespace bridge::host

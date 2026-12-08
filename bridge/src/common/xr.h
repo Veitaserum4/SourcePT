@@ -91,6 +91,16 @@ struct StartReply {
   char system[128];     // the headset's system name
 };
 
+// The game's UI in the headset (an overlay the game shows: the runtime's UI
+// quad layer, remixapi_XrSetUiLayerEXT).
+struct UiLayerArgs {
+  uint32_t enabled;
+  uint32_t headLocked; // the pose is relative to the head, else in the stage space
+  float pose[7];       // the quad's centre, facing +z
+  float width;         // meters
+};
+static_assert(sizeof(UiLayerArgs) == 40, "the same layout on x86 and x64");
+
 struct HapticArgs {
   uint32_t hand;      // 0 left, 1 right
   float amplitude;    // 0..1

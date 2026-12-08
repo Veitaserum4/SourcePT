@@ -1214,6 +1214,16 @@ __declspec(dllexport) remixapi_ErrorCode REMIXAPI_CALL openremix_bridge_XrHaptic
   return post(e);
 }
 
+// Where the game's UI is in the headset (an overlay it shows), or none.
+__declspec(dllexport) remixapi_ErrorCode REMIXAPI_CALL openremix_bridge_XrUiLayer(const bridge::xr::UiLayerArgs *args) {
+  if (!args)
+    return REMIXAPI_ERROR_CODE_INVALID_ARGUMENTS;
+  GUARD();
+  Encoder &e = begin(Op::XrUiLayer, sizeof(bridge::xr::UiLayerArgs));
+  e.setArgs(*args);
+  return post(e);
+}
+
 } // extern "C"
 
 BOOL WINAPI DllMain(HINSTANCE, DWORD reason, LPVOID reserved) {
