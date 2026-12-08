@@ -505,12 +505,10 @@ uint32_t textureCategories(const std::string &baseTexture, const std::vector<uin
   uint32_t found = 0;
   for (uint64_t h : candidates)
     found |= categories::lookup(h);
-#if defined(PROXY_GAME_HL2RTX)
-  if (!baseTexture.empty())
+  if (hl2rtxHashes() && !baseTexture.empty())
     for (const bool engine : {false, true})
       for (uint64_t h : textureHashes(vtfPath(baseTexture), engine, true))
         found |= categories::lookup(h);
-#endif
   return found;
 }
 
@@ -1598,20 +1596,16 @@ bool loadPropModel(const std::string &path, int skin, PropModel &out, bool lit =
       // Without a texture hash (format the proxy does not upload) the part
       // still draws, with the default material.
       const auto &candidates = g_world.materials[material].candidates;
-#if defined(PROXY_GAME_HL2RTX)
       // Half-Life 2 RTX's mesh keys hold the texture's XXH64 hash
       // (remix_output's meshKeyTextureHash), read once a material.
       static std::unordered_map<uint64_t, uint64_t> legacyKeys;
-      uint64_t textureHash = 0;
-      if (!candidates.empty()) {
+      uint64_t textureHash = candidates.empty() ? 0 : candidates[0];
+      if (hl2rtxHashes() && !candidates.empty()) {
         auto [it, added] = legacyKeys.try_emplace(candidates[0], 0);
         if (added)
           it->second = textureReplacementHash(g_world.materials[material].baseTexture, candidates[0]);
         textureHash = it->second ? it->second : candidates[0];
       }
-#else
-      const uint64_t textureHash = candidates.empty() ? 0 : candidates[0];
-#endif
       const size_t vtxMesh = vtxMeshOffset + size_t(m) * 9;
       const int32_t numGroups = i32(vtx, vtxMesh);
       const size_t groupOffset = vtxMesh + i32(vtx, vtxMesh + 4);

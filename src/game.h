@@ -555,3 +555,27 @@ inline std::string stockShaderName(const char *name) {
 inline HMODULE runtimeModule() { return GetModuleHandleW(kRuntimeModule); }
 
 } // namespace proxy::game
+
+// Whether replacement keys follow Half-Life 2 RTX's mod (captured with NVIDIA's
+// runtime hashing textures by XXH64: remix_output's meshKeyTextureHash): its
+// own build, HL2VR (Half-Life 2 content, whose DXVK stand-in loads with the
+// mod's client), or any build with OPENREMIX_PROXY_HL2RTX_HASHES=1 (0: never).
+inline bool hl2rtxHashes() {
+#if defined(PROXY_GAME_HL2RTX)
+  return true;
+#else
+  static const int forced = [] {
+    char v[8] = {};
+    return GetEnvironmentVariableA("OPENREMIX_PROXY_HL2RTX_HASHES", v, sizeof(v)) ? (v[0] != '0' ? 1 : 0) : -1;
+  }();
+  if (forced >= 0)
+    return forced != 0;
+  static bool hl2vr = false;
+  static uint32_t lookups = 0;
+  if (!hl2vr && (lookups++ & 1023) == 0) {
+    const HMODULE stub = GetModuleHandleA("dxvk_d3d9.dll");
+    hl2vr = stub && GetProcAddress(stub, "SourcePT_HL2VREyeTarget");
+  }
+  return hl2vr;
+#endif
+}

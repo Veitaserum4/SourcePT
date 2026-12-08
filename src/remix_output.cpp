@@ -847,15 +847,13 @@ void noteReplacementKey(uint64_t key, char kind = 'M') {
 // mat_<hash> keys use too (materialFor's replacement): its mesh keys hold that
 // hash, and none of them matched with XXH3.
 uint64_t meshKeyTextureHash(const void *texture) {
-#if defined(PROXY_GAME_HL2RTX)
+  if (!hl2rtxHashes())
+    return textureHash(texture);
   if (!texture)
     return 0;
   std::lock_guard<std::recursive_mutex> lock(g_textureLock);
   auto it = g_textures.find(texture);
   return it == g_textures.end() ? 0 : it->second->legacyHash;
-#else
-  return textureHash(texture);
-#endif
 }
 
 // Whether a D3D9 sampler state requests point (nearest) filtering (e.g. for
@@ -1574,13 +1572,11 @@ EmissiveMaterial *ensureEmissive(RemixTexture &t, const engine_materials::Shadin
   remixapi_MaterialInfoEmissionEXT emission = {};
   emission.sType = REMIXAPI_STRUCT_TYPE_MATERIAL_EMISSION_EXT;
   emission.suppressLightGeneration = !lights;
-#if defined(PROXY_GAME_HL2RTX)
   // Half-Life 2 RTX's mod replaces unlit materials too (its 2D sky's faces,
   // UnlitGeneric: mat_<hash> HDR maps), as dxvk-remix does whatever the
   // surface's shading: an emissive one keeps the key as well.
-  if (t.legacyHash)
+  if (hl2rtxHashes() && t.legacyHash)
     emission.pNext = &replacement;
-#endif
   remixapi_MaterialInfoSelfIlluminationEXT self = {};
   self.sType = REMIXAPI_STRUCT_TYPE_MATERIAL_SELF_ILLUMINATION_EXT;
   self.pNext = &emission;
@@ -7955,15 +7951,13 @@ void onDraw(const Draw &d) {
   if (boneCount > 1) {
     // Bone matrices map the bind pose straight to world space.
     uint32_t sent = boneCount;
-#if defined(PROXY_GAME_HL2RTX)
     // All the world matrices the engine has set, not only those this draw's
     // vertices name: a mod's skinned replacement indexes the palette as
     // dxvk-remix saw it, and can use bones the original strip does not (a
     // zombie's body on bone 54, its draw naming fewer). Short, the runtime
     // left the rest at identity: those vertices streaked to the origin.
-    if (g_ffDraw)
+    if (hl2rtxHashes() && g_ffDraw)
       sent = std::max(sent, g_ffDraw->boneRows);
-#endif
     inst.bones.resize(sent);
     std::memcpy(inst.bones.data(), boneRows(d), sent * sizeof(remixapi_Transform));
     static const float identity[3][4] = {{1, 0, 0, 0}, {0, 1, 0, 0}, {0, 0, 1, 0}};
