@@ -223,8 +223,9 @@ bool viewMatrices(float view[16], float projection[16]);
 bool isSkyDraw(const Draw &draw);
 
 // Half-Life 2 RTX's keys (game.h hl2rtxHashes) for a 2D sky face drawn with
-// an HDR material (skybox/<sky>_hdr<face>, mat_hdr_level 2): the texture of
-// its LDR face, what Half-Life 2 RTX's engine draws and its mod and rtx.conf
+// an HDR material (skybox/<sky>_hdr<face>, mat_hdr_level 2; the sky by the
+// map's skyname, the face by where it lies: this engine names no material
+// to the proxy): the texture of its LDR face, what Half-Life 2 RTX's engine draws and its mod and rtx.conf
 // key, when rtx.conf lists that sky (one of its faces) as sky textures. Drawn
 // as a sky instance with it, as there, the mod's replacement shows.
 // Returns whether it drew the draw so; false for any other draw (captured

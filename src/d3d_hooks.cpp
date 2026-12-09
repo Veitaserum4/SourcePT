@@ -2272,8 +2272,8 @@ bool captureDraw(D3DPRIMITIVETYPE type, INT baseVertex, UINT minIndex, UINT numV
 #if defined(PROXY_GAME_SDK2013SP_X32)
     // Half-Life 2 RTX's sky in HL2VR: a sky instance with its LDR face, as
     // that engine draws it, so its mod's replacement shows (hl2rtxSkyFace).
-    if (remix::drawHl2rtxSkyFace(d))
-      return false;
+    // Still captured: the capture lights the Forward+ bake (no dome then).
+    remix::drawHl2rtxSkyFace(d);
 #endif
     return true;
   }

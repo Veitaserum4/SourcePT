@@ -4245,6 +4245,9 @@ bool isSkyDraw(const Draw &d) {
          d.colorWrite;
 }
 
+// The map's 2D sky is Half-Life 2 RTX's sky instances (drawHl2rtxSkyFace): its
+// captures light the Forward+ bake only; a dome would be the background.
+bool g_hl2rtxSky = false;
 #if defined(PROXY_GAME_SDK2013SP_X32)
 namespace {
 // A VTF's largest image as D3D receives it from the engine (one frame, not a
@@ -4306,19 +4309,15 @@ bool vtfTopLevel(const std::vector<uint8_t> &vtf, CpuTexture &out) {
   return true;
 }
 
-const void *hl2rtxSkyFace(const char *material) {
-  if (!material || !hl2rtxHashes())
-    return nullptr;
-  static const char *const kFaces[6] = {"up", "dn", "lf", "rt", "ft", "bk"};
-  std::string name = material;
-  std::transform(name.begin(), name.end(), name.begin(), [](unsigned char c) { return char(std::tolower(c)); });
-  constexpr char kHdr[] = "_hdr";
-  if (name.rfind("skybox/", 0) != 0 || name.size() < 7 + 4 + 2 || name.compare(name.size() - 6, 4, kHdr) != 0)
-    return nullptr;
-  const std::string sky = name.substr(0, name.size() - 6), face = name.substr(name.size() - 2);
-  const int index = int(std::find_if(kFaces, kFaces + 6, [&](const char *f) { return face == f; }) - kFaces);
-  if (index == 6)
-    return nullptr;
+// sky: worldspawn's skyname; face: Source's +X, -X, +Y, -Y, +Z, -Z.
+const void *hl2rtxSkyFace(const std::string &skyName, int index) {
+  static const char *const kFaces[6] = {"rt", "lf", "bk", "ft", "up", "dn"};
+  std::string sky = "skybox/" + skyName;
+  std::transform(sky.begin(), sky.end(), sky.begin(), [](unsigned char c) { return char(std::tolower(c)); });
+  // Maps may name the HDR sky (Ravenholm: sky_day01_09_hdr), whose faces'
+  // LDR base textures (what an LDR engine draws) are the sky without it.
+  if (sky.size() > 4 && sky.compare(sky.size() - 4, 4, "_hdr") == 0)
+    sky.resize(sky.size() - 4);
   // Per sky, its six LDR faces' keys (nullptr: not listed, or not readable).
   // A sky is either all instances or all the dome: rtx.conf lists the faces
   // one sees (Ravenholm's has its 4x4 down face out of the list).
@@ -4329,10 +4328,12 @@ const void *hl2rtxSkyFace(const char *material) {
     std::array<const void *, 6> faces = {};
     CpuTexture images[6];
     bool listed = false;
+    int read = 0;
     for (int f = 0; f < 6; ++f) {
       std::vector<uint8_t> vtf;
       if (!fs::read("materials/" + sky + kFaces[f] + ".vtf", vtf) || !vtfTopLevel(vtf, images[f]))
         continue;
+      ++read;
       const uint64_t legacy = dxvk::legacyTextureHash(images[f].data.data(), images[f].data.size());
       listed = listed || (categories::lookup(legacy) & REMIXAPI_INSTANCE_CATEGORY_BIT_SKY) != 0;
     }
@@ -4347,21 +4348,64 @@ const void *hl2rtxSkyFace(const char *material) {
           faces[f] = keys.back().get();
       }
     }
-    diag::stage("Half-Life 2 RTX sky: %s %s", sky.c_str(),
-                       listed ? "drawn as sky instances with its LDR faces" : "not in rtx.skyBoxTextures (the dome)");
+    diag::stage("Half-Life 2 RTX sky: %s (%d of 6 LDR faces read) %s", sky.c_str(), read,
+                listed ? "drawn as sky instances with its LDR faces" : "not in rtx.skyBoxTextures (the dome)");
     found = skies.emplace(sky, faces).first;
   }
-  return found->second[index];
+  return index >= 0 && index < 6 ? found->second[index] : nullptr;
+}
+
+// A 2D sky draw's face: Source draws each face as its own quad around the
+// camera (R_DrawSkyBox), so the axis from the camera to the quad's middle.
+// -1 when it cannot tell.
+int skyDrawFace(const Draw &d) {
+  const auto *pos = findElement(d.elements, D3DDECLUSAGE_POSITION, 0);
+  if (!pos || pos->Stream >= 4 || pos->Type != D3DDECLTYPE_FLOAT3 || !d.streams[pos->Stream].data || !d.vsConstants)
+    return -1;
+  const auto &s = d.streams[pos->Stream];
+  double sum[3] = {};
+  uint32_t n = 0;
+  for (uint32_t v = d.minIndex; v < d.minIndex + d.numVertices && n < 64; ++v, ++n) {
+    const int64_t at = int64_t(s.offset) + (int64_t(d.baseVertex) + v) * s.stride + pos->Offset;
+    if (at < 0 || uint64_t(at) + 12 > s.size)
+      return -1;
+    float p[3];
+    std::memcpy(p, s.data + at, 12);
+    const float *m = d.vsConstants + kRegModel * 4; // model rows (the identity for the sky)
+    for (int r = 0; r < 3; ++r)
+      sum[r] += m[r * 4] * p[0] + m[r * 4 + 1] * p[1] + m[r * 4 + 2] * p[2] + m[r * 4 + 3];
+  }
+  if (!n)
+    return -1;
+  float view[16];
+  getMatrix(kMatrixView, view);
+  double camera[3];
+  for (int j = 0; j < 3; ++j) // row vectors: p * V; the camera maps to the origin
+    camera[j] = -(view[12] * view[j * 4] + view[13] * view[j * 4 + 1] + view[14] * view[j * 4 + 2]);
+  double direction[3];
+  for (int j = 0; j < 3; ++j)
+    direction[j] = sum[j] / n - camera[j];
+  int axis = 0;
+  for (int j = 1; j < 3; ++j)
+    if (std::fabs(direction[j]) > std::fabs(direction[axis]))
+      axis = j;
+  return axis * 2 + (direction[axis] < 0 ? 1 : 0);
 }
 } // namespace
 
 bool drawHl2rtxSkyFace(Draw &d) {
-  const void *face = hl2rtxSkyFace(engine_materials::currentName());
-  if (!face)
+  if (!hl2rtxHashes())
     return false;
-  d.texture0 = face;
-  d.categories |= REMIXAPI_INSTANCE_CATEGORY_BIT_SKY;
-  onDraw(d);
+  const std::string &sky = bsp::skyboxImages().name;
+  const int face = sky.empty() ? -1 : skyDrawFace(d);
+  const void *texture = face >= 0 ? hl2rtxSkyFace(sky, face) : nullptr;
+  if (!texture)
+    return false;
+  g_hl2rtxSky = true;
+  Draw instance = d;
+  instance.texture0 = texture;
+  instance.categories |= REMIXAPI_INSTANCE_CATEGORY_BIT_SKY;
+  onDraw(instance);
   return true;
 }
 #endif
@@ -4403,6 +4447,7 @@ uint32_t skyEpoch() { return g_skyEpoch; }
 // A new map: the dome of the previous one must not outlive it (a map whose
 // 2D sky is not drawn, or not yet, falls back to the sky light estimate).
 static void resetSky(const char *mapName) {
+  g_hl2rtxSky = false;
   g_styledBakeLights.reset(g_api);
   g_bakeSky.reset(g_api, mapName && *mapName ? XXH3_64bits(mapName, std::strlen(mapName)) | 1 : 0);
   if (g_skyDome)
@@ -4563,6 +4608,16 @@ void applySkyDome() {
   if (g_api.CreateTexture(&info, &texture) != REMIXAPI_ERROR_CODE_SUCCESS)
     return; // the next capture tries again
   static const float domeScale = envScale("OPENREMIX_PROXY_SKY_DOME_SCALE", 1.0f);
+  if (g_hl2rtxSky) {
+    if (g_skyDome) {
+      g_api.DestroyLight(g_skyDome);
+      g_skyDome = nullptr;
+    }
+    g_api.DestroyTexture(texture);
+    if (!g_bakeSky.capture(g_api, info, domeScale))
+      diag::stage("Map-load bake sky capture failed; a later changed sky capture will retry");
+    return;
+  }
   wchar_t path[32];
   std::swprintf(path, 32, L"0x%llx", static_cast<unsigned long long>(hash));
   remixapi_LightInfoDomeEXT dome = {};
