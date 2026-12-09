@@ -715,6 +715,7 @@ void createCpuTexture(const void *texture, CpuTexture &cpu) {
   const uint64_t contentHash = dxvk::textureHash(pixels.data(), pixels.size());
   const uint64_t legacyHash = dxvk::legacyTextureHash(pixels.data(), pixels.size());
   noteReplacementKey(contentHash, 'T');
+  noteReplacementKey(legacyHash, 'L');
   uint64_t opaqueHash = 0;
   if (cpu.format == D3DFMT_X8R8G8B8) {
     opaqueHash = dxvk::textureHash(pixels.data(), pixels.size());
@@ -838,6 +839,23 @@ void noteReplacementKey(uint64_t key, char kind = 'M') {
     fprintf(f, "%c %016llX\n", kind, static_cast<unsigned long long>(key));
     fclose(f);
   }
+}
+
+// The texture half of a draw's mesh replacement key (mesh_<hash> = geometry
+// XOR this). Half-Life 2 RTX's mod was captured with NVIDIA's runtime hashing
+// textures by XXH64 (rtx.useObsoleteHashOnTextureUpload), the hash its
+// mat_<hash> keys use too (materialFor's replacement): its mesh keys hold that
+// hash, and none of them matched with XXH3.
+uint64_t meshKeyTextureHash(const void *texture) {
+#if defined(PROXY_GAME_HL2RTX)
+  if (!texture)
+    return 0;
+  std::lock_guard<std::recursive_mutex> lock(g_textureLock);
+  auto it = g_textures.find(texture);
+  return it == g_textures.end() ? 0 : it->second->legacyHash;
+#else
+  return textureHash(texture);
+#endif
 }
 
 // Whether a D3D9 sampler state requests point (nearest) filtering (e.g. for
@@ -1556,6 +1574,13 @@ EmissiveMaterial *ensureEmissive(RemixTexture &t, const engine_materials::Shadin
   remixapi_MaterialInfoEmissionEXT emission = {};
   emission.sType = REMIXAPI_STRUCT_TYPE_MATERIAL_EMISSION_EXT;
   emission.suppressLightGeneration = !lights;
+#if defined(PROXY_GAME_HL2RTX)
+  // Half-Life 2 RTX's mod replaces unlit materials too (its 2D sky's faces,
+  // UnlitGeneric: mat_<hash> HDR maps), as dxvk-remix does whatever the
+  // surface's shading: an emissive one keeps the key as well.
+  if (t.legacyHash)
+    emission.pNext = &replacement;
+#endif
   remixapi_MaterialInfoSelfIlluminationEXT self = {};
   self.sType = REMIXAPI_STRUCT_TYPE_MATERIAL_SELF_ILLUMINATION_EXT;
   self.pNext = &emission;
@@ -2953,6 +2978,9 @@ uint64_t timedGeometryHash(const Draw &d) {
   return dxvk::geometryHash(d);
 }
 
+// buildMesh's *boneCount for a mesh on one bone: 1 | bone << kRigidBoneShift.
+constexpr uint32_t kRigidBoneShift = 16;
+
 remixapi_MeshHandle buildMesh(const Draw &d, uint64_t hash, uint32_t bonesPerVertex, uint32_t *boneCount,
                               float normalOffset = 0, bool vertexColors = false, bool keepBlack = false,
                               float faceNormalSign = 1, bool *usedFaceNormals = nullptr, float flex = 0,
@@ -3220,7 +3248,7 @@ remixapi_MeshHandle buildMesh(const Draw &d, uint64_t hash, uint32_t bonesPerVer
   // with the last weight implied; the shader's bone count selects how many apply.
   std::vector<float> weights;
   std::vector<uint32_t> bones;
-  uint32_t maxBone = 0, maxWeightedBone = 0;
+  uint32_t maxBone = 0, maxWeightedBone = 0, minWeightedBone = UINT32_MAX;
   if (bonesPerVertex) {
     weights.resize(size_t(count) * bonesPerVertex);
     bones.resize(weights.size());
@@ -3261,8 +3289,10 @@ remixapi_MeshHandle buildMesh(const Draw &d, uint64_t hash, uint32_t bonesPerVer
           weights[size_t(v) * bonesPerVertex + j] = weight;
           bones[size_t(v) * bonesPerVertex + j] = bone;
           maxBone = std::max(maxBone, bone);
-          if (weight > 0)
+          if (weight > 0) {
             maxWeightedBone = std::max(maxWeightedBone, bone);
+            minWeightedBone = std::min(minWeightedBone, bone);
+          }
         }
         continue;
       }
@@ -3312,8 +3342,10 @@ remixapi_MeshHandle buildMesh(const Draw &d, uint64_t hash, uint32_t bonesPerVer
         weights[size_t(v) * bonesPerVertex + k] = w[k];
         bones[size_t(v) * bonesPerVertex + k] = bone;
         maxBone = std::max(maxBone, bone);
-        if (weights[size_t(v) * bonesPerVertex + k] > 0)
+        if (weights[size_t(v) * bonesPerVertex + k] > 0) {
           maxWeightedBone = std::max(maxWeightedBone, bone);
+          minWeightedBone = std::min(minWeightedBone, bone);
+        }
       }
     }
     if (maxBone >= boneLimit()) {
@@ -3461,7 +3493,13 @@ remixapi_MeshHandle buildMesh(const Draw &d, uint64_t hash, uint32_t bonesPerVer
   // by that matrix as its instance transform. One mesh and one acceleration
   // structure for all its instances, rigid motion vectors, and nothing for
   // the runtime to skin or to treat as a deforming surface.
-  const bool rigid = bonesPerVertex && maxWeightedBone == 0;
+  // So is a mesh on any one bone (a view model's crowbar on its "base" bone,
+  // the model's 47th): placed by that bone's matrix, as the draw's first
+  // matrix in a palette of the strip's own bones (dxvk-remix's world matrix
+  // 0) would be. A replacement of it, authored over the bind pose, then goes
+  // where the mesh is drawn (*boneCount: 1 | bone << kRigidBoneShift).
+  const bool rigid = bonesPerVertex && (maxWeightedBone == 0 || minWeightedBone == maxWeightedBone);
+  const uint32_t rigidBone = rigid ? maxWeightedBone : 0;
   if (bonesPerVertex && !rigid) {
     surface.skinning_hasvalue = 1;
     surface.skinning_value.bonesPerVertex = bonesPerVertex;
@@ -3471,7 +3509,7 @@ remixapi_MeshHandle buildMesh(const Draw &d, uint64_t hash, uint32_t bonesPerVer
     surface.skinning_value.blendIndices_count = uint32_t(bones.size());
   }
   if (boneCount) // 1: rigid (see above)
-    *boneCount = !bonesPerVertex ? 0 : rigid ? 1 : std::max(maxBone + 1, 2u);
+    *boneCount = !bonesPerVertex ? 0 : rigid ? 1 | rigidBone << kRigidBoneShift : std::max(maxBone + 1, 2u);
   remixapi_MeshInfo info = {};
   info.sType = REMIXAPI_STRUCT_TYPE_MESH_INFO;
   info.hash = hash ? hash : 1;
@@ -6804,7 +6842,11 @@ void onDraw(const Draw &d) {
   uint32_t categories = remixCategories(d.forkCategories) | g_markerCategories;
   // rtx.conf texture categories, by the base texture's dxvk hash.
   const uint64_t baseTextureHash = textureHash(d.texture0);
+  const uint64_t keyTextureHash = meshKeyTextureHash(d.texture0);
   categories |= categories::lookup(baseTextureHash);
+  // (Half-Life 2 RTX's rtx.conf may list the XXH64 hash: see meshKeyTextureHash.)
+  if (keyTextureHash != baseTextureHash)
+    categories |= categories::lookup(keyTextureHash);
   if (categories & (REMIXAPI_INSTANCE_CATEGORY_BIT_IGNORE | REMIXAPI_INSTANCE_CATEGORY_BIT_HIDDEN)) {
     ++g_stats.ignored;
     return;
@@ -7746,6 +7788,9 @@ void onDraw(const Draw &d) {
 
   Instance inst;
   inst.mesh = mesh;
+  // A rigid mesh's bone (buildMesh: 1 | bone << kRigidBoneShift).
+  const uint32_t rigidBone = boneCount >> kRigidBoneShift;
+  boneCount &= (1u << kRigidBoneShift) - 1;
 #ifdef PROXY_GAME_PORTAL2
   if (portal2::enabled())
     if (const char *name = engine_materials::currentName())
@@ -8022,19 +8067,33 @@ void onDraw(const Draw &d) {
   }();
   inst.cameraCullBack = cullModels && !d.blend && !inst.singleSided && d.cullMode == D3DCULL_CCW;
   inst.categories = categories;
-  inst.replacementHash = geometry ? geometry ^ baseTextureHash : 0;
+  inst.replacementHash = geometry ? geometry ^ keyTextureHash : 0;
   inst.persistent = !transientDraw;
   noteReplacementKey(inst.replacementHash);
   inst.texture0 = d.texture0;
   if (boneCount > 1) {
     // Bone matrices map the bind pose straight to world space.
-    inst.bones.resize(boneCount);
-    std::memcpy(inst.bones.data(), boneRows(d), boneCount * sizeof(remixapi_Transform));
+    uint32_t sent = boneCount;
+#if defined(PROXY_GAME_HL2RTX)
+    // All the world matrices the engine has set, not only those this draw's
+    // vertices name: a mod's skinned replacement indexes the palette as
+    // dxvk-remix saw it, and can use bones the original strip does not (a
+    // zombie's body on bone 54, its draw naming fewer). Short, the runtime
+    // left the rest at identity: those vertices streaked to the origin.
+    if (g_ffDraw)
+      sent = std::max(sent, g_ffDraw->boneRows);
+#endif
+    inst.bones.resize(sent);
+    std::memcpy(inst.bones.data(), boneRows(d), sent * sizeof(remixapi_Transform));
     static const float identity[3][4] = {{1, 0, 0, 0}, {0, 1, 0, 0}, {0, 0, 1, 0}};
     std::memcpy(inst.transform, identity, sizeof(inst.transform));
   } else {
-    // The model matrix, which is also bone 0 (a rigid studio model's only one).
-    std::memcpy(inst.transform, d.vsConstants + kRegModel * 4, sizeof(inst.transform));
+    // The model matrix, which is also bone 0 (a rigid studio model's only one),
+    // or the one bone a mesh's vertices are on.
+    if (rigidBone && rigidBone < boneLimit())
+      std::memcpy(inst.transform, boneRows(d) + size_t(rigidBone) * 12, sizeof(inst.transform));
+    else
+      std::memcpy(inst.transform, d.vsConstants + kRegModel * 4, sizeof(inst.transform));
     g_stats.rigidModels += boneCount == 1;
   }
   inst.view = instanceView;
@@ -10570,6 +10629,7 @@ void onTextureUpload(const void *texture, uint32_t width, uint32_t height, D3DFO
   const uint64_t contentHash = dxvk::textureHash(pixels.data(), pixels.size());
   const uint64_t legacyHash = dxvk::legacyTextureHash(pixels.data(), pixels.size());
   noteReplacementKey(contentHash, 'T');
+  noteReplacementKey(legacyHash, 'L');
   if (format == D3DFMT_DXT3)
     formats::transcodeBC2toBC3(pixels.data(), pixels.size());
   // The X bytes are whatever the engine's conversion left there (unwritten

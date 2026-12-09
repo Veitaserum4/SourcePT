@@ -175,10 +175,31 @@ uint64_t imageBytes(remixapi_Format format, uint32_t w, uint32_t h) {
   }
 }
 
+// Input the game's window gave while the lock was held: InjectInputEXT runs
+// in the window procedure, which the client also enters while it waits for
+// the host holding the lock (waitFor dispatches sent messages: Alt+Tab's
+// focus changes). The lock is not re-entrant; waiting for it there hung the
+// game. Such input is kept here and sent by the next call that holds it.
+SRWLOCK g_pendingLock = SRWLOCK_INIT;
+std::vector<proto::ArgsInput> g_pendingInput;
+
+void flushPendingInput() {
+  std::vector<proto::ArgsInput> pending;
+  AcquireSRWLockExclusive(&g_pendingLock);
+  pending.swap(g_pendingInput);
+  ReleaseSRWLockExclusive(&g_pendingLock);
+  for (const auto &input : pending) {
+    Encoder &e = begin(Op::InjectInput, sizeof(proto::ArgsInput));
+    e.setArgs(input);
+    post(e);
+  }
+}
+
 #define GUARD()                                                                                                \
   Lock guard;                                                                                                  \
   if (!ready())                                                                                                \
-  return REMIXAPI_ERROR_CODE_NOT_INITIALIZED
+    return REMIXAPI_ERROR_CODE_NOT_INITIALIZED;                                                                \
+  flushPendingInput()
 
 // GUARD() for an optional runtime export (proto::RuntimeExport).
 #define GUARD_EXPORT(bit)                                                                                      \
@@ -436,12 +457,19 @@ static remixapi_ErrorCode REMIXAPI_CALL destroyTexture(remixapi_TextureHandle ha
 }
 
 REMIXAPI remixapi_UIState REMIXAPI_CALL remixapi_GetUIState(void) {
-  Lock guard;
-  if (!ready())
-    return REMIXAPI_UI_STATE_NONE;
+  // Asked from the game's window procedure: never waits for the lock (see
+  // g_pendingInput). The answer is one atomic in the shared header, whose
+  // mapping lives as long as the transport, so it is read without the lock
+  // when another call holds it.
+  const bool locked = TryAcquireSRWLockExclusive(&state().lock);
+  remixapi_UIState ui = REMIXAPI_UI_STATE_NONE;
   // The state after the last frame the host executed (proto::Header): no
   // round trip, which would wait for the queued frames.
-  return static_cast<remixapi_UIState>(state().transport.header()->uiState.load(std::memory_order_acquire));
+  if (ready())
+    ui = static_cast<remixapi_UIState>(state().transport.header()->uiState.load(std::memory_order_acquire));
+  if (locked)
+    ReleaseSRWLockExclusive(&state().lock);
+  return ui;
 }
 
 REMIXAPI remixapi_ErrorCode REMIXAPI_CALL remixapi_SetUIState(remixapi_UIState ui) {
@@ -1007,9 +1035,25 @@ remixapi_SetVisibilityPartitionEXT(const remixapi_VisibilityPartitionEXT *partit
 // 5 focus (down: gained). Coordinates are client pixels.
 REMIXAPI remixapi_ErrorCode REMIXAPI_CALL remixapi_bridge_InjectInputEXT(uint32_t type, uint32_t code, uint32_t down,
                                                                          int32_t x, int32_t y, float wheel) {
-  GUARD();
+  const proto::ArgsInput input{type, code, down, 0, x, y, wheel, 0};
+  // Called from the window procedure: never waits for the lock (see
+  // g_pendingInput). Held, by this thread waiting for the host or by
+  // another, the input goes with the next call.
+  if (!TryAcquireSRWLockExclusive(&state().lock)) {
+    AcquireSRWLockExclusive(&g_pendingLock);
+    if (g_pendingInput.size() < 4096)
+      g_pendingInput.push_back(input);
+    ReleaseSRWLockExclusive(&g_pendingLock);
+    return REMIXAPI_ERROR_CODE_SUCCESS;
+  }
+  struct Unlock {
+    ~Unlock() { ReleaseSRWLockExclusive(&state().lock); }
+  } unlock;
+  if (!ready())
+    return REMIXAPI_ERROR_CODE_NOT_INITIALIZED;
+  flushPendingInput();
   Encoder &e = begin(Op::InjectInput, sizeof(proto::ArgsInput));
-  e.setArgs(proto::ArgsInput{type, code, down, 0, x, y, wheel, 0});
+  e.setArgs(input);
   return post(e);
 }
 
