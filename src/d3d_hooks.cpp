@@ -2268,8 +2268,15 @@ bool captureDraw(D3DPRIMITIVETYPE type, INT baseVertex, UINT minIndex, UINT numV
   if (it != g_shadows.end())
     d.indices = {it->second.data.data(), uint32_t(it->second.data.size()), it->second.is32, g_indices,
                  it->second.version, it->second.dynamic};
-  if (!fixedFunction && remix::isSkyDraw(d)) // the capture replays the draw with its shader's constants
+  if (!fixedFunction && remix::isSkyDraw(d)) { // the capture replays the draw with its shader's constants
+#if defined(PROXY_GAME_SDK2013SP_X32)
+    // Half-Life 2 RTX's sky in HL2VR: a sky instance with its LDR face, as
+    // that engine draws it, so its mod's replacement shows (hl2rtxSkyFace).
+    if (remix::drawHl2rtxSkyFace(d))
+      return false;
+#endif
     return true;
+  }
 #if defined(PROXY_GAME_SDK2013SP_X32)
   // HL2VR's desktop mirror: an eye's image (a render target) drawn over the
   // back buffer. Taken as UI it covered the runtime's own view of the scene.

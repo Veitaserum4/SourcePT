@@ -145,19 +145,48 @@ void PROXY_THISCALL renderOverlays(void *self, int sortGroup) {
 using DrawModelExecuteFn = void(PROXY_THISCALL *)(void *, const void *, const void *, void *);
 DrawModelExecuteFn g_drawModelExecute = nullptr;
 
+// The model's skinning matrices as studiorender makes them (its
+// ComputePoseToWorld): each bone's bone-to-world (the engine's bone setup,
+// bones) times its pose-to-bone (mstudiobone_t, 216 bytes, at +96).
+// Half-Life 2 RTX's engine loads every one into D3D's world matrices, by
+// studio bone, and its mod's skinned replacements index them so: this
+// engine's draws name only a strip's own hardware slots (remix_output's
+// g_boneRemap). 0: none (a single bone, or no bone setup given).
+uint32_t modelBones(const uint8_t *header, const float *bones) {
+  int32_t version = 0, count = 0, index = 0;
+  std::memcpy(&version, header + 4, 4);
+  std::memcpy(&count, header + 156, 4); // studiohdr_t::numbones, boneindex
+  std::memcpy(&index, header + 160, 4);
+  if (!bones || version < 44 || version > 49 || count < 2 || count > 256 || index <= 0)
+    return 0;
+  static thread_local std::vector<float> rows;
+  rows.resize(size_t(count) * 12);
+  for (int32_t b = 0; b < count; ++b) {
+    const float *world = bones + size_t(b) * 12, *pose = reinterpret_cast<const float *>(header + index + b * 216 + 96);
+    float *out = rows.data() + size_t(b) * 12;
+    for (int i = 0; i < 3; ++i)
+      for (int j = 0; j < 4; ++j)
+        out[i * 4 + j] = world[i * 4] * pose[j] + world[i * 4 + 1] * pose[4 + j] + world[i * 4 + 2] * pose[8 + j] +
+                         (j == 3 ? world[i * 4 + 3] : 0.0f);
+  }
+  return proxy::remix::storeModelBones(rows.data(), uint32_t(count));
+}
+
 void PROXY_THISCALL drawModelExecute(void *self, const void *state, const void *info, void *bones) {
   // DrawModelState_t::m_pStudioHdr (first), studiohdr_t::name at +12.
   const char *name = nullptr;
+  const uint8_t *header = nullptr;
   if (state && hl2rtxHashes())
-    if (const auto *header = *static_cast<const uint8_t *const *>(state)) {
+    if ((header = *static_cast<const uint8_t *const *>(state))) {
       const char *candidate = reinterpret_cast<const char *>(header + 12);
       const void *end = std::memchr(candidate, 0, 64);
       if (end && static_cast<const char *>(end) - candidate > 4)
         name = candidate;
     }
   if (name) {
-    char text[96];
-    std::snprintf(text, sizeof(text), "openremix:model %s", name);
+    char text[112];
+    std::snprintf(text, sizeof(text), "openremix:model %s %u", name,
+                  modelBones(header, static_cast<const float *>(bones)));
     marker(text);
   }
   g_drawModelExecute(self, state, info, bones);

@@ -102,6 +102,7 @@ struct Draw {
   uint32_t targetWidth = 0, targetHeight = 0, targetFormat = 0;
   bool texture0Target = false;
   uint32_t forkCategories = 0; // dxvk-remix fork InstanceCategories (render state 42, set by l4d2-rtx)
+  uint32_t categories = 0;     // REMIXAPI_INSTANCE_CATEGORY_BIT_* the proxy itself adds
   // For host passes (screen-space effects replayed by the runtime).
   const void *const *textures = nullptr;        // the 16 pixel samplers' textures
   uint32_t textureTargets = 0;                  // bit n: textures[n] is a render-target texture
@@ -204,6 +205,13 @@ void onSetLights(int count, const void *lights);
 // Returns whether the marker was one of these.
 bool onMarker(const char *text);
 
+// The skinning matrices of the model the engine is about to draw (3x4 rows,
+// 12 floats a bone, in studio bone order: Half-Life 2 RTX's keys, game.h
+// hl2rtxHashes): kept for its draws, which may come later on the material
+// system's thread. Returns the ticket its "openremix:model <name> <ticket>"
+// marker names (0: not kept).
+uint32_t storeModelBones(const float *rows, uint32_t bones);
+
 // Supplies the real shader API object for matrix queries (GetMatrix).
 void setShaderApi(void *realShaderApi);
 
@@ -213,6 +221,15 @@ bool viewMatrices(float view[16], float projection[16]);
 // Whether a draw belongs to the 2D skybox (dynamic-buffer opaque draws inside
 // IVRenderView::DrawWorldLists): captured by the D3D hooks, not submitted.
 bool isSkyDraw(const Draw &draw);
+
+// Half-Life 2 RTX's keys (game.h hl2rtxHashes) for a 2D sky face drawn with
+// an HDR material (skybox/<sky>_hdr<face>, mat_hdr_level 2): the texture of
+// its LDR face, what Half-Life 2 RTX's engine draws and its mod and rtx.conf
+// key, when rtx.conf lists that sky (one of its faces) as sky textures. Drawn
+// as a sky instance with it, as there, the mod's replacement shows.
+// Returns whether it drew the draw so; false for any other draw (captured
+// into the dome as before).
+bool drawHl2rtxSkyFace(Draw &draw);
 
 // The 2D skybox as six BGRA faces (proxy::sky::faceBasis, kFaceSize square):
 // becomes the dome light (environment and background). Returns whether the

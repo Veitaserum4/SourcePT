@@ -28,6 +28,7 @@
 #endif
 #include "particles.h"
 #include "shader_tables.h"
+#include "source_fs.h"
 #include "texture_categories.h"
 #include "vb_origins.h"
 #ifdef PROXY_GAME_GMOD
@@ -2508,10 +2509,173 @@ uint64_t hl2rtxModelGeometry(const Draw &d, uint64_t geometry) {
   return best;
 }
 
+// Half-Life 2 RTX's skinned replacements index bones by studio bone: its
+// engine draws .sw.vtx strips, which change no hardware bones, and sets all
+// of a model's bones as D3D world matrices. This engine draws .dx90.vtx
+// strips, whose vertices name the palette slots their bone state changes
+// fill (the classic zombie's slot 0 is its bone 12): a replacement skinned by
+// that palette came apart. While such a draw is converted, its vertices name
+// studio bones (g_boneRemap: buildMesh) and its palette is the model's whole
+// (g_studioBones: boneRows): the draw's own slots from its constants, the
+// others from the engine's bone setup (g_markerBones, storeModelBones).
+std::vector<float> g_markerBones; // the model being drawn's, studio order (empty: none)
+const std::vector<int16_t> *g_boneRemap = nullptr;
+uint32_t g_unknownStudioBone = 0; // for a slot no strip set
+std::vector<float> g_studioBones;
+uint32_t g_studioBoneCount = 0;
+struct StudioBoneStats {
+  std::atomic<uint32_t> draws{0}, engineBones{0}, engineDiffers{0};
+} g_studioBoneStats;
+
+// The ring of storeModelBones: tickets name slots until the ring comes round.
+struct ModelBones {
+  uint32_t ticket = 0;
+  std::vector<float> rows;
+};
+std::mutex g_modelBonesLock;
+std::array<ModelBones, 2048> g_modelBones;
+uint32_t g_modelBonesTicket = 0;
+
+void takeModelBones(uint32_t ticket) {
+  g_markerBones.clear();
+  if (!ticket)
+    return;
+  std::lock_guard<std::mutex> lock(g_modelBonesLock);
+  const auto &slot = g_modelBones[ticket % g_modelBones.size()];
+  if (slot.ticket == ticket)
+    g_markerBones = slot.rows;
+}
+
+// The draw's .dx90.vtx strip in the model being drawn (bsp::modelStrips with
+// dx90Bones): the strip with its index count and vertex range whose first
+// vertex is the draw's. Its slots' studio bones; nullptr when none.
+const std::vector<int16_t> *hl2rtxStripBones(const Draw &d) {
+  if (g_markerModel.empty() || d.type != D3DPT_TRIANGLELIST || !d.indices.data || !d.primCount)
+    return nullptr;
+  static std::unordered_map<std::string, std::vector<bsp::ModelStrip>> models;
+  static std::unordered_map<uint64_t, const std::vector<int16_t> *> resolved;
+  struct Placed {
+    const void *ib, *vb;
+    uint32_t ibVersion, vbVersion, startIndex, primCount, offset;
+    int baseVertex;
+  };
+  const auto *pos = findElement(d.elements, D3DDECLUSAGE_POSITION, 0);
+  if (!pos || pos->Stream >= 4 || !d.streams[pos->Stream].data)
+    return nullptr;
+  const auto &s = d.streams[pos->Stream];
+  const Placed placed = {d.indices.buffer, s.buffer,     d.indices.version, s.version,
+                         d.startIndex,     d.primCount,  s.offset,          d.baseVertex};
+  static_assert(sizeof(Placed) == 2 * sizeof(void *) + 6 * 4, "hashed as bytes: no padding");
+  const uint64_t key =
+      XXH3_64bits_withSeed(&placed, sizeof(placed), XXH3_64bits(g_markerModel.data(), g_markerModel.size()));
+  if (auto it = resolved.find(key); it != resolved.end())
+    return it->second;
+  auto found = models.find(g_markerModel);
+  if (found == models.end()) {
+    std::vector<bsp::ModelStrip> strips;
+    bsp::modelStrips("models/" + g_markerModel, strips, true);
+    found = models.emplace(g_markerModel, std::move(strips)).first;
+  }
+  const uint32_t count = d.primCount * 3, width = d.indices.is32 ? 4 : 2;
+  const std::vector<int16_t> *best = nullptr;
+  if (size_t(d.startIndex + count) * width <= d.indices.size) {
+    uint32_t low = UINT32_MAX, high = 0, firstIndex = 0;
+    for (uint32_t i = 0; i < count; ++i) {
+      uint32_t index = 0;
+      std::memcpy(&index, d.indices.data + size_t(d.startIndex + i) * width, width);
+      if (!i)
+        firstIndex = index;
+      low = std::min(low, index);
+      high = std::max(high, index);
+    }
+    float first[3] = {};
+    const int64_t at = int64_t(s.offset) + (int64_t(d.baseVertex) + firstIndex) * s.stride + pos->Offset;
+    if (at >= 0 && uint64_t(at) + 12 <= s.size)
+      std::memcpy(first, s.data + at, 12);
+    float bestDistance = 1e-4f; // the same vertex, as the VVD has it
+    for (const auto &strip : found->second) {
+      if (strip.indexCount != count || strip.vertexCount != high - low + 1 || strip.bones.empty())
+        continue;
+      float distance = 0;
+      for (int k = 0; k < 3; ++k)
+        distance += (strip.first[k] - first[k]) * (strip.first[k] - first[k]);
+      if (distance < bestDistance)
+        bestDistance = distance, best = &strip.bones;
+    }
+  }
+  resolved.emplace(key, best);
+  return best;
+}
+
+// Makes the draw's palette the model's in studio order (see g_boneRemap).
+void useStudioBones(const Draw &d, const std::vector<int16_t> &slots) {
+  const float *palette = d.vsConstants + kRegModel * 4;
+  uint32_t count = uint32_t(g_markerBones.size() / 12);
+  for (size_t slot = 0; slot < slots.size() && slot < kMaxBones; ++slot)
+    count = std::max<uint32_t>(count, uint32_t(slots[slot] + 1));
+  if (!count)
+    return;
+  g_studioBones.assign(size_t(count) * 12, 0.0f);
+  std::vector<uint8_t> known(count, 0);
+  if (g_markerBones.size() == size_t(count) * 12) {
+    std::copy(g_markerBones.begin(), g_markerBones.end(), g_studioBones.begin());
+    std::fill(known.begin(), known.end(), 1);
+  }
+  // The draw's own slots, exactly what it is drawn with. The engine's bone
+  // setup must agree with them there; where it does not, it is not used.
+  float worst = 0;
+  int first = -1;
+  for (size_t slot = 0; slot < slots.size() && slot < kMaxBones; ++slot) {
+    if (slots[slot] < 0)
+      continue;
+    float *bone = &g_studioBones[size_t(slots[slot]) * 12];
+    const float *own = palette + slot * 12;
+    if (known[size_t(slots[slot])])
+      for (int k = 0; k < 12; ++k)
+        worst = std::max(worst, std::fabs(bone[k] - own[k]) / (1.0f + std::fabs(own[k])));
+    if (first < 0)
+      first = slots[slot];
+  }
+  const bool engine = !g_markerBones.empty() && worst < 1e-3f;
+  g_studioBoneStats.draws++;
+  g_studioBoneStats.engineBones += engine;
+  if (!g_markerBones.empty() && !engine) {
+    g_studioBoneStats.engineDiffers++;
+    static bool reported = false;
+    if (!std::exchange(reported, true))
+      diag::stage("Half-Life 2 RTX bones: the engine's bone setup differs from %s's draw (%.4g): its own slots only",
+                  g_markerModel.c_str(), worst);
+    std::fill(known.begin(), known.end(), 0);
+  }
+  for (size_t slot = 0; slot < slots.size() && slot < kMaxBones; ++slot)
+    if (slots[slot] >= 0) {
+      std::memcpy(&g_studioBones[size_t(slots[slot]) * 12], palette + slot * 12, 12 * sizeof(float));
+      known[size_t(slots[slot])] = 1;
+    }
+  // Bones neither gives stay with the draw's first, not at the origin.
+  if (first >= 0)
+    for (uint32_t b = 0; b < count; ++b)
+      if (!known[b])
+        std::memcpy(&g_studioBones[size_t(b) * 12], &g_studioBones[size_t(first) * 12], 12 * sizeof(float));
+  g_unknownStudioBone = first >= 0 ? uint32_t(first) : 0;
+  g_boneRemap = &slots;
+  g_studioBoneCount = count;
+}
+
+// buildMesh: a vertex's bone (a palette slot) as the palette is (g_boneRemap).
+uint32_t paletteBone(uint32_t slot) {
+  if (!g_boneRemap)
+    return slot;
+  return slot < g_boneRemap->size() && (*g_boneRemap)[slot] >= 0 ? uint32_t((*g_boneRemap)[slot])
+                                                                  : g_unknownStudioBone;
+}
+
 // The draw's bones as cModel's rows, and how many it can index: a shader
 // draw's registers (kMaxBones), a fixed-function draw's world matrices.
-const float *boneRows(const Draw &d) { return g_ffDraw ? g_ffDraw->bones : d.vsConstants + kRegModel * 4; }
-uint32_t boneLimit() { return g_ffDraw ? g_ffDraw->boneRows : kMaxBones; }
+const float *boneRows(const Draw &d) {
+  return g_ffDraw ? g_ffDraw->bones : g_studioBoneCount ? g_studioBones.data() : d.vsConstants + kRegModel * 4;
+}
+uint32_t boneLimit() { return g_ffDraw ? g_ffDraw->boneRows : g_studioBoneCount ? g_studioBoneCount : kMaxBones; }
 // Fixed-function draws (fixed_function.h): what they were, what was made of
 // them, per statistics interval.
 struct FixedFunctionStats {
@@ -3389,7 +3553,7 @@ remixapi_MeshHandle buildMesh(const Draw &d, uint64_t hash, uint32_t bonesPerVer
       for (uint32_t k = 0; k < bonesPerVertex; ++k)
         w[k] = sum > 0 ? w[k] / sum : (k == 0 ? 1.0f : 0.0f);
       for (uint32_t k = 0; k < bonesPerVertex; ++k) {
-        const uint32_t bone = bi ? bi[k] : 0;
+        const uint32_t bone = paletteBone(bi ? bi[k] : 0);
         weights[size_t(v) * bonesPerVertex + k] = w[k];
         bones[size_t(v) * bonesPerVertex + k] = bone;
         maxBone = std::max(maxBone, bone);
@@ -4080,6 +4244,127 @@ bool isSkyDraw(const Draw &d) {
   return g_ready && g_worldLists > 0 && g_portalWorldLists == 0 && d.mainTarget && !d.blend && d.streams[0].dynamic &&
          d.colorWrite;
 }
+
+#if defined(PROXY_GAME_SDK2013SP_X32)
+namespace {
+// A VTF's largest image as D3D receives it from the engine (one frame, not a
+// cube map): BGR888 widened to X8R8G8B8 with the X byte 0xff, which is what
+// Half-Life 2 RTX's hashes of its sky faces were made from.
+bool vtfTopLevel(const std::vector<uint8_t> &vtf, CpuTexture &out) {
+  if (vtf.size() < 64 || std::memcmp(vtf.data(), "VTF", 4) != 0)
+    return false;
+  uint16_t width = 0, height = 0, frames = 0;
+  uint32_t flags = 0, header = 0;
+  int32_t format = -1;
+  std::memcpy(&header, vtf.data() + 12, 4);
+  std::memcpy(&width, vtf.data() + 16, 2);
+  std::memcpy(&height, vtf.data() + 18, 2);
+  std::memcpy(&flags, vtf.data() + 20, 4);
+  std::memcpy(&frames, vtf.data() + 24, 2);
+  std::memcpy(&format, vtf.data() + 52, 4);
+  constexpr uint32_t kEnvironmentMap = 0x4000;
+  if (!width || !height || frames > 1 || (flags & kEnvironmentMap))
+    return false;
+  const size_t blocks = size_t((width + 3) / 4) * ((height + 3) / 4), texels = size_t(width) * height;
+  size_t size = 0, stride = 0;
+  switch (format) {
+  case 3: // BGR888
+    size = texels * 3, stride = 3, out.format = D3DFMT_X8R8G8B8;
+    break;
+  case 12: // BGRA8888
+    size = texels * 4, out.format = D3DFMT_A8R8G8B8;
+    break;
+  case 16: // BGRX8888
+    size = texels * 4, out.format = D3DFMT_X8R8G8B8;
+    break;
+  case 13: // DXT1
+    size = blocks * 8, out.format = D3DFMT_DXT1;
+    break;
+  case 14: // DXT3
+    size = blocks * 16, out.format = D3DFMT_DXT3;
+    break;
+  case 15: // DXT5
+    size = blocks * 16, out.format = D3DFMT_DXT5;
+    break;
+  default:
+    return false;
+  }
+  // The mip chain runs from the smallest level: the largest ends the file.
+  if (size + header > vtf.size())
+    return false;
+  const uint8_t *top = vtf.data() + vtf.size() - size;
+  out.width = width;
+  out.height = height;
+  if (stride == 3) {
+    out.data.resize(texels * 4);
+    for (size_t i = 0; i < texels; ++i) {
+      std::memcpy(&out.data[i * 4], top + i * 3, 3);
+      out.data[i * 4 + 3] = 0xff;
+    }
+  } else
+    out.data.assign(top, top + size);
+  return true;
+}
+
+const void *hl2rtxSkyFace(const char *material) {
+  if (!material || !hl2rtxHashes())
+    return nullptr;
+  static const char *const kFaces[6] = {"up", "dn", "lf", "rt", "ft", "bk"};
+  std::string name = material;
+  std::transform(name.begin(), name.end(), name.begin(), [](unsigned char c) { return char(std::tolower(c)); });
+  constexpr char kHdr[] = "_hdr";
+  if (name.rfind("skybox/", 0) != 0 || name.size() < 7 + 4 + 2 || name.compare(name.size() - 6, 4, kHdr) != 0)
+    return nullptr;
+  const std::string sky = name.substr(0, name.size() - 6), face = name.substr(name.size() - 2);
+  const int index = int(std::find_if(kFaces, kFaces + 6, [&](const char *f) { return face == f; }) - kFaces);
+  if (index == 6)
+    return nullptr;
+  // Per sky, its six LDR faces' keys (nullptr: not listed, or not readable).
+  // A sky is either all instances or all the dome: rtx.conf lists the faces
+  // one sees (Ravenholm's has its 4x4 down face out of the list).
+  static std::unordered_map<std::string, std::array<const void *, 6>> skies;
+  static std::vector<std::unique_ptr<char>> keys;
+  auto found = skies.find(sky);
+  if (found == skies.end()) {
+    std::array<const void *, 6> faces = {};
+    CpuTexture images[6];
+    bool listed = false;
+    for (int f = 0; f < 6; ++f) {
+      std::vector<uint8_t> vtf;
+      if (!fs::read("materials/" + sky + kFaces[f] + ".vtf", vtf) || !vtfTopLevel(vtf, images[f]))
+        continue;
+      const uint64_t legacy = dxvk::legacyTextureHash(images[f].data.data(), images[f].data.size());
+      listed = listed || (categories::lookup(legacy) & REMIXAPI_INSTANCE_CATEGORY_BIT_SKY) != 0;
+    }
+    if (listed) {
+      std::lock_guard<std::recursive_mutex> lock(g_textureLock);
+      for (int f = 0; f < 6; ++f) {
+        if (images[f].data.empty())
+          continue;
+        keys.push_back(std::make_unique<char>());
+        createCpuTexture(keys.back().get(), images[f]);
+        if (g_textures.count(keys.back().get()))
+          faces[f] = keys.back().get();
+      }
+    }
+    diag::stage("Half-Life 2 RTX sky: %s %s", sky.c_str(),
+                       listed ? "drawn as sky instances with its LDR faces" : "not in rtx.skyBoxTextures (the dome)");
+    found = skies.emplace(sky, faces).first;
+  }
+  return found->second[index];
+}
+} // namespace
+
+bool drawHl2rtxSkyFace(Draw &d) {
+  const void *face = hl2rtxSkyFace(engine_materials::currentName());
+  if (!face)
+    return false;
+  d.texture0 = face;
+  d.categories |= REMIXAPI_INSTANCE_CATEGORY_BIT_SKY;
+  onDraw(d);
+  return true;
+}
+#endif
 
 // --- Sky dome ----------------------------------------------------------------
 // The captured 2D skybox, resampled to the dome's equirectangular layout
@@ -6890,7 +7175,7 @@ void onDraw(const Draw &d) {
 #else
   constexpr bool portalSurface = false;
 #endif
-  uint32_t categories = remixCategories(d.forkCategories) | g_markerCategories;
+  uint32_t categories = remixCategories(d.forkCategories) | d.categories | g_markerCategories;
   // rtx.conf texture categories, by the base texture's dxvk hash.
   const uint64_t baseTextureHash = textureHash(d.texture0);
   const uint64_t keyTextureHash = meshKeyTextureHash(d.texture0);
@@ -7055,6 +7340,17 @@ void onDraw(const Draw &d) {
     ++g_stats.noData;
     return;
   }
+  // Half-Life 2 RTX's skinned replacements: the draw's bones in studio order
+  // (see g_boneRemap), until the draw is converted.
+  struct StudioBonesScope {
+    ~StudioBonesScope() {
+      g_boneRemap = nullptr;
+      g_studioBoneCount = 0;
+    }
+  } studioBonesScope;
+  if (bonesPerVertex && !g_ffDraw && hl2rtxHashes())
+    if (const auto *slots = hl2rtxStripBones(d))
+      useStudioBones(d, *slots);
 
   const uint64_t viewKey = fnv(d.vsConstants + kRegViewProj * 4, 16 * sizeof(float));
   auto &view = g_views[viewKey];
@@ -7585,6 +7881,8 @@ void onDraw(const Draw &d) {
       h = fnv(g_screenUv, 8 * sizeof(float), h);
     if (g_ffUv)
       h = fnv(g_ffUv, 8 * sizeof(float), h);
+    if (g_boneRemap) // vertices naming studio bones (see g_boneRemap)
+      h = fnv(g_boneRemap->data(), g_boneRemap->size() * sizeof(int16_t), h ^ 0x57d10b0e5ull);
     return h;
   };
   uint64_t hash = meshName(fnv(&key, sizeof(key)));
@@ -8179,6 +8477,9 @@ void onDraw(const Draw &d) {
     // left the rest at identity: those vertices streaked to the origin.
     if (hl2rtxHashes() && g_ffDraw)
       sent = std::max(sent, g_ffDraw->boneRows);
+    // So with this engine's draws: the model's every bone (see g_boneRemap).
+    if (g_studioBoneCount)
+      sent = std::max(sent, g_studioBoneCount);
     inst.bones.resize(sent);
     std::memcpy(inst.bones.data(), boneRows(d), sent * sizeof(remixapi_Transform));
     static const float identity[3][4] = {{1, 0, 0, 0}, {0, 1, 0, 0}, {0, 0, 1, 0}};
@@ -8186,7 +8487,8 @@ void onDraw(const Draw &d) {
   } else {
     // The model matrix, which is also bone 0 (a rigid studio model's only one),
     // or the one bone a mesh's vertices are on.
-    if (rigidBone && rigidBone < boneLimit())
+    // (In studio order, see g_boneRemap, bone 0 is not the draw's first slot.)
+    if ((rigidBone || g_studioBoneCount) && rigidBone < boneLimit())
       std::memcpy(inst.transform, boneRows(d) + size_t(rigidBone) * 12, sizeof(inst.transform));
     else
       std::memcpy(inst.transform, d.vsConstants + kRegModel * 4, sizeof(inst.transform));
@@ -11795,6 +12097,10 @@ void dumpStatistics(FILE *out) {
           g_stats.noData.exchange(0) / f, g_stats.skinned.exchange(0) / f, g_stats.badPrim.exchange(0) / f,
           g_stats.badRange.exchange(0) / f, g_stats.cacheHits.exchange(0) / f, g_stats.created.exchange(0) / f,
           g_stats.transient.exchange(0) / f, g_stats.evicted.exchange(0) / f, g_stats.rigidModels.exchange(0) / f);
+  if (const uint32_t studio = g_studioBoneStats.draws.exchange(0))
+    fprintf(out, "   Half-Life 2 RTX studio bones: %.1f skinned draws per frame, %.1f with the engine's bone setup, %.1f "
+                 "where it differed from the draw's\n",
+            studio / f, g_studioBoneStats.engineBones.exchange(0) / f, g_studioBoneStats.engineDiffers.exchange(0) / f);
 #ifdef PROXY_GAME_L4D2
   l4d2::infected::dumpStatistics(out, g_infectedMaterials.size());
 #endif
@@ -12680,6 +12986,18 @@ bool texturePixels(const void *texture, uint32_t &width, uint32_t &height, uint3
   return true;
 }
 
+uint32_t storeModelBones(const float *rows, uint32_t bones) {
+  if (!rows || !bones)
+    return 0;
+  std::lock_guard<std::mutex> lock(g_modelBonesLock);
+  if (++g_modelBonesTicket == 0)
+    ++g_modelBonesTicket;
+  auto &slot = g_modelBones[g_modelBonesTicket % g_modelBones.size()];
+  slot.ticket = g_modelBonesTicket;
+  slot.rows.assign(rows, rows + size_t(bones) * 12);
+  return slot.ticket;
+}
+
 bool onMarker(const char *text) {
   constexpr char kPrefix[] = "openremix:";
   if (!text || std::strncmp(text, kPrefix, sizeof(kPrefix) - 1) != 0)
@@ -12697,7 +13015,10 @@ bool onMarker(const char *text) {
       counter = 0;
   };
   if (const char *v = argument("model")) {
-    g_markerModel = v;
+    // "<name> <ticket>" (storeModelBones); the name alone ends the model.
+    const char *space = std::strchr(v, ' ');
+    g_markerModel.assign(v, space ? size_t(space - v) : std::strlen(v));
+    takeModelBones(space ? uint32_t(std::strtoul(space + 1, nullptr, 10)) : 0);
     return true;
   }
   if (const char *v = argument("world_lists")) {

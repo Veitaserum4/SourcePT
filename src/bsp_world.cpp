@@ -6704,13 +6704,17 @@ bool providesLight(int type, const float position[3], const float direction[3]) 
   return false;
 }
 
-bool modelStrips(const std::string &path, std::vector<ModelStrip> &out) {
+bool modelStrips(const std::string &path, std::vector<ModelStrip> &out, bool dx90Bones) {
   out.clear();
   std::vector<uint8_t> mdl, vvd, vtx;
   const std::string base = path.substr(0, path.size() - 4);
-  if (!fs::read(path, mdl) || !fs::read(base + ".vvd", vvd) || !readModelStrips(base, vtx) ||
-      mdl.size() < 240 || vvd.size() < 64 || vtx.size() < 36)
+  if (!fs::read(path, mdl) || !fs::read(base + ".vvd", vvd) ||
+      !(dx90Bones ? fs::read(base + ".dx90.vtx", vtx) : readModelStrips(base, vtx)) || mdl.size() < 240 ||
+      vvd.size() < 64 || vtx.size() < 36)
     return false;
+  // The hardware bone slots' studio bones (dx90Bones), as the strips change them.
+  std::array<int16_t, 256> state;
+  state.fill(-1);
   // VVD: LOD 0 vertices through the fixup table (as loadPropModel).
   const int32_t numFixups = i32(vvd, 48), fixupStart = i32(vvd, 52), vertexStart = i32(vvd, 56);
   std::vector<uint32_t> vertexMap;
@@ -6779,6 +6783,16 @@ bool modelStrips(const std::string &path, std::vector<ModelStrip> &out) {
             const int32_t count = i32(vtx, strip), first = i32(vtx, strip + 4);
             uint8_t flags = 0;
             get(vtx, strip + 18, flags);
+            // StripHeader_t: its BoneStateChangeHeader_t (hardware slot, studio bone) list.
+            const int32_t changes = i32(vtx, strip + 19), changeOffset = i32(vtx, strip + 23);
+            for (int32_t c = 0; dx90Bones && c < changes && c < 256; ++c) {
+              const size_t change = strip + size_t(changeOffset) + size_t(c) * 8;
+              if (change + 8 > vtx.size())
+                break;
+              const int32_t slot = i32(vtx, change), bone = i32(vtx, change + 4);
+              if (slot >= 0 && slot < 256 && bone >= 0 && bone < 32768)
+                state[size_t(slot)] = int16_t(bone);
+            }
             if (count < 3 || first < 0 || first + count > numIndices || (flags & 2))
               continue;
             const auto begin = indices.begin() + first, end = begin + count;
@@ -6806,7 +6820,13 @@ bool modelStrips(const std::string &path, std::vector<ModelStrip> &out) {
             s.vertexCount = uint32_t(high - low + 1);
             std::memcpy(s.first, positions[*begin], 12);
             s.geometry = XXH64(&descriptorHash, 8, XXH64(&indexHash, 8, positionHash));
-            out.push_back(s);
+            if (dx90Bones) {
+              size_t used = state.size();
+              while (used && state[used - 1] < 0)
+                --used;
+              s.bones.assign(state.begin(), state.begin() + used);
+            }
+            out.push_back(std::move(s));
           }
         }
       }
