@@ -8,8 +8,9 @@
 // the host instead of the game, as l4d2-rtx's imgui.cpp did. Key-ups still
 // reach the game (no stuck keys); raw mouse input (WM_INPUT) does not (it
 // would turn the camera). The engine shows the OS cursor meanwhile
-// (ISurface::SetCursorAlwaysVisible, game.h; Portal 2: an input context of
-// the proxy's on top of the input stack, which also stops the mouse look).
+// (ISurface::SetCursorAlwaysVisible, game.h; Portal 2 and Source Filmmaker:
+// an input context of the proxy's on top of the input stack, which also stops
+// the mouse look).
 // The library loader (remixapi_lib_*) is remix_output's.
 #define REMIX_WINAPI_NO_LIBRARY_LOADER
 #include "remix_ui.h"
@@ -22,6 +23,7 @@
 
 #include <atomic>
 #include <cstdio>
+#include <cstring>
 #include <initializer_list>
 
 namespace proxy::remix_ui {
@@ -31,7 +33,7 @@ HWND g_window = nullptr;
 WNDPROC g_previous = nullptr;
 remixapi_Interface *g_api = nullptr;
 std::atomic<bool> g_active{false};
-char g_status[160] = "not installed";
+char g_status[200] = "not installed";
 std::atomic<unsigned> g_toggles{0};
 std::atomic<uint64_t> g_forwarded{0};
 const char *g_injectState = "not looked up";
@@ -59,8 +61,9 @@ void inject(Input type, uint32_t code, bool down, int32_t x = 0, int32_t y = 0, 
   }
 }
 
-#ifdef PROXY_GAME_PORTAL2
-// Portal 2 (game.h): the proxy's input context, enabled while the UI is open.
+#ifdef PROXY_INPUT_STACK
+// Portal 2, Source Filmmaker (game.h): the proxy's input context, enabled
+// while the UI is open.
 // Pushed at the first open, when the engine's, the surface's and the client's
 // are all there; one pushed since (above it) gets a new context on top (the
 // old one stays, disabled). Closing puts the cursor at the window's centre
@@ -82,7 +85,8 @@ bool inputStack() {
     }
     void **vtable = *static_cast<void ***>(stack);
     // The slots' first bytes (CInputStackSystem, inputsystem.dll 0x1230,
-    // 0x1190, 0x1070 in the build this was written for).
+    // 0x1190, 0x1070 in the build this was written for; Source Filmmaker's
+    // of 2014 has the same code at the same places).
     const struct {
       unsigned slot;
       const char *bytes;
@@ -126,7 +130,14 @@ void setCursorVisible(bool visible) {
   if (!g_context)
     return;
   RECT client;
-  if (g_window && GetClientRect(g_window, &client)) {
+  bool recentre = g_window != nullptr;
+#ifdef PROXY_GAME_SFM
+  // The editor's viewport has no mouse look: the cursor stays where it is.
+  wchar_t parentClass[32] = {};
+  GetClassNameW(GetParent(g_window), parentClass, 32);
+  recentre = recentre && !lstrcmpW(parentClass, L"Valve001");
+#endif
+  if (recentre && GetClientRect(g_window, &client)) {
     POINT centre{(client.right - client.left) / 2, (client.bottom - client.top) / 2};
     if (ClientToScreen(g_window, &centre))
       SetCursorPos(centre.x, centre.y);
@@ -247,6 +258,105 @@ bool forward(UINT message, WPARAM w, LPARAM l) {
   return CallWindowProcW(g_previous, window, message, w, l);
 }
 
+#ifdef PROXY_GAME_SFM
+// Source Filmmaker: the runtime's window is the proxy's own (remix_output:
+// sfmCreateView), a child of the viewport widget or of the engine's window
+// that takes neither the keyboard nor the mouse. The input is read where the
+// thread takes its messages off the queue instead, whichever window they are
+// for: keys for the runtime's shortcuts; while the UI is open, the keys and
+// the mouse over the runtime's window (in its client pixels), which the
+// window they were for then does not get.
+HHOOK g_messageHook = nullptr;
+unsigned g_buttonsHeld = 0; // buttons the UI saw go down (bit: 1 left, 2 middle, 4 right)
+bool g_modifierDown[3] = {};
+const int kModifiers[3] = {VK_MENU, VK_CONTROL, VK_SHIFT};
+
+// A modifier whose key-up went to another window (Alt+Tab) is let go.
+void syncModifiers() {
+  for (int i = 0; i < 3; ++i)
+    if (g_modifierDown[i] && GetKeyState(kModifiers[i]) >= 0) {
+      inject(Key, uint32_t(kModifiers[i]), false);
+      g_modifierDown[i] = false;
+    }
+}
+
+void noteModifier(WPARAM key, bool down) {
+  for (int i = 0; i < 3; ++i)
+    if (int(key) == kModifiers[i])
+      g_modifierDown[i] = down;
+}
+
+// True: the message is the UI's, and its window does not get it.
+bool hooked(const MSG &m) {
+  const UINT message = m.message;
+  const bool keyDown = message == WM_KEYDOWN || message == WM_SYSKEYDOWN;
+  const bool key = keyDown || message == WM_KEYUP || message == WM_SYSKEYUP;
+  const bool click = message == WM_LBUTTONUP || message == WM_RBUTTONUP || message == WM_MBUTTONUP;
+  if (key || click) {
+    poll();
+    pollSoon(g_window);
+  }
+  if (key) {
+    syncModifiers();
+    noteModifier(m.wParam, keyDown);
+  }
+  if (!g_active) {
+    g_buttonsHeld = 0;
+    if (key && !(keyDown && (m.lParam & (1 << 30))))
+      inject(Key, uint32_t(m.wParam), keyDown);
+    return false;
+  }
+  switch (message) {
+  case WM_KEYDOWN: case WM_SYSKEYDOWN: inject(Key, uint32_t(m.wParam), true); return true;
+  case WM_KEYUP: case WM_SYSKEYUP: inject(Key, uint32_t(m.wParam), false); return false;
+  case WM_CHAR: inject(Text, uint32_t(m.wParam), true); return true;
+  case WM_INPUT: return true;
+  default: break;
+  }
+  const bool mouse = (message >= WM_MOUSEFIRST && message <= WM_MOUSELAST) ||
+                     (message >= WM_NCMOUSEMOVE && message <= WM_NCMBUTTONDBLCLK);
+  if (!mouse)
+    return false;
+  POINT p = m.pt;
+  RECT client;
+  if (!IsWindowVisible(g_window) || !ScreenToClient(g_window, &p) || !GetClientRect(g_window, &client))
+    return false;
+  if (!PtInRect(&client, p) && !g_buttonsHeld)
+    return false;
+  unsigned button = 0;
+  bool down = false;
+  switch (message) {
+  case WM_LBUTTONDOWN: case WM_LBUTTONDBLCLK: case WM_NCLBUTTONDOWN: case WM_NCLBUTTONDBLCLK: button = 1; down = true; break;
+  case WM_LBUTTONUP: case WM_NCLBUTTONUP: button = 1; break;
+  case WM_MBUTTONDOWN: case WM_MBUTTONDBLCLK: case WM_NCMBUTTONDOWN: case WM_NCMBUTTONDBLCLK: button = 2; down = true; break;
+  case WM_MBUTTONUP: case WM_NCMBUTTONUP: button = 2; break;
+  case WM_RBUTTONDOWN: case WM_RBUTTONDBLCLK: case WM_NCRBUTTONDOWN: case WM_NCRBUTTONDBLCLK: button = 3; down = true; break;
+  case WM_RBUTTONUP: case WM_NCRBUTTONUP: button = 3; break;
+  case WM_MOUSEWHEEL:
+    inject(Wheel, 0, false, 0, 0, float(GET_WHEEL_DELTA_WPARAM(m.wParam)) / WHEEL_DELTA);
+    return true;
+  case WM_MOUSEMOVE: case WM_NCMOUSEMOVE: inject(Motion, 0, false, p.x, p.y); return true;
+  default: return true;
+  }
+  const unsigned bit = 1u << (button - 1);
+  if (!down && !(g_buttonsHeld & bit))
+    return false; // went down outside the UI: its window gets the release
+  g_buttonsHeld = down ? g_buttonsHeld | bit : g_buttonsHeld & ~bit;
+  inject(Motion, 0, false, p.x, p.y);
+  inject(Button, button, down, p.x, p.y);
+  return true;
+}
+
+[[gnu::force_align_arg_pointer]] LRESULT CALLBACK messageHook(int code, WPARAM w, LPARAM l) {
+  if (code == HC_ACTION && w == PM_REMOVE && g_api) {
+    MSG *m = reinterpret_cast<MSG *>(l);
+    if (m->hwnd != g_window && hooked(*m))
+      m->message = WM_NULL;
+  }
+  return CallNextHookEx(g_messageHook, code, w, l);
+}
+#endif
+
 } // namespace
 
 void install(HWND window, remixapi_Interface *api, WNDPROC) {
@@ -262,6 +372,15 @@ void install(HWND window, remixapi_Interface *api, WNDPROC) {
   std::snprintf(g_status, sizeof(g_status), "window %p subclassed %d (window thread %lu, startup thread %lu)",
                 static_cast<void *>(window), g_previous != nullptr, GetWindowThreadProcessId(window, nullptr),
                 GetCurrentThreadId());
+#ifdef PROXY_GAME_SFM
+  wchar_t name[48] = {};
+  GetClassNameW(window, name, 48);
+  if (!lstrcmpW(name, L"shaderapi_proxy_sfm_view")) {
+    g_messageHook = SetWindowsHookExW(WH_GETMESSAGE, messageHook, nullptr, GetWindowThreadProcessId(window, nullptr));
+    std::snprintf(g_status + std::strlen(g_status), sizeof(g_status) - std::strlen(g_status), ", message hook %d",
+                  g_messageHook != nullptr);
+  }
+#endif
 }
 
 void uninstall() {
@@ -269,6 +388,11 @@ void uninstall() {
     return;
   if (GetWindowLongPtrW(g_window, GWLP_WNDPROC) == reinterpret_cast<LONG_PTR>(&windowProc))
     SetWindowLongPtrW(g_window, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(g_previous));
+#ifdef PROXY_GAME_SFM
+  if (g_messageHook)
+    UnhookWindowsHookEx(g_messageHook);
+  g_messageHook = nullptr;
+#endif
   if (g_pollTicks)
     KillTimer(g_window, kPollTimer);
   g_pollTicks = 0;
@@ -289,7 +413,7 @@ void dumpStatistics(FILE *out) {
   std::fprintf(out, "   Remix UI (the runtime's shortcut, bridge host): %s; open %d, toggles %u, events forwarded %llu, input %s\n",
                g_status, int(g_active.load()), g_toggles.load(),
                static_cast<unsigned long long>(g_forwarded.load()), g_injectState);
-#ifdef PROXY_GAME_PORTAL2
+#ifdef PROXY_INPUT_STACK
   std::fprintf(out, "   cursor: input stack %s, contexts pushed %u\n", g_cursorState, g_contexts);
 #endif
 }

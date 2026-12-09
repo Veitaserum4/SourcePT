@@ -182,6 +182,11 @@ bool drawOfWorldOrStaticProp();
 // vectors, as D3D's). False without the engine's interface.
 bool currentViewProjection(float out[16]);
 void onPresent();
+#ifdef PROXY_GAME_SFM
+void discardFrame(); // drops what was drawn since the last Present
+void onTick();       // drops it and presents the held frame again
+bool sfmShowIn(HWND target, HWND device); // whether a Present into `target` gets the runtime's frame
+#endif
 // The game is shutting its renderer down: stop OpenRemix while every thread
 // is alive (exit-time teardown after ExitProcess hung on its workers).
 void shutdown();

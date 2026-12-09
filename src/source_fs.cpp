@@ -240,7 +240,7 @@ void addContentMounts() {
   }
 }
 
-#if defined(PROXY_GAME_HL2RTX) || defined(PROXY_GAME_FOF) || defined(PROXY_GAME_SDK2013)
+#if defined(PROXY_GAME_HL2RTX) || defined(PROXY_GAME_FOF) || defined(PROXY_GAME_SDK2013) || defined(PROXY_GAME_SFM)
 // A "directory/*" search path: its subdirectories loose and its packages
 // (<name>_dir.vpk), in alphabetical order as the engine mounts them.
 void addEachIn(const std::wstring &directory) { // an absolute directory
@@ -267,14 +267,15 @@ void addEach(const std::wstring &directory) { addEachIn(g_root + L"\\" + directo
 #endif
 #endif
 
-#ifdef PROXY_GAME_SDK2013
+#if defined(PROXY_GAME_SDK2013) || defined(PROXY_GAME_SFM)
 bool isAbsolute(const std::wstring &path) {
   return (path.size() >= 3 && path[1] == L':' && path[2] == L'\\') || path.rfind(L"\\\\", 0) == 0;
 }
 
 // The mod the engine was started with: the command line's last "-game <dir>"
 // (quoted or not; relative to the game root unless absolute). Without one,
-// the mod a game's own launcher is named after (tf_win64.exe: tf), else hl2.
+// the mod a game's own launcher is named after (tf_win64.exe: tf), else hl2
+// (Source Filmmaker: usermod, the mod sfm.exe starts with).
 std::wstring modDirectory() {
   std::vector<std::wstring> arguments;
   bool quoted = false, open = false;
@@ -305,7 +306,11 @@ std::wstring modDirectory() {
     name.erase(std::min(name.size(), std::min(name.find(L'.'), name.find(L"_win"))));
     const bool named = !name.empty() && GetFileAttributesW((g_root + L"\\" + name + L"\\gameinfo.txt").c_str()) !=
                                             INVALID_FILE_ATTRIBUTES;
+#ifdef PROXY_GAME_SFM
+    mod = named ? name : L"usermod";
+#else
     mod = named ? name : L"hl2";
+#endif
   }
   std::replace(mod.begin(), mod.end(), L'/', L'\\');
   while (mod.size() > 3 && mod.back() == L'\\')
@@ -504,6 +509,16 @@ void index() {
     addLoose(g_root + L"\\hl2");
     addLoose(g_root + L"\\platform");
   }
+#elif defined(PROXY_GAME_SFM)
+  // Source Filmmaker: the mod's own search paths (usermod/gameinfo.txt: the
+  // mod, tf_movies, tf, left4dead2_movies, hl2, workshop, and what the user
+  // added, all loose files); without a gameinfo.txt, those.
+  if (const std::wstring mod = modDirectory(); !addGameInfoPaths(mod)) {
+    addLoose(mod);
+    for (const wchar_t *dir : {L"tf_movies", L"tf", L"left4dead2_movies", L"hl2", L"workshop"})
+      addLoose(g_root + L"\\" + dir);
+  }
+  addLoose(g_root + L"\\platform");
 #elif defined(PROXY_GAME_L4D2)
   // left4dead2/gameinfo.txt SearchPaths: each directory loose, then its
   // pak01_dir.vpk.

@@ -24,8 +24,8 @@
 // Built for GMod (x64) and Portal 2 (x86): projected textures in both, the
 // lightstyles and dlights in GMod only. L4D2 has its own flashlights
 // (l4d2_lights) and Half-Life 2 RTX none: gmod_only_stubs there.
-#if !defined(PROXY_GAME_GMOD) && !defined(PROXY_GAME_PORTAL2)
-#error "engine_lights is built for GMod and Portal 2 only"
+#if !defined(PROXY_GAME_GMOD) && !defined(PROXY_GAME_PORTAL2) && !defined(PROXY_GAME_SFM)
+#error "engine_lights is built for GMod, Portal 2 and Source Filmmaker only"
 #endif
 
 #ifdef PROXY_GAME_GMOD
@@ -116,6 +116,27 @@ bool projectsLight(const FlashlightState &) { return true; }
 //   engine draws no flashlight pass (nothing to suppress, as GMod's slot 23).
 //   IVEngineClient (VEngineClient015) 53 GetLevelName, checked by its code as
 //   x86_engine.cpp checks it.
+#ifdef PROXY_GAME_SFM
+// Source Filmmaker (engine.dll of 2014): the tool's lights are projected
+// textures too. CShadowMgr (VEngineShadowMgr003; vtable +0x34435C, 57 slots):
+//     1 DestroyShadow (+0x10AD60, pops 4)
+//     17 UpdateFlashlightState (+0x1032F0, pops 8): copies 0x57 dwords (a
+//       0x15C-byte FlashlightState_t: the tool's own fields after Portal 2's,
+//       whose layout a session's light was read to have)
+//       into the shadow's flashlight entry (slot 16 sets a byte of the shadow).
+//   IVEngineClient (VEngineClient013) 52 GetLevelName. No cvar is forced: the
+//   engine's flashlight passes are dropped where they are drawn
+//   (game::kEngineFlashlightPasses).
+constexpr char kSlotDestroyShadowCode[] = "55 8B EC 53 56 8B F1 8B 0D ? ? ? ? 8B 01 8B 90 9C 01 00 00";
+constexpr uintptr_t kDestroyShadowReturn = 0x78; // ret 4
+constexpr char kSlotUpdateFlashlightStateCode[] =
+    "55 8B EC 0F B7 45 08 8B 51 1C 69 C0 50 01 00 00 0F B7 84 10 DC 00 00 00";
+constexpr uintptr_t kUpdateFlashlightStateCopy = 0x30; // mov ecx,0x57; rep movsd; ...; ret 8
+constexpr char kUpdateFlashlightStateCopyCode[] = "B9 57 00 00 00 F3 A5 5F 5E 5D C2 08 00";
+constexpr unsigned kSlotDestroyShadow = 1, kSlotUpdateFlashlightState = 17, kSlotGetLevelName = 52;
+constexpr char kEngineClientInterface[] = "VEngineClient013";
+constexpr char kShadowMgrInterface[] = "VEngineShadowMgr003";
+#else
 constexpr char kSlotDestroyShadowCode[] = "55 8B EC 83 EC 08 53 0F B7 5D 08 89 5D F8 69 DB 50 01 00 00";
 constexpr uintptr_t kDestroyShadowReturn = 0xC2; // ret 4
 constexpr char kSlotUpdateFlashlightStateCode[] =
@@ -123,6 +144,9 @@ constexpr char kSlotUpdateFlashlightStateCode[] =
 constexpr uintptr_t kUpdateFlashlightStateCopy = 0x30; // mov ecx,0x3f; rep movsd; ...; ret 8
 constexpr char kUpdateFlashlightStateCopyCode[] = "B9 3F 00 00 00 F3 A5 5F 5E 5D C2 08 00";
 constexpr unsigned kSlotDestroyShadow = 1, kSlotUpdateFlashlightState = 16, kSlotGetLevelName = 53;
+constexpr char kEngineClientInterface[] = "VEngineClient015";
+constexpr char kShadowMgrInterface[] = "VEngineShadowMgr002";
+#endif
 constexpr char kGetLevelNameCode[] = "80 3D ? ? ? ? 00 74 06 B8";
 
 // FlashlightState_t of this branch (Alien Swarm's and later): 0xFC bytes.
@@ -515,8 +539,8 @@ bool install() {
                   g_startFlashlightOriginal))
       g_projectedStatus = "ok (hooked; engine flashlight passes not suppressed)";
   }
-#else // PROXY_GAME_PORTAL2
-  g_stylesStatus = g_dlightsStatus = "off (not read in Portal 2)";
+#else // PROXY_GAME_PORTAL2, PROXY_GAME_SFM
+  g_stylesStatus = g_dlightsStatus = "off (not read in this engine)";
   if (!g_engineModule.open("engine.dll")) {
     g_projectedStatus = "engine.dll not readable";
     return false;
@@ -528,11 +552,11 @@ bool install() {
   };
   // The level name, for the map change in sample() (without it, entries a
   // destroy was missed for stay until their handle is reused).
-  g_client = factory("VEngineClient015", nullptr);
+  g_client = factory(kEngineClientInterface, nullptr);
   g_level = g_client && codeAt(g_client, kSlotGetLevelName, 0, kGetLevelNameCode);
   // The slots must still hold the engine's own functions (by their code):
   // anything else (another hook) is not what was verified.
-  g_shadowMgr = factory("VEngineShadowMgr002", nullptr);
+  g_shadowMgr = factory(kShadowMgrInterface, nullptr);
   void **const shadowMgrVtable = x86::rttiVtable(g_engineModule, ".?AVCShadowMgr@@");
   if (!g_shadowMgr)
     g_projectedStatus = "no interface";

@@ -2609,6 +2609,16 @@ void captureUi(const Draw &d) {
   const auto *col = findElement(d.elements, D3DDECLUSAGE_COLOR, 0);
   if (!pos || !d.indices.data || !g_displayWidth || !g_displayHeight)
     return;
+#ifdef PROXY_GAME_SFM
+  // Source Filmmaker's composite of its own picture: the tone-mapped scene (a
+  // render target the 2D passes painted, so one with contents: black, the
+  // scene's draws not being rasterized) drawn opaque over the whole back
+  // buffer. It covered the runtime's image; never UI.
+  if (d.texture0Target && !d.blend && !d.alphaTest) {
+    ++g_stats.uiNoTexture;
+    return;
+  }
+#endif
   // Stencil (see StencilGroup): NEVER only writes and shows nothing; a test
   // names the group this draw is limited to.
   const bool stencilTested = d.stencil && d.stencilFunc != D3DCMP_ALWAYS;
@@ -2830,6 +2840,24 @@ ModelShader describeModelShader(const std::vector<uint32_t> &code) {
   s.flexScale = t.floatRegister("cFlexScale");
   if (s.flexScale >= 256)
     s.flexScale = -1;
+#ifdef PROXY_GAME_SFM
+  // For reading this build's model shaders: each distinct layout of the
+  // constants the proxy assumes (cModel at c58, 53 bones), once.
+  {
+    static std::unordered_set<std::string> seen; // render thread
+    std::string layout;
+    for (const auto &e : t.entries)
+      if (e.set == 2 && (e.name == "cModel" || e.name == "cViewProj" || e.name == "cModelViewProj" ||
+                         e.name == "cFlexScale" || e.name == "cEyePosWaterZ" || e.name.find("orph") != std::string::npos ||
+                         e.name.find("one") != std::string::npos))
+        layout += " " + e.name + " c" + std::to_string(e.index) + "x" + std::to_string(e.count);
+    for (const auto &e : t.entries)
+      if (e.set == 3)
+        layout += " " + e.name + " s" + std::to_string(e.index);
+    if (seen.size() < 40 && seen.insert(layout).second)
+      diag::stage("model vertex shader layout:%s", layout.c_str());
+  }
+#endif
   const int eyesU = t.floatRegister("cIrisProjectionU"), eyesV = t.floatRegister("cIrisProjectionV");
   const int refractU = t.floatRegister("g_vIrisProjectionU"), refractV = t.floatRegister("g_vIrisProjectionV");
   if (eyesU >= 0 && eyesU < 255 && eyesV == eyesU + 1 && t.floatRegister("cGlintProjectionU") >= 0) {
@@ -4014,6 +4042,12 @@ static void resetSky(const char *mapName) {
   ++g_skyEpoch;
 }
 
+#ifdef PROXY_GAME_SFM
+namespace sfm_hold {
+void drop();
+}
+#endif
+
 // Both the ordered engine marker and external hosts announce map lifecycle
 // events here. Keep the live and baked environment lifetime identical on both
 // entry points, including unloads and failed map loads.
@@ -4023,6 +4057,9 @@ bool loadMap(const char *name) {
   resetSky(name);
 #ifdef PROXY_GAME_PORTAL2
   portal2::reset(g_api);
+#endif
+#ifdef PROXY_GAME_SFM
+  sfm_hold::drop(); // the scene kept for the frames without one was the previous map's
 #endif
   diag::stage("Map lifecycle: %s", name && *name ? name : "unload");
   bsp::LoadOptions options;
@@ -4208,6 +4245,43 @@ void onCreateDevice(HWND gameWindow, D3DPRESENT_PARAMETERS *pp) {
   pp->FullScreen_RefreshRateInHz = 0;
 }
 
+#ifdef PROXY_GAME_SFM
+// Source Filmmaker shows its picture in Qt widgets (class QWidget, title
+// QViewportArea: the viewports), presenting the back buffer into them with a
+// window override; the engine's own window is hidden but for the F11 game
+// view. None of the widgets exists when the device is made, and the runtime
+// keeps the window it starts with: it starts in a window of the proxy's own,
+// which is then made a child of whichever of those windows is being shown,
+// covering its client area. Mouse input passes through it to the window
+// underneath (same thread: HTTRANSPARENT).
+HWND g_sfmHost = nullptr; // the window the runtime's window is a child of now
+HWND g_sfmView = nullptr; // the proxy's window the runtime presents into
+SIZE g_sfmHostSize = {0, 0};
+LRESULT CALLBACK sfmViewProc(HWND window, UINT message, WPARAM wparam, LPARAM lparam) {
+  if (message == WM_NCHITTEST)
+    return HTTRANSPARENT;
+  if (message == WM_MOUSEACTIVATE)
+    return MA_NOACTIVATE;
+  return DefWindowProcW(window, message, wparam, lparam);
+}
+HWND sfmCreateView(uint32_t width, uint32_t height) {
+  WNDCLASSW wc = {};
+  wc.lpfnWndProc = sfmViewProc;
+  wc.hInstance = GetModuleHandleW(nullptr);
+  wc.lpszClassName = L"shaderapi_proxy_sfm_view";
+  RegisterClassW(&wc);
+  // Shown from the start, off the screen: the runtime's window layer takes a
+  // window that is hidden when it starts as hidden for good (drawable 0x0,
+  // nothing presented).
+  const HWND view = CreateWindowExW(WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW, wc.lpszClassName, L"", WS_POPUP, -20000, -20000,
+                                    int(width), int(height), nullptr, nullptr, wc.hInstance, nullptr);
+  if (view)
+    ShowWindow(view, SW_SHOWNOACTIVATE);
+  return view;
+}
+#endif
+
+
 void onDeviceCreated(IDirect3DDevice9 *) {
   // The engine has installed its own crash handler by now.
   diag::reinstall();
@@ -4216,6 +4290,21 @@ void onDeviceCreated(IDirect3DDevice9 *) {
     return;
   }
   diag::stage("Direct3D device created");
+#ifdef PROXY_GAME_SFM
+  // OPENREMIX_PROXY_SFM_WINDOW=game keeps the engine's window (the F11 view only).
+  {
+    char v[16] = {};
+    const bool game = GetEnvironmentVariableA("OPENREMIX_PROXY_SFM_WINDOW", v, sizeof(v)) && !std::strcmp(v, "game");
+    const HWND view = game ? nullptr : sfmCreateView(g_displayWidth, g_displayHeight);
+    diag::stage("Source Filmmaker: the runtime presents into %s %p", view ? "the proxy's view window" : "the engine's window",
+                static_cast<void *>(view ? view : g_gameWindow));
+    if (view) {
+      g_sfmHost = nullptr;
+      g_sfmView = view;
+      g_gameWindow = view;
+    }
+  }
+#endif
   g_ready = startRemix();
   diag::stage("OpenRemix: start-up %s", g_ready ? "complete" : "FAILED: the game goes on without it");
 #ifdef PROXY_GAME_GMOD
@@ -4231,6 +4320,10 @@ struct CensusRow {
   uint32_t draws = 0, primitives = 0;
 };
 std::map<std::string, CensusRow> g_census; // under g_transientSampleLock
+#ifdef PROXY_GAME_SFM
+std::map<std::string, uint64_t> g_sfmPropsKept; // under g_transientSampleLock
+std::atomic<uint64_t> g_sfmSceneFrames{0}, g_sfmSceneViews{0};
+#endif
 
 bool currentViewProjection(float out[16]) { return engineViewProjection(out); }
 bool drawOfWorldOrStaticProp() { return g_worldLists > 0 || g_staticProps > 0; }
@@ -6872,6 +6965,17 @@ void onDraw(const Draw &d) {
 
   const uint64_t viewKey = fnv(d.vsConstants + kRegViewProj * 4, 16 * sizeof(float));
   auto &view = g_views[viewKey];
+#ifdef PROXY_GAME_SFM
+  // Scene cameras per redrawn frame: a view counts at its 50th draw.
+  if (view.draws == 49) {
+    static uint64_t counted = ~0ull;
+    if (counted != g_frame) {
+      counted = g_frame;
+      g_sfmSceneFrames.fetch_add(1, std::memory_order_relaxed);
+    }
+    g_sfmSceneViews.fetch_add(1, std::memory_order_relaxed);
+  }
+#endif
   if (view.draws++ == 0) {
     view.order = g_viewOrder++;
     if (g_ffDraw) { // D3D's transforms (fixed_function.h)
@@ -7051,7 +7155,9 @@ void onDraw(const Draw &d) {
   // (Not the parts the BSP world leaves to these draws: bsp::leftToEngine.)
   // (In the view of a path-traced skybox, which holds its props whole, the
   // blended ones too: tree cards.)
-  if ((!d.blend || bsp::tracedSkyboxView(eye)) &&
+  // (Source Filmmaker blends the props whose materials alpha test, a fence, a
+  // corn plant: those draws go too when the BSP world has the model whole.)
+  if ((!d.blend || game::kBlendedStaticProps || bsp::tracedSkyboxView(eye)) &&
       !(bound.known && bsp::leftToEngine(engine_materials::currentName())) &&
       bsp::isStaticProp(d.vsConstants + kRegModel * 4, eye, d.blend)) {
 #endif
@@ -7062,6 +7168,19 @@ void onDraw(const Draw &d) {
     ++g_stats.bspPropsDropped;
     return;
   }
+#ifdef PROXY_GAME_SFM
+  // For the statistics: the draws at a static prop's place that stay.
+  if (const int propNear = bsp::staticPropNear(d.vsConstants + kRegModel * 4)) {
+    static const char *const kWhy[] = {"", "same placement", "taken for a 3D skybox prop", "other rotation or scale"};
+    char key[200];
+    std::snprintf(key, sizeof(key), "%s | blend %d skinned %d left-to-engine %d sky view %d | %s", kWhy[propNear],
+                  int(d.blend), int(skinnedDraw), int(bound.known && bsp::leftToEngine(engine_materials::currentName())),
+                  int(bsp::tracedSkyboxView(eye)), engine_materials::currentName());
+    std::lock_guard<std::mutex> lock(g_transientSampleLock);
+    if (g_sfmPropsKept.size() < 48 || g_sfmPropsKept.count(key))
+      ++g_sfmPropsKept[key];
+  }
+#endif
   // The engine's flashlight pass over the world: with a projected texture on,
   // it re-draws the lit surfaces additively with the cookie as texture 0
   // (captured, the cookie got pasted over every surface). Those lights are
@@ -8502,10 +8621,178 @@ namespace {
 void flushPendingTextures();
 }
 
+#ifdef PROXY_GAME_SFM
+// Source Filmmaker draws its scene only when the picture changes (playback,
+// a moved camera, its progressive refinement): at rest it blits the image it
+// kept, and most Presents follow no scene draw at all. The runtime needs the
+// scene every frame, so the last one drawn is held: its instances, views,
+// lights and one-frame meshes are submitted again with each Present that has
+// no scene of its own, until the next one replaces them.
+namespace sfm_hold {
+std::vector<Instance> instances;
+std::unordered_map<uint64_t, View> views;
+std::vector<WorldView> worldViews;
+decltype(g_cameraSpace) cameraSpace;
+decltype(g_frameLights) lights;
+std::vector<remixapi_MeshHandle> transient; // the held scene's one-frame meshes
+bool valid = false, held = false;           // held: this frame shows the kept scene
+// A frame of the runtime's own (onTick): a Present into another window, used
+// to keep the picture presented. It shows the last frame's 2D draws again too.
+bool tick = false;
+std::vector<remixapi_UIVertex> uiVertices;
+std::vector<uint32_t> uiIndices;
+std::vector<remixapi_UIDrawCommand> uiCommands;
+std::atomic<uint32_t> scenes{0}, heldFrames{0};
+
+// A map was loaded or unloaded: the kept scene is not shown again (its
+// one-frame meshes go with the next scene's, onPresent).
+void drop() {
+  valid = false;
+  instances.clear();
+  views.clear();
+  worldViews.clear();
+  lights.clear();
+}
+
+// Before the frame is submitted. True when the frame has a scene of its own.
+bool begin() {
+  bool scene = false;
+  for (const auto &[key, view] : g_views)
+    scene = scene || (view.perspective && !view.cameraSpace && view.draws > 0);
+  held = false;
+  if (tick) {
+    g_uiVertices = uiVertices;
+    g_uiIndices = uiIndices;
+    g_uiCommands = uiCommands;
+    g_uiCommandMasks.assign(g_uiCommands.size(), {-1, false}); // the stencil groups were that frame's
+  } else {
+    uiVertices = g_uiVertices;
+    uiIndices = g_uiIndices;
+    uiCommands = g_uiCommands;
+  }
+  if (scene) {
+    instances = g_instances;
+    for (auto &inst : instances) { // the stencil groups are the frame's own
+      inst.stencilGroup = -1;
+      inst.stencilRole = 0;
+    }
+    views = g_views;
+    worldViews = g_worldViews;
+    cameraSpace = g_cameraSpace;
+    lights = g_frameLights;
+    valid = true;
+    ++scenes;
+    return true;
+  }
+  if (!valid)
+    return false;
+  held = true;
+  ++heldFrames;
+  g_instances.insert(g_instances.begin(), instances.begin(), instances.end());
+  for (const auto &entry : views)
+    g_views.insert(entry);
+  if (g_worldViews.empty())
+    g_worldViews = worldViews;
+  if (!g_cameraSpace.valid)
+    g_cameraSpace = cameraSpace;
+  for (const auto &entry : lights)
+    g_frameLights.insert(entry);
+  return false;
+}
+} // namespace sfm_hold
+#endif
+
+#ifdef PROXY_GAME_SFM
+// A Present into `target` (the engine's window `device`, or a widget): true
+// when the runtime's frame is for it, its view window then covering it. The
+// engine's window has it while visible (the F11 game view), a viewport
+// widget otherwise: the one that had it, or the first one presented into.
+bool sfmShowIn(HWND target, HWND device) {
+  if (!g_ready)
+    return false;
+  if (!g_sfmView)
+    return target == device; // OPENREMIX_PROXY_SFM_WINDOW=game
+  const bool gameView = device && IsWindowVisible(device);
+  if (gameView != (target == device))
+    return false;
+  if (target != device && g_sfmHost && g_sfmHost != target && g_sfmHost != device && IsWindow(g_sfmHost) &&
+      IsWindowVisible(g_sfmHost))
+    return false; // a second viewport: the first keeps the picture
+  RECT client = {};
+  GetClientRect(target, &client);
+  if (g_sfmHost != target) {
+    char title[64] = "";
+    GetWindowTextA(target, title, sizeof(title));
+    SetWindowLongPtrW(g_sfmView, GWL_STYLE, WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS);
+    SetParent(g_sfmView, target);
+    // The host's own repaints stay out of the view.
+    SetWindowLongPtrW(target, GWL_STYLE, GetWindowLongPtrW(target, GWL_STYLE) | WS_CLIPCHILDREN);
+    g_sfmHost = target;
+    g_sfmHostSize = {0, 0};
+    diag::stage("Source Filmmaker: the runtime's view window %p is now in %p ('%s', client %ldx%ld)",
+                static_cast<void *>(g_sfmView), static_cast<void *>(target), title, client.right, client.bottom);
+  }
+  if (client.right != g_sfmHostSize.cx || client.bottom != g_sfmHostSize.cy) {
+    // Through another size first: the runtime's window layer (SDL) learns the
+    // size from the change, and saw none when the size was the one it was
+    // made with (drawable 0x0, nothing presented).
+    SetWindowPos(g_sfmView, HWND_TOP, 0, 0, client.right > 1 ? client.right - 1 : 2, client.bottom,
+                 SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    SetWindowPos(g_sfmView, HWND_TOP, 0, 0, client.right, client.bottom, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    g_sfmHostSize = {client.right, client.bottom};
+  }
+  return true;
+}
+// A Present into a window the runtime is not showing (the editor's viewport
+// while the game view is up, and the other way round): what was drawn for it
+// is dropped without a runtime frame.
+void discardFrame() {
+  if (!g_ready)
+    return;
+  g_instances.clear();
+  g_stencilGroups.clear();
+  g_stencilCurrent.clear();
+  g_stencilMasksAssigned = false;
+  g_views.clear();
+  g_cameraSpace.valid = false;
+  g_worldViews.clear();
+  g_portalViews.clear();
+  g_viewOrder = 0;
+  g_frameLights.clear();
+  g_uiVertices.clear();
+  g_uiIndices.clear();
+  g_uiCommands.clear();
+  g_uiCommandMasks.clear();
+  for (auto mesh : g_transient)
+    g_api.DestroyMesh(mesh);
+  g_transient.clear();
+}
+#endif
+
+void onPresent();
+#ifdef PROXY_GAME_SFM
+// A Present into a window the runtime does not show, while the one it shows is
+// not being presented into (the editor at rest presents its viewport only
+// when the picture changes; the engine's hidden window all the time): the
+// held scene and 2D draws are presented again, or the widget's own repaints
+// would leave the view black.
+void onTick() {
+  discardFrame();
+  if (!g_ready || !sfm_hold::valid)
+    return;
+  sfm_hold::tick = true;
+  onPresent();
+  sfm_hold::tick = false;
+}
+#endif
+
 void onPresent() {
   sampleGpuPasses();
   if (!g_ready)
     return;
+#ifdef PROXY_GAME_SFM
+  const bool sfmScene = sfm_hold::begin();
+#endif
   flushPendingTextures();
   ++g_stats.frames;
   applySkyDome();
@@ -9985,6 +10272,12 @@ void onPresent() {
     diag::stage("frame %u: presented", presents);
   logWindowState(presents);
   logRendererState(presents, g_instances.size());
+#ifdef PROXY_GAME_SFM
+  if (presents % 600 == 0)
+    diag::stage("frame %u: Source Filmmaker scenes drawn %u, frames showing the held scene %u (held now: %zu instances, %zu views, %zu one-frame meshes)",
+                presents, sfm_hold::scenes.exchange(0), sfm_hold::heldFrames.exchange(0), sfm_hold::instances.size(),
+                sfm_hold::views.size(), sfm_hold::transient.size());
+#endif
   g_instances.clear();
   for (const auto &group : g_stencilGroups) {
     g_stats.haloGroups += group.halo && group.fill;
@@ -9999,10 +10292,23 @@ void onPresent() {
   g_portalViews.clear();
   g_viewOrder = 0;
 
+#ifdef PROXY_GAME_SFM
+  // A scene's one-frame meshes live as long as the scene is held.
+  if (sfmScene) {
+    for (auto mesh : sfm_hold::transient)
+      g_api.DestroyMesh(mesh);
+    sfm_hold::transient.clear();
+    g_stats.transient += g_transient.size();
+    sfm_hold::transient.swap(g_transient);
+  }
+#endif
   for (auto mesh : g_transient)
     g_api.DestroyMesh(mesh);
   g_stats.transient += g_transient.size();
   g_transient.clear();
+#ifdef PROXY_GAME_SFM
+  if (!sfm_hold::held) // what a held scene uses does not age
+#endif
   evictEmissiveMaterials();
 #ifdef PROXY_GAME_L4D2
   evictInfectedMaterials();
@@ -10012,8 +10318,13 @@ void onPresent() {
   ++g_frame;
   if (game::kFixedFunction)
     ff::newFrame();
+#ifdef PROXY_GAME_SFM
+  const uint64_t meshAge = sfm_hold::held ? ~0ull : 600;
+#else
+  const uint64_t meshAge = 600;
+#endif
   for (auto it = g_meshes.begin(); it != g_meshes.end();) {
-    if (g_frame - it->second.lastFrame > 600) {
+    if (g_frame - it->second.lastFrame > meshAge) {
       g_api.DestroyMesh(it->second.handle);
       ++g_stats.evicted;
       it = g_meshes.erase(it);
@@ -10022,7 +10333,7 @@ void onPresent() {
     }
   }
   for (auto it = g_flexMeshes.begin(); it != g_flexMeshes.end();) {
-    if (g_frame - it->second.lastFrame > 600) {
+    if (g_frame - it->second.lastFrame > meshAge) {
       g_api.DestroyMesh(it->second.handle);
       it = g_flexMeshes.erase(it);
     } else {
@@ -11406,6 +11717,19 @@ void dumpStatistics(FILE *out) {
     fprintf(out, "   screen camera %u: at %.0f %.0f %.0f forward %.2f %.2f %.2f up %.2f %.2f %.2f fovY %.1f aspect %.2f\n",
             c.slot, c.position.x, c.position.y, c.position.z, c.forward.x, c.forward.y, c.forward.z, c.up.x, c.up.y,
             c.up.z, c.fovYDegrees, c.aspect);
+#ifdef PROXY_GAME_SFM
+  {
+    std::lock_guard<std::mutex> lock(g_transientSampleLock);
+    for (const auto &[key, count] : g_sfmPropsKept)
+      fprintf(out, "   kept at a BSP static prop's place: %llu draws: %s\n", (unsigned long long)count, key.c_str());
+    g_sfmPropsKept.clear();
+  }
+  {
+    const uint64_t frames = g_sfmSceneFrames.exchange(0), views = g_sfmSceneViews.exchange(0);
+    fprintf(out, "   scene cameras per frame that drew the scene: %.2f (%llu frames, %llu cameras)\n",
+            frames ? double(views) / double(frames) : 0.0, (unsigned long long)frames, (unsigned long long)views);
+  }
+#endif
   fprintf(out, "   dropped for the BSP world: static prop draws %.1f, overlay draws %.1f, func_lod draws %.1f\n",
           g_stats.bspPropsDropped.exchange(0) / f, g_stats.bspOverlaysDropped.exchange(0) / f,
           g_stats.bspBrushEntitiesDropped.exchange(0) / f);

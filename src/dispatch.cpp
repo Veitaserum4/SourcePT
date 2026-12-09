@@ -6,7 +6,8 @@
 // exports are that variant's. The others stay unused: their code runs nothing
 // but the initializers of their globals.
 //
-// The game is found by the executable (Garry's Mod, Left 4 Dead 2, Portal 2)
+// The game is found by the executable (Garry's Mod, Left 4 Dead 2, Portal 2,
+// Source Filmmaker)
 // and, among the games started by hl2.exe, by the engine build beside the
 // proxy: where its shader API keeps the bound material (IShaderAPI::Bind, as
 // engine_materials.cpp checks it) and how its material system's variable
@@ -158,6 +159,8 @@ const char *detect(HINSTANCE self) {
     return "l4d2";
   if (exe.find(L"portal2") != std::wstring::npos)
     return "portal2";
+  if (exe == L"sfm.exe")
+    return "sfm";
   // hl2.exe: by the engine's modules beside the proxy.
   GetModuleFileNameW(self, path, MAX_PATH);
   std::wstring directory = path;

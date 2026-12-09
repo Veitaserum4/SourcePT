@@ -505,6 +505,14 @@ static bool available() {
     char value[8] = {};
     if (GetEnvironmentVariableA("OPENREMIX_PROXY_HOST_PASSES", value, sizeof(value)) && value[0] == '0')
       return false;
+#ifdef PROXY_GAME_SFM
+    // Source Filmmaker draws its scene into render targets and composes the
+    // frame from them: replayed, those passes (the scene's targets black, its
+    // draws not being rasterized) covered the runtime's picture. Off unless
+    // OPENREMIX_PROXY_HOST_PASSES=1, whatever the runtime's setting says.
+    if (value[0] != '1')
+      return false;
+#endif
     const HMODULE runtime = game::runtimeModule();
     if (!runtime)
       return false;

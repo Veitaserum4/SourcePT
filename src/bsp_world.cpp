@@ -6410,10 +6410,12 @@ bool isStaticProp(const float *modelRows, const float eye[3], bool blended) {
   static float lastRows[12] = {NAN};
   static bool lastSkyViewForRows = false, lastResult = false;
   static uint64_t lastVersion = ~0ull;
-  if (std::memcmp(lastRows, modelRows, sizeof(lastRows)) == 0 && lastSkyViewForRows == skyView &&
+  if (!blended && std::memcmp(lastRows, modelRows, sizeof(lastRows)) == 0 && lastSkyViewForRows == skyView &&
       lastVersion == g_world.submitVersion)
     return lastResult;
   auto remember = [&](bool result) {
+    if (blended)
+      return result; // (asked by Source Filmmaker alone: the answer is the opaque draws')
     std::memcpy(lastRows, modelRows, sizeof(lastRows));
     lastSkyViewForRows = skyView;
     lastVersion = g_world.submitVersion;
@@ -6453,11 +6455,52 @@ bool isStaticProp(const float *modelRows, const float eye[3], bool blended) {
           }
           return remember(false);
         }
+        // A blended draw: of a model built whole here (the engine blends
+        // what its material only alpha tests, or fades the prop out), not of
+        // one with parts left to the engine (those parts).
+        if (blended && g_world.props[index].model && g_world.props[index].model->engineParts)
+          return false;
         return remember(!g_world.props[index].skybox);
       }
     }
   }
   return remember(false);
+}
+
+int staticPropNear(const float *modelRows) {
+  if (!g_active || g_world.props.empty())
+    return 0;
+  const float origin[3] = {modelRows[3], modelRows[7], modelRows[11]};
+  uint64_t checked[8];
+  int n = 0, best = 0;
+  for (int corner = 0; corner < 8; ++corner) {
+    const float probe[3] = {origin[0] + (corner & 1 ? 1.f : -1.f), origin[1] + (corner & 2 ? 1.f : -1.f),
+                            origin[2] + (corner & 4 ? 1.f : -1.f)};
+    const uint64_t cell = propCell(probe);
+    if (std::find(checked, checked + n, cell) != checked + n)
+      continue;
+    checked[n++] = cell;
+    auto it = g_world.propCells.find(cell);
+    if (it == g_world.propCells.end())
+      continue;
+    for (uint32_t index : it->second) {
+      const auto &t = g_world.props[index].transform;
+      bool at = true, same = true;
+      for (int r = 0; r < 3; ++r)
+        for (int c = 0; c < 4; ++c) {
+          const float d = std::fabs(t[r][c] - modelRows[r * 4 + c]);
+          if (c == 3)
+            at = at && d < 1.f, same = same && d < .1f;
+          else
+            same = same && d < 2e-3f;
+        }
+      if (at && same)
+        return g_world.props[index].skybox ? 2 : 1;
+      if (at)
+        best = 3;
+    }
+  }
+  return best;
 }
 
 // Whether a view's camera is inside the 3D skybox (its camera's area); the

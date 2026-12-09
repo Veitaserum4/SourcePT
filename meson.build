@@ -124,6 +124,14 @@ variants = {
     'sources': x86_sources + ['src/fof_engine.cpp'],
     'def': 'shaderapidx9_hl2rtx.def',
   },
+  # Source Filmmaker: the x86 engine side with its build's patterns
+  # (src/x86_engine.h). Its shader API exports CreateInterface alone, as
+  # Portal 2's.
+  'sfm': {
+    'cpu': 'x86', 'what': 'Source Filmmaker', 'args': x86_args + ['-DPROXY_GAME_SFM'],
+    'sources': x86_sources + ['src/x86_engine.cpp', 'src/x86_cull.cpp', 'src/engine_lights.cpp'],
+    'def': 'shaderapidx9_portal2.def',
+  },
 }
 cross_files = {'x86_64': 'cross/x86_64-w64-mingw32.txt', 'x86': 'cross/i686-w64-mingw32.txt'}
 proxy_inc = include_directories(remix_inc, sdl_inc, 'deps/xxhash')
