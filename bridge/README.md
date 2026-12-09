@@ -65,7 +65,11 @@ without an annotation fails generation. Not carried as struct fields:
 
 While the client waits for the host, it dispatches cross-process sent messages.
 Without this, the runtime's window setup deadlocks against the game's window
-thread.
+thread. The game's window procedure then runs inside a call that holds the
+client's lock, so the calls it makes never wait for that lock:
+`remixapi_bridge_InjectInputEXT` queues its input for the next call (Alt+Tab's
+focus changes hung the game), and `remixapi_GetUIState` reads the shared header
+without it.
 
 Environment variables: `OPENREMIX_BRIDGE_HOST` (host exe path),
 `OPENREMIX_BRIDGE_RING_MB` (8-512, default 64), `OPENREMIX_BRIDGE_TRACE=1`

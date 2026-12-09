@@ -1574,6 +1574,13 @@ EmissiveMaterial *ensureEmissive(RemixTexture &t, const engine_materials::Shadin
   remixapi_MaterialInfoEmissionEXT emission = {};
   emission.sType = REMIXAPI_STRUCT_TYPE_MATERIAL_EMISSION_EXT;
   emission.suppressLightGeneration = !lights;
+#if defined(PROXY_GAME_HL2RTX)
+  // Half-Life 2 RTX's mod replaces unlit materials too (its 2D sky's faces,
+  // UnlitGeneric: mat_<hash> HDR maps), as dxvk-remix does whatever the
+  // surface's shading: an emissive one keeps the key as well.
+  if (t.legacyHash)
+    emission.pNext = &replacement;
+#endif
   remixapi_MaterialInfoSelfIlluminationEXT self = {};
   self.sType = REMIXAPI_STRUCT_TYPE_MATERIAL_SELF_ILLUMINATION_EXT;
   self.pNext = &emission;
