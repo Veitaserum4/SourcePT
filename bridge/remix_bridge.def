@@ -32,6 +32,7 @@ EXPORTS
   remixapi_RegisterUITexture
   remixapi_RemoveSceneInstancesEXT
   remixapi_RequestPresentedScreenshot
+  remixapi_SetBakeSceneEXT
   remixapi_SetConfigDefaultEXT
   remixapi_SetCursorPosition
   remixapi_SetFogState

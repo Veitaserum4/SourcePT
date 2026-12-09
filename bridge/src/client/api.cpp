@@ -9,6 +9,7 @@
 #include <remix/remix_c.h>
 #include <remix/remix_native_ext.h>
 #include <remix/remix_usd_ext.h>
+#include <remix/remix_bake_ext.h>
 
 #include "client/encoder.h"
 #include "client/transport.h"
@@ -804,6 +805,90 @@ REMIXAPI remixapi_ErrorCode REMIXAPI_CALL remixapi_UpdateUITextureRegionEXT(remi
                                                                             uint32_t rowPitch) {
   return postRegion(Op::UpdateUITextureRegion, proto::kExportUpdateUITextureRegion, id, x, y, width, height, format,
                     pixels, rowPitch, 4);
+}
+
+// The bake scene (remix_bake_ext.h), flattened for the host (proto::ArgsBakeScene):
+// its versions nest, each a prefix of the next. Synchronous, so the caller
+// sees whether the runtime took it (and tries again when it did not).
+REMIXAPI remixapi_ErrorCode REMIXAPI_CALL remixapi_SetBakeSceneEXT(const remixapi_BakeSceneInfoEXT *info) {
+  if (!info || !info->version || info->version > REMIXAPI_BAKE_SCENE_RECEIVERS_VERSION_EXT)
+    return REMIXAPI_ERROR_CODE_INVALID_ARGUMENTS;
+  GUARD();
+  proto::BakeSceneHeader h{};
+  h.version = info->version;
+  h.state = info->state;
+  h.sceneId = info->sceneId;
+  h.revision = info->revision;
+  h.sceneScale = info->sceneScale;
+  h.instanceCount = info->instances ? info->instanceCount : 0;
+  h.lightCount = info->lights ? info->lightCount : 0;
+  std::vector<uint64_t> lights(h.lightCount);
+  for (uint32_t i = 0; i < h.lightCount; ++i)
+    lights[i] = toId(info->lights[i]);
+  std::vector<proto::BakeChart> charts;
+  std::vector<float> texcoords;
+  std::vector<proto::BakeStyled> styled;
+  const float *positions = nullptr;
+  const uint64_t *receivers = nullptr;
+  if (info->version >= REMIXAPI_BAKE_SCENE_BOUNDS_VERSION_EXT) {
+    const auto *b = reinterpret_cast<const remixapi_BakeSceneBoundsInfoEXT *>(info);
+    std::memcpy(h.minimum, b->minimum, sizeof(h.minimum));
+    std::memcpy(h.maximum, b->maximum, sizeof(h.maximum));
+  }
+  if (info->version >= REMIXAPI_BAKE_SCENE_SURFACES_VERSION_EXT) {
+    const auto *s = reinterpret_cast<const remixapi_BakeSceneSurfacesInfoEXT *>(info);
+    h.chartRevision = s->chartRevision;
+    const uint32_t count = s->charts ? s->chartCount : 0;
+    charts.resize(count);
+    for (uint32_t i = 0; i < count; ++i) {
+      const auto &c = s->charts[i];
+      charts[i] = {c.instance, c.surfaceIndex, c.instanceIndex, c.firstIndex, c.indexCount, c.width, c.height};
+      if (!c.texcoords)
+        return REMIXAPI_ERROR_CODE_INVALID_ARGUMENTS;
+      texcoords.insert(texcoords.end(), c.texcoords, c.texcoords + size_t(c.indexCount) * 2);
+    }
+    h.chartCount = count;
+    h.texcoordFloats = uint32_t(texcoords.size());
+  }
+  if (info->version >= REMIXAPI_BAKE_SCENE_REFLECTIONS_VERSION_EXT) {
+    const auto *r = reinterpret_cast<const remixapi_BakeSceneReflectionsInfoEXT *>(info);
+    h.reflectionRevision = r->reflectionRevision;
+    h.positionCount = r->positions ? r->positionCount : 0;
+    positions = r->positions;
+  }
+  if (info->version >= REMIXAPI_BAKE_SCENE_STYLED_LIGHTS_VERSION_EXT) {
+    const auto *l = reinterpret_cast<const remixapi_BakeSceneStyledLightsInfoEXT *>(info);
+    const uint32_t count = l->styledLights ? l->styledLightCount : 0;
+    styled.resize(count);
+    for (uint32_t i = 0; i < count; ++i)
+      styled[i] = {toId(l->styledLights[i].authoredLight), toId(l->styledLights[i].runtimeLight),
+                   l->styledLights[i].style, 0};
+    h.styledCount = count;
+  }
+  if (info->version >= REMIXAPI_BAKE_SCENE_RECEIVERS_VERSION_EXT) {
+    const auto *v = reinterpret_cast<const remixapi_BakeSceneReceiversInfoEXT *>(info);
+    h.receiverCount = v->receivers ? v->receiverCount : 0;
+    receivers = v->receivers;
+  }
+  Encoder &e = begin(Op::SetBakeScene, sizeof(proto::ArgsBakeScene));
+  proto::ArgsBakeScene a{};
+  a.header = e.bytes(&h, sizeof(h), 8);
+  if (h.instanceCount)
+    a.instances = e.bytes(info->instances, size_t(h.instanceCount) * 8, 8);
+  if (h.lightCount)
+    a.lights = e.bytes(lights.data(), lights.size() * 8, 8);
+  if (!charts.empty())
+    a.charts = e.bytes(charts.data(), charts.size() * sizeof(charts[0]), 8);
+  if (!texcoords.empty())
+    a.texcoords = e.bytes(texcoords.data(), texcoords.size() * sizeof(float), 8);
+  if (h.positionCount)
+    a.positions = e.bytes(positions, size_t(h.positionCount) * 3 * sizeof(float), 8);
+  if (!styled.empty())
+    a.styled = e.bytes(styled.data(), styled.size() * sizeof(styled[0]), 8);
+  if (h.receiverCount)
+    a.receivers = e.bytes(receivers, size_t(h.receiverCount) * 8, 8);
+  e.setArgs(a);
+  return call(e);
 }
 
 // Scene instances. Handles are client ids (like Create*): AddSceneInstancesEXT

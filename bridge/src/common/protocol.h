@@ -182,6 +182,8 @@ enum class Op : uint32_t {
   // The plugin UI (common/ui_remote.h).
   UiCommands, // ArgsUi: this frame's widget list
   UiTitle,    // ArgsStrings: a, the tab's title
+  // remix_bake_ext.h remixapi_SetBakeSceneEXT (synchronous): ArgsBakeScene.
+  SetBakeScene,
   Count,
 };
 
@@ -237,6 +239,28 @@ struct ArgsVisibility {
   uint32_t nodeCount, leafCount, clusterCount, rowBytes;
 };
 struct ArgsBatch { uint64_t id; uint64_t data; uint64_t size; };
+// remixapi_SetBakeSceneEXT, flattened (its charts hold pointers): the info's
+// fields as far as `version` has them, ids for instances (scene instance ids)
+// and lights (light ids) that the host maps to the runtime's handles, every
+// chart's texcoords (indexCount * 2 floats each) in one array, in order.
+struct BakeSceneHeader {
+  uint32_t version, state;
+  uint64_t sceneId, revision;
+  float sceneScale;
+  uint32_t instanceCount, lightCount, chartCount;
+  float minimum[3], maximum[3];
+  uint64_t chartRevision, reflectionRevision;
+  uint32_t texcoordFloats, positionCount, styledCount, receiverCount;
+};
+struct BakeChart {
+  uint64_t instance;
+  uint32_t surfaceIndex, instanceIndex, firstIndex, indexCount, width, height;
+};
+struct BakeStyled { uint64_t authored, runtime; uint32_t style, pad; };
+struct ArgsBakeScene {
+  uint64_t header, instances, lights, charts, texcoords, positions, styled, receivers;
+};
+static_assert(sizeof(BakeSceneHeader) == 96 && sizeof(BakeChart) == 32 && sizeof(BakeStyled) == 24);
 struct ArgsUi { uint64_t data; uint32_t size; uint32_t list; }; // uir::List
 // A region of a texture: tightly packed rows (rowPitch = width * texel size).
 struct ArgsRegion { uint64_t handle; uint64_t pixels; uint32_t x, y, width, height, format, rowPitch; };
@@ -264,7 +288,7 @@ inline const char *opName(Op op) {
       "AddSceneInstances", "SetSceneInstance", "ChangeSceneInstances", "RemoveSceneInstances",
       "DrawSceneInstances", "RegisterHostShader", "DestroyHostShader", "SubmitHostPasses", "UpdateHostTarget",
       "UpdateHostVolume", "ConfigureUSDMods", "GetUSDModsDiagnostic", "InjectInput",
-      "SetVisibilityPartition", "StoreBatch", "ReplayBatch", "DeleteBatch", "UiCommands", "UiTitle"};
+      "SetVisibilityPartition", "StoreBatch", "ReplayBatch", "DeleteBatch", "UiCommands", "UiTitle", "SetBakeScene"};
   static_assert(sizeof(names) / sizeof(names[0]) == static_cast<size_t>(Op::Count));
   return static_cast<uint32_t>(op) < static_cast<uint32_t>(Op::Count) ? names[static_cast<uint32_t>(op)]
                                                                       : "?";
