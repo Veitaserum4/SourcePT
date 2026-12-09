@@ -1192,6 +1192,7 @@ struct World {
   uint64_t replayedFrames = 0;
   uint32_t recordings = 0;
   uint32_t styledLights = 0, skyboxLights = 0, otherLights = 0, surfaceLights = 0;
+  uint32_t hl2rtxLightKeys = 0; // lights keyed as Half-Life 2 RTX's mod has them (hl2rtxLightKey)
   uint32_t unsealedLights = 0, sealedLights = 0; // unsealLights
   std::string unsealExamples;
   uint32_t styleDrivenLights = 0; // of lights: scaled by their lightstyle
@@ -3835,6 +3836,32 @@ struct WorldLight {
 static_assert(sizeof(WorldLight) == 100);
 enum { kEmitSurface = 0, kEmitPoint = 1, kEmitSpot = 2, kEmitSky = 3 };
 
+// Half-Life 2 RTX's mod replaces the map's lights by the key NVIDIA's runtime
+// gives the D3D9 light its engine sets for a point or spot worldlight
+// (WorldLightToMaterialLight: Theta and Phi twice the arc cosines of stopdot
+// and stopdot2, Falloff the exponent; dxvk-remix LightData::createFromPointSpot,
+// its "stable" sphere-light hash: position, a radius of 4, and for a spot its
+// shaping). The recompiled maps keep only dim stand-ins for what the mod's
+// lights (light_<key> in its *_lights.usda) make of them.
+uint64_t hl2rtxLightKey(const WorldLight &w) {
+  const auto cosine = [](float angle) { return float(std::cos(double(angle))); };
+  uint64_t shaping = 0;
+  if (w.type == kEmitSpot) {
+    const float theta = float(2 * std::acos(double(w.stopdot))), phi = float(2 * std::acos(double(w.stopdot2)));
+    const float cone = phi / 2.0f, cosCone = cosine(cone), softness = cosine(theta / 2.0f) - cosine(cone);
+    shaping = XXH64(w.normal, sizeof(w.normal), shaping);
+    shaping = XXH64(&cosCone, sizeof(cosCone), shaping);
+    shaping = XXH64(&softness, sizeof(softness), shaping);
+    shaping = XXH64(&w.exponent, sizeof(w.exponent), shaping);
+  }
+  const float radius = 4.0f;
+  uint64_t key = 0; // RtLightType::Sphere
+  key = XXH64(w.origin, sizeof(w.origin), key);
+  key = XXH64(&radius, sizeof(radius), key);
+  key = XXH64(&key, sizeof(key), shaping);
+  return key ? key : 1;
+}
+
 // The map's static lights (HDR worldlights; LDR when the map has no HDR
 // lighting). Lights with a light style (switchable, flickering) keep it: the
 // renderer scales them by the engine's lightstyle value each frame (without
@@ -3912,6 +3939,10 @@ template <typename InSky> void loadLights(const Bsp &bsp, const InSky &inSky) {
     // map, so after a map change the renderer found the previous map's light
     // cached under that name and went on drawing it in place of the new one.
     l.hash = XXH3_64bits_withSeed(&w, sizeof(w), 0x6c696768745f6273ull ^ (uint64_t(i) * 0x9e3779b97f4a7c15ull)) | 1;
+    if (hl2rtxHashes() && (w.type == kEmitPoint || w.type == kEmitSpot)) {
+      l.hash = hl2rtxLightKey(w);
+      ++g_world.hl2rtxLightKeys;
+    }
     if (styled) {
       l.style = w.style;
       ++g_world.styleDrivenLights;
@@ -7101,9 +7132,9 @@ void dumpStatistics(FILE *out) {
           g_world.recordings, int(g_world.batchValid || g_world.sceneValid), g_world.sceneInstances.size(), (unsigned long long)g_world.replayedFrames, (unsigned long long)g_world.frames);
   fprintf(out, "   BSP bake inputs: %s; status %d, %zu authored instances, %zu surface charts\n",
           g_world.bakeReason, g_world.bakeStatus, g_world.bakeInstances.size(), g_world.bakeCharts.size());
-  fprintf(out, "   BSP lights: %zu static, %u of them styled, %u surface (texture) lights (left to the engine: styled %u, 3D skybox %u, other types %u)\n",
+  fprintf(out, "   BSP lights: %zu static, %u of them styled, %u surface (texture) lights (left to the engine: styled %u, 3D skybox %u, other types %u); keyed as Half-Life 2 RTX's %u\n",
           g_world.lights.size(), g_world.styleDrivenLights, g_world.surfaceLights, g_world.styledLights,
-          g_world.skyboxLights, g_world.otherLights);
+          g_world.skyboxLights, g_world.otherLights, g_world.hl2rtxLightKeys);
   fprintf(out, "   BSP lights sealed inside static props: %u moved out, %u kept (%s)\n", g_world.unsealedLights,
           g_world.sealedLights, g_world.unsealExamples.c_str());
   fprintf(out,
