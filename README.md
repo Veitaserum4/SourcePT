@@ -15,11 +15,13 @@ RTX Remix mods from the old version of the project will be supported, and also a
 
 Multiplayer works out of the box since everything lives in the wrapper.
 
+---
 ### Games the wrapper works with
 CI builds one `shaderapidx9.dll` for all 64-bit games (`shaderapidx9-x64.zip`) and one for all 32-bit games, with the bridge (`shaderapidx9-x86.zip`).
 
-* Garry's Mod
+* Garry's Mod [(Supports SheepyLord's Workshop PBR mods)](https://github.com/SheepyLord/Gmod-Workshop-RTX-Remix/blob/main/docs/PACKAGE_FORMAT.md)
 * Left 4 Dead 2
+* SFM
 * Half-Life 2 RTX
 * Portal with RTX
 * Portal 2
@@ -31,7 +33,8 @@ CI builds one `shaderapidx9.dll` for all 64-bit games (`shaderapidx9-x64.zip`) a
   * TWHL Tower: Source
   * SWELTER
   * Eye Candy 2
-  
+
+---
 ## Bundle Installation Instructions
 1. Download the latest [nightly-bundle](https://github.com/sambow23/SourcePT/releases/tag/nightly-bundle)
 2. Depending on what architecture the game is, rename the original `shaderapidx9.dll` in `./bin` (or ./bin/win64 or ./bin/x64) to `shaderapidx9_orig.dll`.
@@ -40,6 +43,7 @@ CI builds one `shaderapidx9.dll` for all 64-bit games (`shaderapidx9-x64.zip`) a
 5. Set `-window` (and/or `-noborder`) and `-w 1920 -h 1080` (replace with your desired resolution) in the Steam Launch Options.
 6. Run the game.
 
+---
 ## Garry's Mod Installation Instructions
 - Ensure you're on the `main` branch of Garry's Mod on Steam (not `x86-64`)
 - Run the vanilla game at least once, especially if you switched branches.
@@ -52,11 +56,6 @@ CI builds one `shaderapidx9.dll` for all 64-bit games (`shaderapidx9-x64.zip`) a
    - Make sure it's marked as executable `chmod +x ./RTXLauncher.Avalonia.Linux`, and run it.
 - Select `Start Quick Install` on the main screen and follow the prompts when asked.
 - Once it's finished, press `Launch Game` at the bottom of the launcher.
-
-## Garry's Mod | Workshop RTX content (Map remasters)
-RTX Remix mods could be packed as workshop addons, refer to [GMod native loader content package](https://github.com/SheepyLord/Gmod-Workshop-RTX-Remix/blob/main/docs/PACKAGE_FORMAT.md):
-A few example PBR maps could be downloaded from: 
-[RTX-Remix Collection](https://steamcommunity.com/workshop/filedetails/?id=3834474695). 
 
 ## Building
 See [building.md](https://github.com/sambow23/SourcePT/blob/main/building.md)
