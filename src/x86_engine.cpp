@@ -7,8 +7,10 @@
 #include "bsp_world.h"
 #include "diag.h"
 #include "engine_hooks.h"
-#ifdef PROXY_GAME_PORTAL2
+#if defined(PROXY_GAME_PORTAL2) || defined(PROXY_GAME_SFM)
 #include "engine_lights.h"
+#endif
+#ifdef PROXY_GAME_PORTAL2
 #include "portal2.h"
 #endif
 #include "game.h"
@@ -72,6 +74,33 @@ constexpr Check kRenderOverlays[] = {{0, "55 8B EC 81 EC 68 06 00 00"}};
 // CModelRender::DrawModelExecute (VEngineModel016 slot 19): push ebp; mov
 // ebp,esp; sub esp,0x28C.
 constexpr Check kDrawModelExecute[] = {{0, "55 8B EC 81 EC 8C 02 00 00"}};
+constexpr unsigned kSlotContextSetPIXMarker = 137, kSlotGetLevelName = 53;
+#elif defined(PROXY_GAME_SFM)
+constexpr char kGame[] = "Source Filmmaker";
+// The 2014 build (engine.dll, materialsystem.dll, tf's client.dll): L4D2's
+// classes and calling conventions, slots of its own.
+// g_CurrentViewID as in Portal 2: the one store of VIEW_ILLEGAL (-2).
+Pattern g_viewIdPattern{"viewid", "C7 05 ? ? ? ? FE FF FF FF", 0x1C533E};
+constexpr char kViewIdOpcode[] = "C7 05";
+// IMaterialSystem (VMaterialSystem080, 147 slots) slot 103: GetRenderContext
+// (the thread's context from TLS, else the hardware one; AddRef'd).
+// IMatRenderContext slot 138: SetPIXMarker (the hardware context's jumps to
+// IShaderAPIDX8 slot 187, game.h; the queued one copies the name).
+constexpr unsigned kSlotGetRenderContext = 103;
+constexpr unsigned kSlotContextSetPIXMarker = 138;
+// IVEngineClient (VEngineClient013) slot 52: GetLevelName (53 returns a
+// constant string).
+constexpr char kEngineClientInterface[] = "VEngineClient013";
+constexpr unsigned kSlotGetLevelName = 52;
+// No cvar is forced here (FindVar has not been read in this vstdlib.dll, and
+// the tool renders with settings of its own).
+constexpr unsigned kSlotFindVar = 0;
+// As L4D2's: slot 13, pops 12.
+constexpr Check kDrawWorldLists[] = {{0, "55 8B EC 8B 0D"}, {0x11, "8B 40 20"}, {0x20, "C2 0C 00"}};
+// COverlayMgr::RenderOverlays (slot 7, pops 4): sub esp,0x650.
+constexpr Check kRenderOverlays[] = {{0, "55 8B EC 81 EC 50 06 00 00"}};
+// CModelRender::DrawModelExecute (VEngineModel016 slot 19, pops 12): L4D2's.
+constexpr Check kDrawModelExecute[] = {{0, "55 8B EC 81 EC 8C 02 00 00"}};
 #else // PROXY_GAME_PORTAL2
 constexpr char kGame[] = "Portal 2";
 // g_CurrentViewID from the one place that writes VIEW_ILLEGAL (-2) to it (the
@@ -99,13 +128,15 @@ constexpr Check kRenderOverlays[] = {{0, "55 8B EC 81 EC 44 06 00 00 53 57 8B F9
 // ModelRenderInfo_t &, matrix3x4_t *): slot 19, pops 16; the info (third
 // argument) is read first, its flags at +0x2C as in L4D2.
 constexpr Check kDrawModelExecute[] = {{0, "55 8B EC 81 EC 7C 02 00 00 53 8B 5D 10 8B 43 2C"}};
+constexpr unsigned kSlotContextSetPIXMarker = 137, kSlotGetLevelName = 53;
 #endif
-// IMatRenderContext slot 137: SetPIXMarker (color, name), slot 1: Release.
-constexpr unsigned kSlotContextSetPIXMarker = 137, kSlotContextRelease = 1;
+// IMatRenderContext::SetPIXMarker (color, name): kSlotContextSetPIXMarker
+// (137; Source Filmmaker 138), slot 1: Release.
+constexpr unsigned kSlotContextRelease = 1;
 // IVEngineClient::GetLevelName: "maps/x.bsp" while connected (signon state >=
 // 2), "" otherwise, "dedicated" on a dedicated server: "cmp [dedicated],0; je
-// ..; mov eax,"dedicated"" (both games).
-constexpr unsigned kSlotGetLevelName = 53;
+// ..; mov eax,"dedicated"" (every game; kSlotGetLevelName: 53, Source
+// Filmmaker 52).
 constexpr char kGetLevelName[] = "80 3D ? ? ? ? 00 74 06 B8";
 // ICvar::FindVar: "mov eax,[ecx]; mov edx,[ebp+8]; mov eax,[eax+..]"
 // (FindCommandBase) (both games).
@@ -353,7 +384,7 @@ void buildCvarTable() {
   usable({"cl_impacteffects", "cl_particle_batch_mode", "cl_smoke_alpha", "cl_smoke_far", "cl_viewbob",
           "r_draw_flashlight_3rd_person", "r_draw_lasersight_1st_person", "r_draw_lasersight_3rd_person",
           "r_drawunderwaterfogblocker", "r_flashlight_3rd_person_range", "r_impactparticles", "scene_print"});
-#else
+#elif defined(PROXY_GAME_PORTAL2)
   // The portal views (see drawWorldLists): one level. At 0 the engine renders
   // none and draws every portal closed (its rims full of static, which the
   // replayed rims showed over the ray portals); the levels below the first
@@ -435,6 +466,100 @@ void forceCvars() {
 
 // ---- once per frame on the main thread ----
 
+#ifdef PROXY_GAME_SFM
+// Progressive Refinement (a session's render setting, the viewport's menu):
+// once the view rests, SFM draws the scene again from jittered cameras, five
+// or more a frame, to gather its own anti-aliasing, motion blur and depth of
+// field. The path tracer gathers its own, and every one of those views was
+// captured. The tool's reader of the setting (ifm.dll: a bool method that
+// looks up "ProgressiveRefinement" in the render settings) answers no.
+// OPENREMIX_PROXY_SFM_REFINEMENT=1 leaves it alone. ifm.dll loads after the
+// shader API: tried each frame until it is there.
+std::atomic<const char *> g_refinement{"ifm.dll not loaded yet"};
+
+void forceRefinementOff() {
+  static bool done = false;
+  if (done)
+    return;
+  char value[8] = {};
+  if (GetEnvironmentVariableA("OPENREMIX_PROXY_SFM_REFINEMENT", value, sizeof(value)) && value[0] == '1') {
+    done = true;
+    g_refinement = "left to the session (OPENREMIX_PROXY_SFM_REFINEMENT=1)";
+    return;
+  }
+  static Module ifm;
+  if (!ifm.open("ifm.dll"))
+    return;
+  done = true;
+  // push ebp; mov ebp, esp; push ecx; mov byte [ebp-4], 0; call settings;
+  // test eax, eax; je; push "ProgressiveRefinement"; mov ecx, eax; call find;
+  // test eax, eax; jne; xor al, al; ...; push "on"
+  static const char kReader[] =
+      "55 8B EC 51 C6 45 FC 00 E8 ? ? ? ? 85 C0 74 10 68 ? ? ? ? 8B C8 E8 ? ? ? ? 85 C0 75 06 32 C0";
+  uintptr_t found = 0;
+  unsigned matches = 0;
+  for (uintptr_t rva = ifm.codeBegin; (rva = pe::findNext(ifm, rva, ifm.codeEnd, kReader)) != 0; ++rva) {
+    // The group, then (push at +0x27) the attribute in it: "on" (the same
+    // shape reads "overrideShutterSpeed").
+    auto names = [&](uintptr_t operand, const char *text) {
+      if (!ifm.has(operand, 4))
+        return false;
+      const auto name = *ifm.at<uintptr_t>(operand);
+      return name >= ifm.base && name - ifm.base < ifm.size - 24 &&
+             std::strcmp(reinterpret_cast<const char *>(name), text) == 0;
+    };
+    if (*ifm.at<uint8_t>(rva + 0x27) != 0x68 || !names(rva + 18, "ProgressiveRefinement") || !names(rva + 0x28, "on"))
+      continue;
+    found = rva;
+    ++matches;
+  }
+  // The same lookup inlined where the tool decides its samples (depth of
+  // field, anti-aliasing, motion blur, their overrides, the sample counts):
+  // push "ProgressiveRefinement"; ...; je (short or long); push "on"; mov ecx,
+  // eax; call find; test eax, eax; je +9 (no attribute: a local that holds
+  // false); ...; cmp byte [eax], 0. That je always taken reads false.
+  static const struct {
+    const char *bytes;
+    unsigned on, jump; // the "on" operand and the je, from the match
+  } kInline[] = {
+      {"68 ? ? ? ? 8B C8 E8 ? ? ? ? 85 C0 74 ? 68 ? ? ? ? 8B C8 E8 ? ? ? ? 85 C0 74 09 8B C8 E8 ? ? ? ? EB 03 8D 45 ? "
+       "80 38 00",
+       17, 30},
+      {"68 ? ? ? ? 8B C8 E8 ? ? ? ? 85 C0 0F 84 ? ? ? ? 68 ? ? ? ? 8B C8 E8 ? ? ? ? 85 C0 74 09 8B C8 E8 ? ? ? ? EB 03 "
+       "8D 45 ? 80 38 00",
+       21, 34},
+  };
+  unsigned inlined = 0, failed = 0;
+  auto names = [&](uintptr_t operand, const char *text) {
+    if (!ifm.has(operand, 4))
+      return false;
+    const auto name = *ifm.at<uintptr_t>(operand);
+    return name >= ifm.base && name - ifm.base < ifm.size - 24 &&
+           std::strcmp(reinterpret_cast<const char *>(name), text) == 0;
+  };
+  for (const auto &shape : kInline)
+    for (uintptr_t rva = ifm.codeBegin; (rva = pe::findNext(ifm, rva, ifm.codeEnd, shape.bytes)) != 0; ++rva) {
+      if (!names(rva + 1, "ProgressiveRefinement") || !names(rva + shape.on, "on"))
+        continue;
+      static const uint8_t kJump = 0xEB; // jmp short
+      ++(pe::writeCode(ifm.at<void>(rva + shape.jump), &kJump, 1) ? inlined : failed);
+    }
+  static char status[200];
+  if (matches != 1) {
+    std::snprintf(status, sizeof(status), "%s; %u inlined reads forced off, %u not written",
+                  matches ? "reader of the setting found more than once: left alone" : "reader of the setting not found",
+                  inlined, failed);
+  } else {
+    static const uint8_t kNo[] = {0x32, 0xC0, 0xC3}; // xor al, al; ret
+    std::snprintf(status, sizeof(status), "%s, %u inlined reads forced off (8 in the build this was written for), %u not written",
+                  pe::writeCode(ifm.at<void>(found), kNo, sizeof(kNo)) ? "forced off" : "could not write ifm.dll", inlined,
+                  failed);
+  }
+  g_refinement = status;
+  diag::stage("%s: Progressive Refinement %s (ifm+0x%lX)", kGame, g_refinement.load(), (unsigned long)found);
+}
+#endif
+
 void mainFrame() {
   const uint32_t present = g_presents.load(std::memory_order_relaxed);
   if (present == g_lastMainFrame)
@@ -442,9 +567,12 @@ void mainFrame() {
   g_lastMainFrame = present;
   ++g_stats.mainFrames;
   forceCvars();
+#ifdef PROXY_GAME_SFM
+  forceRefinementOff();
+#endif
 #ifdef PROXY_GAME_L4D2
   l4d2::sampleLights();
-#else
+#elif defined(PROXY_GAME_PORTAL2)
   portal2::sample(); // the portals (announced with a marker when they changed)
 #endif
 }
@@ -534,7 +662,7 @@ WorldMark beginWorldLists() {
   const int view = viewId();
   if (view == kViewMain || view < 0)
     mainFrame();
-#ifdef PROXY_GAME_PORTAL2
+#if defined(PROXY_GAME_PORTAL2) || defined(PROXY_GAME_SFM)
   // The projected textures, in every view as in GMod (idempotent: a marker
   // only when they changed).
   engine_lights::sample();
@@ -706,11 +834,11 @@ bool installEngine() {
   void *renderView = createInterface("engine.dll", "VEngineRenderView013");
   void *materials = createInterface("materialsystem.dll", "VMaterialSystem080");
   g_engineClient = createInterface("engine.dll", kEngineClientInterface);
-  g_cvars = createInterface("vstdlib.dll", "VEngineCvar007");
+  g_cvars = kSlotFindVar ? createInterface("vstdlib.dll", "VEngineCvar007") : nullptr;
   if (!renderView || !materials)
     return false;
   if (!slotInCode(materials, kSlotGetRenderContext, g_materialSystem)) {
-    static char status[96];
+    static char status[200];
     std::snprintf(status, sizeof(status),
                   "IMaterialSystem slot %u not in materialsystem.dll: no markers, nothing installed",
                   kSlotGetRenderContext);
@@ -732,7 +860,7 @@ bool installEngine() {
     g_modelHook.state = "off (OPENREMIX_PROXY_ENGINE_PROPS=1)";
   else
     installModelRender();
-#ifdef PROXY_GAME_PORTAL2
+#if defined(PROXY_GAME_PORTAL2) || defined(PROXY_GAME_SFM)
   // The shadow manager's flashlight hooks (engine.dll only), before any map:
   // the projected textures are announced with the markers above.
   engine_lights::install();
@@ -761,7 +889,7 @@ bool installClient() {
   installCull(g_engine, g_client);
 #ifdef PROXY_GAME_L4D2
   l4d2::installLights();
-#else
+#elif defined(PROXY_GAME_PORTAL2)
   portal2::install();
 #endif
   g_status = "installed";
@@ -778,6 +906,9 @@ void dumpEngineStatistics(FILE *out) {
   auto rate = [&](std::atomic<uint64_t> &counter) { return double(counter.exchange(0)) / seconds; };
   fprintf(out, "== %s engine: %s | view id %s (client+0x%lX, %u matches)\n", kGame, g_status.load(),
           g_viewId ? "ok" : "missing", (unsigned long)g_viewIdPattern.rva, g_viewIdPattern.count);
+#ifdef PROXY_GAME_SFM
+  fprintf(out, "   Progressive Refinement: %s\n", g_refinement.load());
+#endif
   for (const Hook *hook : {&g_worldListsHook, &g_overlaysHook, &g_modelHook})
     fprintf(out, "   %s: %s (engine+0x%lX)\n", hook->name, hook->state.load(), (unsigned long)hook->rva);
   fprintf(out,
@@ -808,7 +939,7 @@ void dumpEngineStatistics(FILE *out) {
   dumpCull(out);
 #ifdef PROXY_GAME_L4D2
   l4d2::dumpLights(out);
-#else
+#elif defined(PROXY_GAME_PORTAL2)
   portal2::dumpStatistics(out);
 #endif
 }

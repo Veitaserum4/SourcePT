@@ -88,6 +88,50 @@ constexpr uintptr_t kOriginOperands[3] = {4, 12, 20};
 // worldbrushdata_t {.., numleafs +0x0C, leafs +0x10, .., numnodes +0x4C,
 // nodes +0x50}.
 constexpr size_t kNumLeafs = 0x0C, kLeafs = 0x10, kNumNodes = 0x4C, kNodes = 0x50;
+#elif defined(PROXY_GAME_SFM)
+constexpr char kGame[] = "Source Filmmaker";
+// engine.dll (the 2014 build): between the two below. R_RecursiveWorldNode
+// takes the list and the node on the stack and returns nothing; its node
+// test has one more exit to the visible path before the call ("cmp word
+// [ebx+0xC],0; jle visible": a node of no area), kNodeTestExtra bytes.
+Site g_cullNode01{"R_RecursiveWorldNode node test",
+                  {"cullnode01", "7C ? 66 83 7B 0C 00 7E ? 53 E8 ? ? ? ? 83 C4 04 84 C0 0F 85 ? ? ? ? 83 3B 00 0F 8D",
+                   0xCA765}};
+Site g_cullNodeFn{"R_CullNode", {"R_CullNode", "55 8B EC 80 3D ? ? ? ? ? 8B 4D", 0xF6590}};
+Site g_cullReturn{"R_RecursiveWorldNode culled exit", {"cullnode_cull", nullptr, 0xCA8C3}};
+Site g_cullSkip{"R_RecursiveWorldNode visible path",
+                {"cullnode_skip", "? ? ? 0F 8D ? ? ? ? 8B 43 ? 8A 48 ? 80 F9 ? 77 ? 0F B6 D1", 0xCA77F}};
+Site g_backface01{"surface back face test 1", {"cullnode_backface01", "74 ? 8B 0F F7 C1 00 00 02 00 75", 0xCA841}};
+Site g_backface02{"surface back face test 2", {"cullnode_backface02", "75 ? 8B D1 C1 EA", 0xCA84B}};
+Site g_drawLeaf{"R_DrawLeaf back face test", {"drawleaf_backface", "0F 87 ? ? ? ? 8B DA", 0xCA477}};
+Site g_brushModel{"DrawOpaqueBrushModel back face test",
+                  {"draw_opaque_bmodel_backface", "74 ? 0F BF 4B 10 85 C9 0F 8E", 0xCF090}};
+Site g_dispInfo{"CDispInfo::Render CullBox", {"cdispinfo_render", "75 ? 53 38 45", 0xAFE05}};
+// R_BuildWorldLists: "mov eax,[host_state.worldbrush]; mov ecx,[eax+0x50]
+// (nodes); push ecx; push ebx; call R_RecursiveWorldNode; jmp". The site is
+// the first instruction (the stub replays it).
+Site g_preWorldNode{"leaf forcing (before R_RecursiveWorldNode)",
+                    {"pre_recursive_world_node", "A1 ? ? ? ? 8B 48 50 51 53 E8 ? ? ? ? EB", 0xCE4F3}};
+Site g_visframe{"r_visframecount", {"visframecount", "3B 15 ? ? ? ? 75 ? 83 F8", 0xCA5EA}};
+Site g_origin{"current view origin",
+              {"current_view_origin", "F3 0F 11 05 ? ? ? ? F3 0F 10 40 04 F3 0F 11 05 ? ? ? ? F3 0F 10 40 08 53 F3 0F 11 05",
+               0xCE494}};
+// client.dll (tf): both branches of the renderable culling, the CullBox one
+// and the area frusta one (r_PortalTestEnts, which is not forced here).
+Site g_entities{"ExtractCulledRenderables CullBox",
+                {"extract_culled_renderables", "8B 80 84 00 00 00 8D 57 F8 52 8D 57 EC 52 FF D0 84 C0 74 ? FF 4B 0C EB", 0xABA73},
+                "not installed", 18};
+Site g_water{"DoesViewPlaneIntersectWater", {"intersect_water", "74 ? 83 8E ? ? ? ? ? EB ? 80 7F", 0x1BF503}};
+constexpr char kWorldBrushLoad[] = "A1";
+constexpr uintptr_t kWorldBrushLoadAt = 0;
+constexpr char kPreWorldNode[] = "A1 ? ? ? ? 8B 48 50 51 53 E8";
+// R_RecursiveWorldNode's "cmp ecx,[r_visframecount]" at +0x26, its operand at
+// +0x28.
+constexpr char kWalkVisframe[] = "3B 0D";
+constexpr uintptr_t kWalkVisframeAt = 0x26, kWalkVisframeOperand = 0x28;
+constexpr uintptr_t kOriginOperands[3] = {4, 17, 31};
+// worldbrushdata_t as L4D2's.
+constexpr size_t kNumLeafs = 0x0C, kLeafs = 0x10, kNumNodes = 0x4C, kNodes = 0x50;
 #else // PROXY_GAME_PORTAL2
 constexpr char kGame[] = "Portal 2";
 // engine.dll: R_RecursiveWorldNode returns nothing here (L4D2's returns a
@@ -136,9 +180,28 @@ constexpr uintptr_t kOriginOperands[3] = {4, 17, 31};
 constexpr size_t kNumLeafs = 0x10, kLeafs = 0x14, kNumNodes = 0x50, kNodes = 0x54;
 #endif
 
+// The node test's bytes between its first jump and "push ebx; call
+// R_CullNode"; where the walk's call and the world brush's address are from
+// g_preWorldNode's match.
+#ifdef PROXY_GAME_SFM
+constexpr uintptr_t kNodeTestExtra = 7;
+constexpr uintptr_t kWalkCallOperand = 11;
+constexpr intptr_t kWorldBrushOperand = 1;
+// The area frusta branch: "call Frustum_t::CullBox; test al,al; je visible".
+Site g_entitiesAreas{"ExtractCulledRenderables area frusta",
+                     {"extract_culled_renderables_areas", "8B 8C 85 ? ? ? ? E8 ? ? ? ? 84 C0 74 05 FF 4B 0C EB", 0xAB9B7},
+                     "not installed", 14};
+#else
+constexpr uintptr_t kNodeTestExtra = 0;
+constexpr uintptr_t kWalkCallOperand = 6;
+constexpr intptr_t kWorldBrushOperand = -4;
+Site g_entitiesAreas{"ExtractCulledRenderables area frusta", {"extract_culled_renderables_areas", nullptr, 0}};
+#endif
+
 Site *const kSites[] = {&g_cullNode01, &g_cullNodeFn, &g_cullReturn, &g_cullSkip,    &g_backface01,
                         &g_backface02, &g_drawLeaf,   &g_brushModel, &g_dispInfo,    &g_preWorldNode,
-                        &g_visframe,   &g_origin,     &g_entities,   &g_water};
+                        &g_visframe,   &g_origin,     &g_entities,   &g_water,
+                        &g_entitiesAreas};
 
 struct Statistics {
   std::atomic<uint64_t> nearKept{0}, frustumKept{0}, frustumCulled{0}, stockViews{0}, walks{0}, leavesForced{0};
@@ -226,6 +289,7 @@ bool worldUsable(const uint8_t *world) {
 
 extern "C" {
 uintptr_t openremix_x86_cullReturn = 0, openremix_x86_skipReturn = 0, openremix_x86_preWorldNodeReturn = 0;
+uintptr_t openremix_x86_worldBrushAddress = 0; // Source Filmmaker's stub: where host_state.worldbrush is
 
 // Instead of R_CullNode(node) in R_RecursiveWorldNode: nonzero culls.
 [[gnu::force_align_arg_pointer]] int openremix_x86_cullNode(const uint8_t *node) {
@@ -300,10 +364,13 @@ _openremix_x86_cullNodeStub:
 
 // Replaces "mov edx,[eax+0x50]; mov ecx,ebx" (Portal 2: "mov edx,[edx+0x54];
 // mov ecx,ebx") before "call R_RecursiveWorldNode".
+// Source Filmmaker: "mov eax,[host_state.worldbrush]".
 #ifdef PROXY_GAME_PORTAL2
-#define OPENREMIX_X86_NODES_LOAD "mov edx, [edx+0x54]"
+#define OPENREMIX_X86_NODES_LOAD "mov edx, [edx+0x54]\n  mov ecx, ebx"
+#elif defined(PROXY_GAME_SFM)
+#define OPENREMIX_X86_NODES_LOAD "mov eax, dword ptr [_openremix_x86_worldBrushAddress]\n  mov eax, [eax]"
 #else
-#define OPENREMIX_X86_NODES_LOAD "mov edx, [eax+0x50]"
+#define OPENREMIX_X86_NODES_LOAD "mov edx, [eax+0x50]\n  mov ecx, ebx"
 #endif
 asm(R"(
   .text
@@ -314,7 +381,6 @@ _openremix_x86_preWorldNodeStub:
   call _openremix_x86_preWorldNode
   popad
   )" OPENREMIX_X86_NODES_LOAD R"(
-  mov ecx, ebx
   jmp dword ptr [_openremix_x86_preWorldNodeReturn]
   .att_syntax prefix
 )");
@@ -351,10 +417,11 @@ bool replace(const Module &module, Site &site, size_t offset, const char *expect
 void installCullNode(const Module &engine) {
   Site &site = g_cullNode01;
   const uintptr_t at = site.pattern.rva;
-#ifdef PROXY_GAME_PORTAL2
+  const uintptr_t extra = kNodeTestExtra;
+#if defined(PROXY_GAME_PORTAL2) || defined(PROXY_GAME_SFM)
   // The culled exit: where the test's jne goes (g_cullReturn has no pattern).
-  if (at && bytesAt(engine, at + 13, "0F 85")) {
-    const uintptr_t exit = relTarget(engine, at + 15);
+  if (at && bytesAt(engine, at + extra + 13, "0F 85")) {
+    const uintptr_t exit = relTarget(engine, at + extra + 15);
     if (bytesAt(engine, exit, "5F 5E 5B 8B E5 5D C3")) {
       g_cullReturn.pattern.rva = exit;
       g_cullReturn.state = "ok (from the node test's jump)";
@@ -368,9 +435,10 @@ void installCullNode(const Module &engine) {
     return;
   }
   const uintptr_t visible = at + 2 + uintptr_t(int8_t(*engine.at<uint8_t>(at + 1)));
-  const uintptr_t callee = relTarget(engine, at + 4);
-  if (!bytesAt(engine, at + 8, "83 C4 04 84 C0 0F 85") || visible != g_cullSkip.pattern.rva ||
-      callee != g_cullNodeFn.pattern.rva || relTarget(engine, at + 15) != g_cullReturn.pattern.rva ||
+  const uintptr_t callee = relTarget(engine, at + extra + 4);
+  if (!bytesAt(engine, at + extra + 2, "53 E8") || !bytesAt(engine, at + extra + 8, "83 C4 04 84 C0 0F 85") ||
+      visible != g_cullSkip.pattern.rva || callee != g_cullNodeFn.pattern.rva ||
+      relTarget(engine, at + extra + 15) != g_cullReturn.pattern.rva ||
       !bytesAt(engine, visible, "83 3B 00 0F 8D")) {
     site.state = "the code around it is not as expected";
     return;
@@ -379,7 +447,7 @@ void installCullNode(const Module &engine) {
   openremix_x86_cullReturn = engine.base + g_cullReturn.pattern.rva;
   openremix_x86_skipReturn = engine.base + visible;
   const uint8_t jle = 0x7E;
-  if (!writeJump(engine.at<uint8_t>(at + 3), reinterpret_cast<void *>(&openremix_x86_cullNodeStub), 5) ||
+  if (!writeJump(engine.at<uint8_t>(at + extra + 3), reinterpret_cast<void *>(&openremix_x86_cullNodeStub), 5) ||
       !writeCode(engine.at<uint8_t>(at), &jle, 1)) {
     site.state = "cannot write";
     return;
@@ -398,7 +466,7 @@ void installLeafForcing(const Module &engine) {
     site.state = "a pattern was not found";
     return;
   }
-  const uintptr_t walk = relTarget(engine, at + 6);
+  const uintptr_t walk = relTarget(engine, at + kWalkCallOperand);
   const uintptr_t visframe = read<uint32_t>(engine.at<uint8_t>(0), g_visframe.pattern.rva + 2);
   const uintptr_t origin = read<uint32_t>(engine.at<uint8_t>(0), g_origin.pattern.rva + kOriginOperands[0]);
   if (!bytesAt(engine, at - kWorldBrushLoadAt, kWorldBrushLoad) || !bytesAt(engine, at, kPreWorldNode) ||
@@ -411,7 +479,12 @@ void installLeafForcing(const Module &engine) {
     site.state = "the code around it is not as expected";
     return;
   }
-  g_worldBrush = reinterpret_cast<uint8_t *const *>(uintptr_t(read<uint32_t>(engine.at<uint8_t>(0), at - 4)));
+  openremix_x86_worldBrushAddress = read<uint32_t>(engine.at<uint8_t>(0), at + kWorldBrushOperand);
+  if (!engine.holds(reinterpret_cast<void *>(openremix_x86_worldBrushAddress))) {
+    site.state = "the world brush's address is not in the engine";
+    return;
+  }
+  g_worldBrush = reinterpret_cast<uint8_t *const *>(openremix_x86_worldBrushAddress);
   g_visframecount = reinterpret_cast<const int *>(visframe);
   g_viewOrigin = reinterpret_cast<const float *>(origin);
   g_visframe.state = g_origin.state = "ok";
@@ -433,7 +506,7 @@ void installCull(const Module &engine, const Module &client) {
   g_distance = envFloat("NOCULL_DISTANCE", 600.0f);
   for (Site *site : kSites) {
     if (site->pattern.bytes)
-      site->pattern.find(site == &g_entities || site == &g_water ? client : engine);
+      site->pattern.find(site == &g_entities || site == &g_water || site == &g_entitiesAreas ? client : engine);
     else if (site != &g_cullReturn)
       site->state = "not in this engine";
   }
@@ -456,11 +529,13 @@ void installCull(const Module &engine, const Module &client) {
   replace(engine, g_dispInfo, 0, "75", nop2, 2);
   // call engine->CullBox; test al,al; je visible -> jmp
   replace(client, g_entities, g_entities.offset, "74", &jmp, 1);
+  if (g_entitiesAreas.pattern.bytes)
+    replace(client, g_entitiesAreas, g_entitiesAreas.offset, "74", &jmp, 1);
   // call DoesViewPlaneIntersectWater; test al,al; je .. -> nops (both sides drawn)
   replace(client, g_water, 0, "74", nop2, 2);
   unsigned ok = 0, total = 0;
   for (Site *site : {&g_cullNode01, &g_preWorldNode, &g_backface01, &g_backface02, &g_drawLeaf, &g_brushModel,
-                     &g_dispInfo, &g_entities, &g_water}) {
+                     &g_dispInfo, &g_entities, &g_water, &g_entitiesAreas}) {
     if (!site->pattern.bytes)
       continue; // not in this engine (Portal 2's CDispInfo::Render)
     ++total;

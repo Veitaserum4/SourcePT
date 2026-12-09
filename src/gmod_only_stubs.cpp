@@ -47,7 +47,7 @@ void dumpStatistics(FILE *) {}
 
 // Portal 2, Entropy : Zero 2, and Fistful of Frags build engine_lights themselves.
 #if !defined(PROXY_GAME_PORTAL2) && !defined(PROXY_GAME_SDK2013SP_X32) && !defined(PROXY_GAME_SDK2013MP_X32) && \
-    !defined(PROXY_GAME_FOF)
+    !defined(PROXY_GAME_FOF) && !defined(PROXY_GAME_SFM)
 namespace proxy::engine_lights {
 bool install() { return false; }
 void sample() {}

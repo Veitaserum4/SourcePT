@@ -128,6 +128,11 @@ void publishBakeScene(const std::vector<remixapi_LightHandle> &lights,
 // blended: the draw is (in the view of a path-traced skybox such a draw is
 // the BSP world's only when the model has no part left to the engine).
 bool isStaticProp(const float *modelRows, const float eye[3], bool blended = false);
+// For the statistics, of a draw isStaticProp did not take: 0 no static prop
+// placed within a unit of its origin, 1 one with its placement, 2 the same but
+// taken for a prop of the 3D skybox, 3 one there with another rotation or
+// scale.
+int staticPropNear(const float *modelRows);
 
 // Whether a triangle (model-space corners) lies on corners of the func_lod
 // brushes the BSP world bakes: the engine's draw of one, which goes.

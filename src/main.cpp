@@ -27,6 +27,8 @@
 #include "slots_shaderapi_sdk2013mp.h"
 #elif defined(PROXY_GAME_PORTAL2)
 #include "slots_shaderapi_portal2.h"
+#elif defined(PROXY_GAME_SFM)
+#include "slots_shaderapi_sfm.h"
 #endif
 #include "vb_origins.h"
 #include "vtable_proxy.h"
@@ -101,12 +103,13 @@ uint32_t countSlots(const void *const *vtbl) {
 
 // Appends a switch to tier0's command line before the original is loaded,
 // for the engine to find when it looks it up (ICommandLine::FindParm).
-// ICommandLine slots, the same in GMod x64, L4D2, Half-Life 2 RTX and Portal 2
-// x86 (L4D2's and Portal 2's engines call FindParm at vtable +0x28, Half-Life
+// ICommandLine slots, the same in GMod x64, L4D2, Half-Life 2 RTX, Portal 2
+// and Source Filmmaker x86 (L4D2's and Portal 2's engines call FindParm at vtable +0x28, Half-Life
 // 2 RTX's shader API too, and its tier0's CheckParm, slot 3): AppendParm 5
 // (after CreateCmdLine x2, GetCmdLine, CheckParm, RemoveParm), FindParm 10.
-// The accessor's export is game::kCommandLineExport.
-void appendSwitch(const char *name) {
+// The accessor's export is game::kCommandLineExport. (Source Filmmaker forces
+// no switch.)
+[[maybe_unused]] void appendSwitch(const char *name) {
   HMODULE tier0 = GetModuleHandleW(L"tier0.dll");
   auto get = tier0 ? reinterpret_cast<void *(*)()>(GetProcAddress(tier0, proxy::game::kCommandLineExport)) : nullptr;
   void *commandLine = get ? get() : nullptr;
@@ -153,6 +156,8 @@ void forceSwitches() {
   // stays off VAC-secured servers.
   appendSwitch("");
 #endif
+  // Source Filmmaker: neither. Its shader API imports d3d9!Direct3DCreate9
+  // and knows no Direct3DCreate9Ex, and the tool joins no VAC-secured server.
 }
 
 bool loadOriginal() {

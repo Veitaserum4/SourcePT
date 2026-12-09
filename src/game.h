@@ -14,14 +14,15 @@
 // its mods, Entropy : Zero 2), PROXY_GAME_SDK2013MP_X32, Source SDK 2013
 // Multiplayer x86 (bin: Source SDK Base 2013 Multiplayer's 32-bit binaries
 // and its mods), PROXY_GAME_PORTAL2, Portal 2 (x86, Valve's
-// portal2 engine branch, L4D2's close relative), or PROXY_GAME_FOF, Fistful of
-// Frags (x86). What differs between them is named here; the rest of the proxy
-// reads these instead of literals.
+// portal2 engine branch, L4D2's close relative), PROXY_GAME_FOF, Fistful of
+// Frags (x86), or PROXY_GAME_SFM, Source Filmmaker (x86, sfm.exe: a 2014 build
+// of the same engine branch as Portal 2). What differs between them is named
+// here; the rest of the proxy reads these instead of literals.
 #if defined(PROXY_GAME_GMOD) + defined(PROXY_GAME_SDK2013MP_X64) + defined(PROXY_GAME_L4D2) + defined(PROXY_GAME_HL2RTX) + \
         defined(PROXY_GAME_SDK2013SP_X32) + defined(PROXY_GAME_SDK2013MP_X32) + defined(PROXY_GAME_PORTAL2) +      \
-        defined(PROXY_GAME_FOF) !=                        \
+        defined(PROXY_GAME_FOF) + defined(PROXY_GAME_SFM) !=                                                        \
     1
-#error "define one of PROXY_GAME_GMOD, PROXY_GAME_SDK2013MP_X64, PROXY_GAME_L4D2, PROXY_GAME_HL2RTX, PROXY_GAME_SDK2013SP_X32, PROXY_GAME_SDK2013MP_X32, PROXY_GAME_PORTAL2, PROXY_GAME_FOF (meson option game)"
+#error "define one of PROXY_GAME_GMOD, PROXY_GAME_SDK2013MP_X64, PROXY_GAME_L4D2, PROXY_GAME_HL2RTX, PROXY_GAME_SDK2013SP_X32, PROXY_GAME_SDK2013MP_X32, PROXY_GAME_PORTAL2, PROXY_GAME_FOF, PROXY_GAME_SFM (meson option game)"
 #endif
 #if defined(PROXY_GAME_GMOD) && !defined(_WIN64)
 #error "the Garry's Mod proxy is a 64-bit DLL"
@@ -47,6 +48,9 @@
 #if defined(PROXY_GAME_FOF) && defined(_WIN64)
 #error "the Fistful of Frags proxy is a 32-bit DLL"
 #endif
+#if defined(PROXY_GAME_SFM) && defined(_WIN64)
+#error "the Source Filmmaker proxy is a 32-bit DLL"
+#endif
 
 // The Source SDK 2013 targets, whose content is the mod's the engine was
 // started with (source_fs.cpp reads its gameinfo.txt).
@@ -55,9 +59,16 @@
 #endif
 
 // The x86 engine side (x86_engine.h): Left 4 Dead 2's engine hooks, which
-// Portal 2 shares with its own patterns.
-#if defined(PROXY_GAME_L4D2) || defined(PROXY_GAME_PORTAL2)
+// Portal 2 and Source Filmmaker share with their own patterns.
+#if defined(PROXY_GAME_L4D2) || defined(PROXY_GAME_PORTAL2) || defined(PROXY_GAME_SFM)
 #define PROXY_X86_ENGINE 1
+#endif
+
+// Portal 2's engine branch (Portal 2, Source Filmmaker): IAppSystem has eight
+// slots, tier0 exports "CommandLine", and the cursor goes through the input
+// stack (bridge_ui.cpp).
+#if defined(PROXY_GAME_PORTAL2) || defined(PROXY_GAME_SFM)
+#define PROXY_INPUT_STACK 1
 #endif
 
 // The engine's C++ methods (MSVC ABI), as the proxy hooks and calls them: a
@@ -76,6 +87,8 @@ namespace proxy::game {
 #ifdef PROXY_GAME_GMOD
 
 constexpr bool kGMod = true;
+// The engine blends static props whose materials alpha test (remix_output).
+constexpr bool kBlendedStaticProps = false;
 
 // Interface versions the proxy wraps (CreateInterface names).
 constexpr char kShaderApiInterface[] = "ShaderApi030";
@@ -140,6 +153,8 @@ constexpr char kRuntimeName[] = "remix.dll";
 #elif defined(PROXY_GAME_SDK2013MP_X64)
 
 constexpr bool kGMod = false;
+// The engine blends static props whose materials alpha test (remix_output).
+constexpr bool kBlendedStaticProps = false;
 
 // Source SDK 2013 Multiplayer x64, the 64-bit build of 2024 on (bin/x64):
 // Team Fortress 2 (tf_win64.exe; Steam app 440), where the slots and code
@@ -206,6 +221,8 @@ constexpr char kRuntimeName[] = "remix.dll";
 #elif defined(PROXY_GAME_L4D2)
 
 constexpr bool kGMod = false;
+// The engine blends static props whose materials alpha test (remix_output).
+constexpr bool kBlendedStaticProps = false;
 
 constexpr char kShaderApiInterface[] = "ShaderApi029";
 constexpr char kHardwareConfigInterface[] = "MaterialSystemHardwareConfig013";
@@ -251,6 +268,8 @@ constexpr char kRuntimeName[] = "remix_bridge.dll";
 #elif defined(PROXY_GAME_PORTAL2)
 
 constexpr bool kGMod = false;
+// The engine blends static props whose materials alpha test (remix_output).
+constexpr bool kBlendedStaticProps = false;
 
 // Portal 2 (Steam app 620, shaderapidx9.dll of Jun 2026): L4D2's engine
 // branch, its interface versions.
@@ -314,6 +333,8 @@ constexpr char kRuntimeName[] = "remix_bridge.dll";
 #elif defined(PROXY_GAME_HL2RTX)
 
 constexpr bool kGMod = false;
+// The engine blends static props whose materials alpha test (remix_output).
+constexpr bool kBlendedStaticProps = false;
 
 // Half-Life 2 RTX (Steam app 2477290): Valve's Portal engine as NVIDIA built
 // it for Portal RTX (materialsystem, shaderapidx9 from "portal-trex"), the
@@ -372,6 +393,8 @@ constexpr char kRuntimeName[] = "remix_bridge.dll";
 #elif defined(PROXY_GAME_SDK2013SP_X32)
 
 constexpr bool kGMod = false;
+// The engine blends static props whose materials alpha test (remix_output).
+constexpr bool kBlendedStaticProps = false;
 
 // Source SDK 2013 Singleplayer x86 (bin): Entropy : Zero 2 (Steam app
 // 1583720; with Mapbase's client, server and game shaders, game_shader_dx9),
@@ -415,6 +438,8 @@ constexpr char kRuntimeName[] = "remix_bridge.dll";
 #elif defined(PROXY_GAME_SDK2013MP_X32)
 
 constexpr bool kGMod = false;
+// The engine blends static props whose materials alpha test (remix_output).
+constexpr bool kBlendedStaticProps = false;
 
 // Source SDK 2013 Multiplayer x86 (bin, hl2.exe): Source SDK Base 2013
 // Multiplayer's 32-bit binaries (Steam app 243750; shaderapidx9.dll,
@@ -467,6 +492,8 @@ constexpr char kRuntimeName[] = "remix_bridge.dll";
 #elif defined(PROXY_GAME_FOF)
 
 constexpr bool kGMod = false;
+// The engine blends static props whose materials alpha test (remix_output).
+constexpr bool kBlendedStaticProps = false;
 
 // Fistful of Frags (Steam app 265630): Source SDK 2013 Multiplayer (x86) with
 // stock stdshader_dx9 shaders.
@@ -499,22 +526,83 @@ constexpr char kRuntimeLabel[] = "remix_bridge.dll";
 constexpr wchar_t kRuntimeModule[] = L"remix_bridge.dll";
 constexpr char kRuntimeName[] = "remix_bridge.dll";
 
+#elif defined(PROXY_GAME_SFM)
+
+constexpr bool kGMod = false;
+// The engine blends static props whose materials alpha test (remix_output).
+constexpr bool kBlendedStaticProps = true;
+
+// Source Filmmaker (Steam app 1840; sfm.exe, game/bin: shaderapidx9.dll,
+// materialsystem.dll, vguimatsurface.dll, inputsystem.dll and tier0.dll of Nov
+// 2014). Portal 2's engine branch as it was then, under SDK 2013's interface
+// name: ShaderApi030 with L4D2's slot order (278 slots; Portal 2 has 280),
+// MaterialSystemHardwareConfig013, VGUI_Surface031, the input stack. Its
+// shader API imports d3d9!Direct3DCreate9 (no Direct3DCreate9Ex in it).
+constexpr char kShaderApiInterface[] = "ShaderApi030";
+constexpr char kHardwareConfigInterface[] = "MaterialSystemHardwareConfig013";
+// The tracker is wrapped but not hooked (as in L4D2).
+constexpr bool kHookVBAllocTracker = false;
+// Shader-based: vs20/vs30 shaders only (gameinfo.txt: SupportsDX8 0).
+constexpr bool kFixedFunction = false;
+
+// IShaderAPIDX8 (ShaderApi030; CShaderAPIDx8's subobject at +0x2d0, vtable RVA
+// 0xfcedc): see slots_shaderapi_sfm.h. Portal 2's order, without some of its
+// slots and with others of its own (SDK 2013's FlushBufferedPrimitives among
+// them, 84): each slot below read in its code.
+// void SetLights(int nCount, const LightDesc_t *pDesc): an array (count
+// clamped to 4, copies count * 0x58 bytes; Portal 2's 92).
+constexpr unsigned kSlotSetLight = 96;
+constexpr bool kSetLightsArray = true;
+// void Bind(IMaterial *) (engine_materials, which checks its code).
+constexpr unsigned kSlotBind = 83;
+// void SetPIXMarker(unsigned long color, const char *name): an empty stub
+// (ret 8, folded with BeginPIXEvent, 185); IMatRenderContext slot 138 jumps to
+// [g_pShaderAPI vtable+0x2ec].
+constexpr unsigned kSlotSetPIXMarker = 187;
+// void GetMatrix(MaterialMatrixMode_t, float *dst) (copies its stack's top
+// matrix); int GetCurrentNumBones() const (what SetNumBoneWeights, 95, stores).
+constexpr unsigned kSlotGetMatrix = 46;
+constexpr unsigned kSlotGetCurrentNumBones = 9;
+// GetSceneFogMode 2 (returns the mode), GetSceneFogColor 3 (copies 3 bytes),
+// GetFogDistances 184 (start, end, fog z).
+constexpr unsigned kSlotGetSceneFogMode = 2, kSlotGetSceneFogColor = 3, kSlotGetFogDistances = 184;
+constexpr bool kSceneFogSlots = true;
+
+// The fallback only: the vertex shaders' constant tables name cFlexScale, at
+// c225 (vertexlit_and_unlit_generic_vs30: c8 cViewProj, c21..c26 the ambient
+// cube, c27..c46 cLightInfo, c58..c216 cModel, 53 bones).
+constexpr unsigned kRegFlexScale = 225;
+constexpr char kShaderPrefix[] = "";
+
+// The cursor (bridge_ui): as in Portal 2. ISurface has no
+// SetCursorAlwaysVisible here either (VGUI_Surface031 slots 51 and 52 are
+// empty, ret 4), and inputsystem.dll's CInputStackSystem is Portal 2's (the
+// same three slots, the same code).
+constexpr char kInputStackInterface[] = "InputStackSystemVersion001";
+constexpr unsigned kSlotPushInputContext = 8, kSlotEnableInputContext = 10, kSlotIsTopmostEnabledContext = 15;
+
+// The runtime: the bridge, as in L4D2.
+constexpr wchar_t kRuntimePath[] = L"\\remix_bridge.dll";
+constexpr char kRuntimeLabel[] = "remix_bridge.dll";
+constexpr wchar_t kRuntimeModule[] = L"remix_bridge.dll";
+constexpr char kRuntimeName[] = "remix_bridge.dll";
+
 #endif
 
 // IShaderDeviceMgr::SetMode and IShaderUtil::RestoreShaderObjects (main.cpp):
 // 12 after IAppSystem's Connect .. Shutdown and the seven slots before them;
 // Portal 2's IAppSystem has three more (GetDependencies, GetTier and Reconnect
-// at 5..7): 15 there (each checked in its code).
-#ifdef PROXY_GAME_PORTAL2
+// at 5..7): 15 there, and in Source Filmmaker (each checked in its code).
+#ifdef PROXY_INPUT_STACK
 constexpr unsigned kSlotDeviceMgrSetMode = 15, kSlotRestoreShaderObjects = 15;
 #else
 constexpr unsigned kSlotDeviceMgrSetMode = 12, kSlotRestoreShaderObjects = 12;
 #endif
 
 // tier0.dll's ICommandLine accessor (main.cpp appendSwitch): exported as
-// "CommandLine_Tier0", in Portal 2 as "CommandLine" (the same CCommandLine
-// slots there).
-#ifdef PROXY_GAME_PORTAL2
+// "CommandLine_Tier0", in Portal 2 and Source Filmmaker as "CommandLine" (the
+// same CCommandLine slots there).
+#ifdef PROXY_INPUT_STACK
 constexpr char kCommandLineExport[] = "CommandLine";
 #else
 constexpr char kCommandLineExport[] = "CommandLine_Tier0";
@@ -529,11 +617,12 @@ constexpr char kCommandLineExport[] = "CommandLine_Tier0";
 // fof_engine.cpp) reads the projected textures and leaves the engine's passes
 // alone, which without this lit every decal in the beam at full brightness.
 // Portal 2: never, r_flashlightrender is forced 0 (x86_engine.cpp), so none of
-// its additive draws is taken for one. L4D2, Half-Life 2 RTX and Source SDK
+// its additive draws is taken for one. L4D2, Half-Life 2 RTX, Source SDK
 // 2013 Multiplayer x64 have no projected textures (engine_lights::current()
-// is null).
+// is null). Source Filmmaker: its lights are projected textures, read by
+// engine_lights (no cvar is forced there: the engine draws its passes).
 #if defined(PROXY_GAME_GMOD) || defined(PROXY_GAME_SDK2013SP_X32) || defined(PROXY_GAME_SDK2013MP_X32) || \
-    defined(PROXY_GAME_FOF)
+    defined(PROXY_GAME_FOF) || defined(PROXY_GAME_SFM)
 constexpr bool kEngineFlashlightPasses = true;
 #else
 constexpr bool kEngineFlashlightPasses = false;

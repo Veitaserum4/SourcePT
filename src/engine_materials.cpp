@@ -139,6 +139,21 @@
 //     the symbol at +0x1e still); the getters ask CMaterialSystem slot 162
 //     (call [eax+0x288]) for the thread's call queue.
 //   MaterialVarFlags_t: L4D2's ($model at bit 11; bit 9 $pseudotranslucent).
+//
+// Source Filmmaker (x86, materialsystem.dll and shaderapidx9_orig.dll of Nov
+// 2014): L4D2's code and fields, found and checked as there, with these
+// changes:
+//   CShaderAPIDx8 (IShaderAPIDX8, ShaderApi030; vtable at +0x2d0): 83
+//     Bind(IMaterial *), L4D2's code with a flush as SDK 2013's: it compares
+//     the pages of two sub-rectangles, then calls FlushBufferedPrimitives
+//     (slot 84: call [eax+0x150]) before it stores m_pMaterial
+//     ([this+0x2c20]).
+//   CMaterial: two slots more (at 43 and 46), so GetShaderName is 50; L4D2's
+//     code and fields (GetName 0, ShaderParamCount 40, GetShaderParams 41).
+//   CMaterialVar, CMaterialSubRect: L4D2's slots, fields and code; the getters
+//     ask CMaterialSystem slot 144 (call [eax+0x240]) for the thread's call
+//     queue.
+//   MaterialVarFlags_t: L4D2's ($model at bit 11, checked in its table).
 namespace proxy::engine_materials {
 namespace {
 
@@ -157,9 +172,13 @@ constexpr size_t kMaterialCount = 0x32, kMaterialParams = 0x38, kMaterialName = 
 // CMaterialVar: type nibble, ITexture * of a texture var.
 constexpr size_t kVarType = 0x24, kVarTexture = 0x39;
 #else
-// L4D2, Half-Life 2 RTX, TF2, Portal 2: as the code checked at install reads
-// them (see above).
+// L4D2, Half-Life 2 RTX, TF2, Portal 2, Source Filmmaker: as the code checked
+// at install reads them (see above).
+#ifdef PROXY_GAME_SFM
+constexpr unsigned kSlotGetName = 0, kSlotParamCount = 40, kSlotParams = 41, kSlotShaderName = 50;
+#else
 constexpr unsigned kSlotGetName = 0, kSlotParamCount = 40, kSlotParams = 41, kSlotShaderName = 49;
+#endif
 #ifdef PROXY_GAME_PORTAL2
 constexpr unsigned kVarGetName = 2, kVarGetString = 7, kVarIsDefined = 18, kVarGetInt = 27, kVarGetFloat = 28,
                    kVarGetVec = 30;
@@ -174,7 +193,7 @@ constexpr size_t kSubRectPageOffset = 0x8, kSubRectNameOffset = 0x14;
 constexpr size_t kMaterialCount = 0x2a, kMaterialParams = 0x50, kMaterialName = 0x20, kMaterialShader = 0x18;
 constexpr size_t kVarType = 0x24, kVarTexture = 0x30;
 #else
-#if defined(PROXY_GAME_L4D2) || defined(PROXY_GAME_PORTAL2)
+#if defined(PROXY_GAME_L4D2) || defined(PROXY_GAME_PORTAL2) || defined(PROXY_GAME_SFM)
 constexpr size_t kSubRectPageOffset = 0x4, kSubRectNameOffset = 0x10;
 #else
 constexpr size_t kSubRectPageOffset = 0x4, kSubRectNameOffset = 0xc;
@@ -933,6 +952,51 @@ constexpr Code kCode = {
     "8B 43 04 5F 5E 5B 8B E5 5D C3",
     "8B 4B 24 83 F9 FF 75 0C 5F 5E B8 ? ? ? ? 5B 8B E5 5D C3 8B 01 FF 10",
     "83 C1 0C E9",
+    "8B 41 04 C3",
+};
+#elif defined(PROXY_GAME_SFM)
+// Source Filmmaker: L4D2's code; the getters ask slot 144 (call [eax+0x240]).
+#define VAR_GETTER(tail)                                                                                                "56 8B F1 8B 0D ? ? ? ? 8B 01 8B 90 40 02 00 00 FF D2 85 C0 74 2E F6 46 1C 80 75 28 8A 46 1D 3C FF 74 21 8B 0D ? ? "   "? ? 0F B6 C0 8D 34 80 8B 01 8B 90 40 02 00 00 8D 34 F5 ? ? ? ? FF D2 85 C0 75 D2 " tail
+constexpr Code kCode = {
+    // push esi; mov esi,[ebp+8]; push edi; mov edi,ecx; mov ecx,[edi+0x2c20]
+    // (m_pMaterial); ... InMaterialPage (slot 7) on both; ...; GetMaterialPage
+    // (slot 10) on both; ...; setne al; pop ebx; test al,al; je (the same
+    // page: nothing to do)
+    "55 8B EC 56 8B 75 08 57 8B F9 8B 8F 20 2C 00 00 85 C9 74 ? 85 F6 74 ? 8B 01 8B 50 1C FF D2 84 C0 74 ? 8B 06 "
+    "8B 50 1C 8B CE FF D2 84 C0 74 ? 8B 8F 20 2C 00 00 8B 01 8B 50 28 53 FF D2 8B D8 8B 06 8B 50 28 8B CE FF D2 "
+    "3B D8 0F 95 C0 5B 84 C0 74",
+    // mov eax,[edi]; mov edx,[eax+0x150] (FlushBufferedPrimitives, slot 84);
+    // mov ecx,edi; call edx; mov [edi+0x2c20],esi; pop edi; pop esi; pop ebp;
+    // ret 4
+    "8B 07 8B 90 50 01 00 00 8B CF FF D2 89 B7 20 2C 00 00 5F 5E 5D C2 04 00", 0x53,
+    // add ecx,0x18 (the name symbol); jmp CUtlSymbol::String
+    "83 C1 18 E9",
+    "0F B6 41 22 C3",
+    "8B 41 24 C3",
+    // cmp [ecx+0x14],0; je; mov ecx,[ecx+0x14]; mov eax,[ecx]; mov edx,[eax]; jmp edx (IShader::GetName)
+    "83 79 14 00 74 09 8B 49 14 8B 01 8B 10 FF E2",
+    // push esi; movzx esi, word [ecx+0x1e] (the name symbol); 0xffff: none
+    "56 0F B7 71 1E B8 FF FF 00 00 66 3B F0",
+    // mov al,[ecx+0x1c]; and al,0xf; xor ecx,ecx; cmp al,6; setne al; ret
+    "8A 41 1C 24 0F 33 C9 3C 06 0F 95 C0 C3",
+    // ...; mov eax,[esi+8]; pop esi; ret
+    VAR_GETTER("8B 46 08 5E C3"),
+    // ...; fld dword [esi+0xc]; pop esi; ret
+    VAR_GETTER("D9 46 0C 5E C3"),
+    // ...; lea eax,[esi+0xc]; pop esi; ret
+    VAR_GETTER("8D 46 0C 5E C3"),
+    // The twin as above (in ebx); movzx eax, byte [ebx+0x1c]; and eax,0xf;
+    // cmp eax,8; ja; jmp [eax*4+table] (by type)
+    "55 8B EC 83 EC 08 53 8B D9 8B 0D ? ? ? ? 8B 01 8B 90 40 02 00 00 56 57 FF D2 85 C0 74 2F 90 F6 43 1C 80 75 28 8A "
+    "43 1D 3C FF 74 21 8B 0D ? ? ? ? 0F B6 C0 8D 1C 80 8B 01 8B 90 40 02 00 00 8D 1C DD ? ? ? ? FF D2 85 C0 75 D2 0F "
+    "B6 43 1C 83 E0 0F 83 F8 08 0F 87 ? ? ? ? FF 24 85",
+    // mov eax,[ebx+4]; ...; ret
+    "8B 43 04 5F 5E 5B 8B E5 5D C3",
+    // cmp [ebx+0x24],-1; jne; ... mov eax,"env_cubemap"; ...; mov ecx,[ebx+0x24]; mov edx,[ecx]; mov eax,[edx]; call eax
+    "83 7B 24 FF 75 0C 5F 5E B8 ? ? ? ? 5B 8B E5 5D C3 8B 4B 24 8B 11 8B 02 FF D0",
+    // add ecx,0x10 (its name symbol); jmp CUtlSymbol::String
+    "83 C1 10 E9",
+    // mov eax,[ecx+4] (the page)
     "8B 41 04 C3",
 };
 #endif

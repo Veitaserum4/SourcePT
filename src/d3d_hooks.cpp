@@ -794,6 +794,21 @@ int32_t g_psConstantsI[16 * 4] = {}, g_vsConstantsI[16 * 4] = {};
 uint32_t g_psBools = 0, g_vsBools = 0;
 IDirect3DSurface9 *g_backBuffer = nullptr;
 IDirect3DSurface9 *g_renderTarget0 = nullptr;
+#ifdef PROXY_GAME_SFM
+ULONGLONG g_sfmHostPresent = 0; // the last Present the runtime had a frame for
+uint32_t g_sfmSceneDraws = 0; // scene draws (into a scene target) since the last Present
+// Render target 0 when it is neither the back buffer nor a tracked texture
+// (a CreateRenderTarget surface: multisampled scene targets).
+D3DSURFACE_DESC g_sfmSurface = {};
+bool g_sfmSurfaceBound = false;
+// Perspective draws by target, for the diagnostics log.
+struct SfmTargetUse {
+  uint32_t width, height, format, samples;
+  bool texture, taken;
+  uint32_t draws;
+};
+std::unordered_map<const void *, SfmTargetUse> g_sfmTargets;
+#endif
 IDirect3DBaseTexture9 *g_texture0 = nullptr;
 IDirect3DBaseTexture9 *g_texture1 = nullptr;
 IDirect3DBaseTexture9 *g_textures[16] = {}; // every pixel sampler's texture
@@ -1194,6 +1209,60 @@ void refreshBackBuffer(IDirect3DDevice9 *dev) {
 HRESULT STDMETHODCALLTYPE present(IDirect3DDevice9 *dev, const RECT *src, const RECT *dst, HWND wnd,
                                   const RGNDATA *dirty) {
   ++g_stats.frames;
+#ifdef PROXY_GAME_SFM
+  // Source Filmmaker presents the back buffer into its Qt widgets (the
+  // viewports), not into the device's window: which ones, and what part of
+  // the back buffer, is reported once per distinct destination.
+  {
+    struct Seen {
+      HWND window;
+      RECT source, destination;
+    };
+    static Seen seen[32];
+    static uint32_t presents[32], withScene[32], total = 0;
+    static unsigned count = 0;
+    const RECT none = {-1, -1, -1, -1};
+    const Seen now = {wnd, src ? *src : none, dst ? *dst : none};
+    bool known = false;
+    for (unsigned i = 0; i < count; ++i)
+      if (std::memcmp(&seen[i], &now, sizeof(now)) == 0) {
+        known = true;
+        ++presents[i];
+        withScene[i] += g_sfmSceneDraws != 0;
+      }
+    if (++total % 1000 == 0) {
+      for (const auto &[key, use] : g_sfmTargets)
+        diag::stage("perspective draws into %s %p %ux%u format %u samples %u: %u in the last 1000 presents%s",
+                    use.texture ? "texture" : "surface", key, use.width, use.height, use.format, use.samples, use.draws,
+                    use.taken ? " (the scene)" : " (left out)");
+      g_sfmTargets.clear();
+    }
+    if (total % 1000 == 0)
+      for (unsigned i = 0; i < count; ++i) {
+        diag::stage("D3D Present destination #%u (window %p): %u presents, %u after scene draws", i + 1,
+                    static_cast<void *>(seen[i].window), presents[i], withScene[i]);
+        presents[i] = withScene[i] = 0;
+      }
+    if (!known && count < 32) {
+      presents[count] = 1;
+      withScene[count] = g_sfmSceneDraws != 0;
+      seen[count++] = now;
+      char name[64] = "", title[64] = "";
+      RECT client = {};
+      if (wnd) {
+        GetClassNameA(wnd, name, sizeof(name));
+        GetWindowTextA(wnd, title, sizeof(title));
+        GetClientRect(wnd, &client);
+      }
+      diag::stage("D3D Present #%u (frame %llu): window %p class '%s' title '%s' client %ldx%ld visible %d | source %ld,%ld..%ld,%ld "
+                  "| destination %ld,%ld..%ld,%ld | render target 0 is %s",
+                  count, static_cast<unsigned long long>(g_stats.frames.load()), static_cast<void *>(wnd), name, title,
+                  client.right, client.bottom, wnd ? int(IsWindowVisible(wnd)) : -1, now.source.left, now.source.top,
+                  now.source.right, now.source.bottom, now.destination.left, now.destination.top, now.destination.right,
+                  now.destination.bottom, g_renderTarget0 == g_backBuffer ? "the back buffer" : "another surface");
+    }
+  }
+#endif
   targetread::present(dev); // copies issued in earlier frames; before the frame number changes
   ++g_d3dFrame;
   const uint64_t t0 = nowUs();
@@ -1205,9 +1274,64 @@ HRESULT STDMETHODCALLTYPE present(IDirect3DDevice9 *dev, const RECT *src, const 
     char v[8] = {};
     return GetEnvironmentVariableA("OPENREMIX_PROXY_D3D_PRESENT", v, sizeof(v)) && v[0] == '1';
   }();
+#ifdef PROXY_GAME_SFM
+  // The runtime shows one window at a time (remix::sfmShowIn: the engine's
+  // while the F11 game view is up, a viewport widget otherwise). A Present into
+  // another one gets no runtime frame:
+  // what was drawn for it is dropped and Direct3D presents it.
+  bool sfmOther = false;
+  if (remix::enabled()) {
+    static HWND device = nullptr;
+    if (!device) {
+      D3DDEVICE_CREATION_PARAMETERS made = {};
+      if (SUCCEEDED(dev->GetCreationParameters(&made)))
+        device = made.hFocusWindow;
+    }
+    sfmOther = !remix::sfmShowIn(wnd ? wnd : device, device);
+  }
+  const HRESULT hr = presentD3D || sfmOther || !remix::enabled() ? g_present(dev, src, dst, wnd, dirty) : D3D_OK;
+#else
   const HRESULT hr = presentD3D || !remix::enabled() ? g_present(dev, src, dst, wnd, dirty) : D3D_OK;
+#endif
   g_stats.usPresent += nowUs() - t0;
   skycap::finish(dev);
+#ifdef PROXY_GAME_SFM
+  // Source Filmmaker presents more often than it draws its scene (about one
+  // Present in three follows scene draws): a runtime frame for each of the
+  // others showed an empty scene most of the time. Those shortly after a
+  // scene are not given a frame; what they drew joins the next one.
+  // Off unless OPENREMIX_PROXY_SFM_SKIP_PRESENTS=1: every Present has its frame,
+  // with the last scene held.
+  {
+    static const bool every = [] {
+      char v[8] = {};
+      return GetEnvironmentVariableA("OPENREMIX_PROXY_SFM_SKIP_PRESENTS", v, sizeof(v)) && v[0] == '1';
+    }();
+    static uint32_t sinceScene = 1000;
+    const bool scene = g_sfmSceneDraws != 0;
+    g_sfmSceneDraws = 0;
+    sinceScene = scene ? 0 : sinceScene + 1;
+    if (every && !scene && sinceScene <= 8) // off: the last scene is held instead (remix_output's sfm_hold)
+      return hr;
+    if (!sfmOther)
+      g_sfmHostPresent = GetTickCount64();
+    if (sfmOther) {
+      // The engine's own window is presented into all the time, shown or not:
+      // while a viewport has the picture, at most 30 of those a second
+      // present the held frame again.
+      static ULONGLONG last = 0;
+      const ULONGLONG now = GetTickCount64();
+      // Not while the viewport itself is being presented into (playback).
+      if (!wnd && now - last >= 33 && now - g_sfmHostPresent >= 150) {
+        last = now;
+        remix::onTick();
+      } else {
+        remix::discardFrame();
+      }
+      return hr;
+    }
+  }
+#endif
   engine::install();
   remix::onPresent();
   return hr;
@@ -1389,6 +1513,10 @@ HRESULT STDMETHODCALLTYPE setRenderTarget(IDirect3DDevice9 *dev, DWORD index, ID
       if (g_targetTextures.count(container))
         g_renderTargetTexture = container;
     }
+#ifdef PROXY_GAME_SFM
+    g_sfmSurfaceBound = surface && surface != g_backBuffer && !g_renderTargetTexture &&
+                        SUCCEEDED(surface->GetDesc(&g_sfmSurface));
+#endif
   }
   return g_setRenderTarget(dev, index, surface);
 }
@@ -2022,6 +2150,40 @@ bool captureDraw(D3DPRIMITIVETYPE type, INT baseVertex, UINT minIndex, UINT numV
       d.targetHeight = it->second.height;
       d.targetFormat = it->second.format;
     }
+#ifdef PROXY_GAME_SFM
+  // Source Filmmaker never draws its scene into the back buffer: the views go
+  // into render targets at least the back buffer's size, floating-point
+  // textures (1408x792 A32B32G32R32F for a 1280x720 viewport) or plain
+  // (multisampled) surfaces, which it then tone-maps, composes and blits
+  // (sfm_blt). A perspective draw into such a target is the scene's, as a
+  // back-buffer draw is elsewhere; the 2D passes between the targets stay
+  // what they were. Square targets (shadow depth maps) are not the scene.
+  if (!d.mainTarget && remix::drawIsPerspective()) {
+    uint32_t tw = 0, th = 0, tf = 0, samples = 0;
+    if (d.target)
+      tw = d.targetWidth, th = d.targetHeight, tf = d.targetFormat;
+    else if (g_sfmSurfaceBound)
+      tw = g_sfmSurface.Width, th = g_sfmSurface.Height, tf = g_sfmSurface.Format, samples = g_sfmSurface.MultiSampleType;
+    uint32_t width = 0, height = 0;
+    const bool colour = tf == D3DFMT_A32B32G32R32F || tf == D3DFMT_A16B16G16R16F || tf == D3DFMT_A8R8G8B8 ||
+                        tf == D3DFMT_X8R8G8B8;
+    const bool scene = tw && colour && tw != th && backBufferSize(width, height) && tw >= width && th >= height;
+    const void *key = d.target ? d.target : static_cast<const void *>(g_renderTarget0);
+    if (g_sfmTargets.size() < 64 || g_sfmTargets.count(key)) {
+      auto &use = g_sfmTargets[key];
+      use.width = tw, use.height = th, use.format = tf, use.samples = samples;
+      use.texture = d.target != nullptr, use.taken = scene;
+      ++use.draws;
+    }
+    if (scene) {
+      d.mainTarget = true;
+      ++g_sfmSceneDraws;
+      d.target = nullptr;
+      d.targetWidth = d.targetHeight = 0;
+      d.targetFormat = {};
+    }
+  }
+#endif
   d.texture0Target = g_texture0 && g_targetTextures.count(g_texture0) != 0;
   d.textures = reinterpret_cast<const void *const *>(g_textures);
   d.textureTargets = g_textureTargets;
