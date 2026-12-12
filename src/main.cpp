@@ -356,6 +356,7 @@ void PROXY_THISCALL shaderApiReadPixels(proxy::Wrapper *self, ReadRect *src, Rea
                                         int format, int stride) {
   using Fn = void(PROXY_THISCALL *)(void *, ReadRect *, ReadRect *, unsigned char *, int, int);
   proxy::original<Fn>(self, proxy::game::kSlotReadPixels)(self->real, src, dst, data, format, stride);
+  proxy::d3d::noteReadPixels();
   uint32_t width = 0, height = 0;
   if (!data || !proxy::d3d::backBufferBound() || !proxy::d3d::backBufferSize(width, height))
     return;

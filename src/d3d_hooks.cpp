@@ -27,6 +27,8 @@
 #include <mutex>
 #include <unordered_map>
 #include <unordered_set>
+#include <deque>
+#include <cstdarg>
 #include <string>
 #include <vector>
 
@@ -70,6 +72,7 @@ enum : unsigned {
   kCreateIndexBuffer = 27,
   kUpdateSurface = 30,
   kUpdateTexture = 31,
+  kGetRenderTargetData = 32,
   kStretchRect = 34,
   kSetRenderTarget = 37,
   kSetViewport = 47,
@@ -577,6 +580,20 @@ bool draw(IDirect3DDevice9 *dev);
 void leave(IDirect3DDevice9 *dev, IDirect3DSurface9 *surface);
 void present(IDirect3DDevice9 *dev);
 } // namespace targetread
+namespace modelview {
+void present(IDirect3DDevice9 *dev);
+void release();
+void forget(const void *texture);
+bool copyOut(IDirect3DDevice9 *dev, const RECT *rect, IDirect3DSurface9 *dst, const RECT *dstRect,
+             D3DTEXTUREFILTERTYPE filter);
+void noteClear(DWORD flags, D3DCOLOR color);
+// OPENREMIX_PROXY_MODEL_VIEW_TRACE=1: the device's last operations (render
+// target changes, clears, copies, draws by kind), written to the diagnostics
+// log at each of the game's first readbacks.
+bool tracing();
+void trace(const char *fmt, ...);
+void traceDump(const char *why);
+} // namespace modelview
 
 ULONG STDMETHODCALLTYPE textureRelease(IUnknown *self) {
   const ULONG refs = g_textureClasses.original<ReleaseFn>(self, kTexRelease)(self);
@@ -590,6 +607,7 @@ ULONG STDMETHODCALLTYPE textureRelease(IUnknown *self) {
     g_nativeTargets.erase(self);
     g_sceneSampled.erase(self);
     g_painted.erase(self);
+    modelview::forget(self);
     if (g_renderTargetTexture == self)
       g_renderTargetTexture = nullptr;
   }
@@ -1072,6 +1090,8 @@ using SetSamplerStateFn = HRESULT(STDMETHODCALLTYPE *)(IDirect3DDevice9 *, DWORD
 using SetShaderConstantIFn = HRESULT(STDMETHODCALLTYPE *)(IDirect3DDevice9 *, UINT, const int *, UINT);
 using SetShaderConstantBFn = HRESULT(STDMETHODCALLTYPE *)(IDirect3DDevice9 *, UINT, const BOOL *, UINT);
 StretchRectFn g_stretchRect = nullptr;
+using GetRenderTargetDataFn = HRESULT(STDMETHODCALLTYPE *)(IDirect3DDevice9 *, IDirect3DSurface9 *, IDirect3DSurface9 *);
+GetRenderTargetDataFn g_getRenderTargetData = nullptr;
 SetViewportFn g_setViewport = nullptr;
 SetScissorRectFn g_setScissorRect = nullptr;
 SetSamplerStateFn g_setSamplerState = nullptr;
@@ -1233,6 +1253,8 @@ HRESULT STDMETHODCALLTYPE present(IDirect3DDevice9 *dev, const RECT *src, const 
 #endif
   g_stats.usPresent += nowUs() - t0;
   skycap::finish(dev);
+  if (remix::enabled())
+    modelview::present(dev);
 #ifdef PROXY_GAME_SFM
   // Source Filmmaker presents more often than it draws its scene (about one
   // Present in three follows scene draws): a runtime frame for each of the
@@ -1281,6 +1303,7 @@ HRESULT STDMETHODCALLTYPE reset(IDirect3DDevice9 *dev, D3DPRESENT_PARAMETERS *pp
   skycap::release(); // D3DPOOL_DEFAULT targets must go before Reset
   releaseOccluders(); // in the default pool on a 9Ex device; made again at the next query
   targetread::release();
+  modelview::release();
   remix::onCreateDevice(nullptr, pp);
   const HRESULT hr = g_reset(dev, pp);
   if (FAILED(hr))
@@ -1438,6 +1461,8 @@ HRESULT STDMETHODCALLTYPE updateTexture(IDirect3DDevice9 *dev, IDirect3DBaseText
 HRESULT STDMETHODCALLTYPE setRenderTarget(IDirect3DDevice9 *dev, DWORD index, IDirect3DSurface9 *surface) {
   ++g_stats.rtChanges;
   if (index == 0) {
+    if (modelview::tracing())
+      modelview::trace("SetRenderTarget %p%s", static_cast<void *>(surface), surface == g_backBuffer ? " (back buffer)" : "");
     if (g_renderTargetTexture && surface != g_renderTarget0)
       targetread::leave(dev, g_renderTarget0);
     g_renderTarget0 = surface;
@@ -1706,6 +1731,17 @@ HRESULT STDMETHODCALLTYPE stretchRect(IDirect3DDevice9 *dev, IDirect3DSurface9 *
     }
     hostpass::recordCopy(from, srcRect, to, dstRect, filter != D3DTEXF_POINT && filter != D3DTEXF_NONE);
   }
+  // The game copies part of the back buffer out (a spawn icon, drawn there
+  // and copied into a texture it then reads): with its model views in it.
+  if (src && src == g_backBuffer && dst != g_backBuffer && remix::enabled() &&
+      modelview::copyOut(dev, srcRect, dst, dstRect, filter))
+    return D3D_OK;
+  if (modelview::tracing())
+    modelview::trace("StretchRect %p%s [%ld %ld %ld %ld] -> %p%s [%ld %ld %ld %ld]", static_cast<void *>(src),
+                     src == g_backBuffer ? " (back buffer)" : "", srcRect ? srcRect->left : -1,
+                     srcRect ? srcRect->top : -1, srcRect ? srcRect->right : -1, srcRect ? srcRect->bottom : -1,
+                     static_cast<void *>(dst), dst == g_backBuffer ? " (back buffer)" : "", dstRect ? dstRect->left : -1,
+                     dstRect ? dstRect->top : -1, dstRect ? dstRect->right : -1, dstRect ? dstRect->bottom : -1);
   return g_stretchRect(dev, src, srcRect, dst, dstRect, filter);
 }
 
@@ -1978,6 +2014,12 @@ bool paintedDraw() {
 
 HRESULT STDMETHODCALLTYPE clear(IDirect3DDevice9 *dev, DWORD count, const D3DRECT *rects, DWORD flags, D3DCOLOR color,
                                 float z, DWORD stencil) {
+  if (modelview::tracing())
+    modelview::trace("Clear flags %lx colour %08lx rects %lu | target %p viewport %lu %lu %lu %lu", flags, color, count,
+                     static_cast<void *>(g_renderTarget0), g_viewport.X, g_viewport.Y, g_viewport.Width,
+                     g_viewport.Height);
+  if (g_renderTarget0 == g_backBuffer && remix::enabled())
+    modelview::noteClear(flags, color);
   if ((flags & D3DCLEAR_TARGET) && g_renderTargetTexture) {
     // A clear is clipped by the viewport and, with the test on, the scissor
     // rectangle: of part of the target then, as one of rectangles is.
@@ -2446,7 +2488,7 @@ void finish(IDirect3DDevice9 *dev) {
   const int f = g.reading;
   // One sequential copy out of the locked surface; the dome reads the copy.
   D3DLOCKED_RECT locked;
-  if (FAILED(dev->GetRenderTargetData(g.targets[f], g.readback[f])) ||
+  if (FAILED(g_getRenderTargetData(dev, g.targets[f], g.readback[f])) ||
       FAILED(g.readback[f]->LockRect(&locked, nullptr, D3DLOCK_READONLY))) {
     ++g_stats.skyFailures;
     g.reading = -1;
@@ -2650,7 +2692,7 @@ void read(IDirect3DDevice9 *dev, const void *texture, Live &live, IDirect3DSurfa
     }
     source = g_small;
   }
-  if (FAILED(dev->GetRenderTargetData(source, live.system))) {
+  if (FAILED(g_getRenderTargetData(dev, source, live.system))) {
     live.pending = false;
     ++g_failures;
     return;
@@ -2695,6 +2737,555 @@ void present(IDirect3DDevice9 *dev) {
 }
 } // namespace targetread
 
+// Model views (remix_output.h): 3D the game draws for its 2D interface, which
+// no camera of the scene sees. D3D rasterizes them, as the game draws them
+// (its shaders, its lighting):
+//  * into the back buffer (a model panel: cam.Start3D over a rectangle of
+//    the screen inside a panel's Paint): the draws go to a target of the
+//    viewport's size instead, with a depth buffer of its own, cleared at the
+//    view's first draw of the frame. A spawn icon is one of these too: drawn
+//    in a corner of the back buffer before the frame's scene, several times
+//    on different colours, each copied into a texture (StretchRect) that the
+//    game reads back; the copies are made from the view's image (copyOut). At Present its image is copied out, read
+//    at the next Present and handed to the output, which shows it as a 2D
+//    draw at the place in the frame's 2D order where the view began: a frame
+//    late. The game's shaders write other things than opacity to alpha (depth
+//    for soft particles), so alpha is not theirs: it is kept off while they
+//    draw, and a pass over the target then writes 1 wherever depth was
+//    written. With multisampling the resolve leaves colour times coverage.
+//  * into a render-target texture (an addon's own icons, rendered with
+//    cam.Start3D into a target of its own): every draw into it is
+//    rasterized from then on. A target a world view is drawn into (its
+//    "world_lists" marker) is never one.
+// The tone mapping scale (c30) is neutral while they draw: the engine's auto
+// exposure meters a back buffer nothing is drawn into.
+// GMod only; OPENREMIX_PROXY_MODEL_VIEWS=0 turns it off (1: on elsewhere).
+namespace modelview {
+constexpr uint64_t kIdleFrames = 120;
+constexpr size_t kTargets = 48, kTextures = 64, kWorldTextures = 256;
+constexpr UINT kLightScale = 30; // PSREG_LIGHT_SCALE: x linear, w gamma
+struct Target {
+  uint32_t width = 0, height = 0;
+  IDirect3DSurface9 *color = nullptr, *depth = nullptr, *resolved = nullptr, *system = nullptr;
+  D3DVIEWPORT9 rect = {}; // where its view was drawn last
+  uint64_t used = 0;      // g_d3dFrame of that
+  uint64_t issued = 0;    // g_d3dFrame of the copy not yet read
+  bool dirty = false, pending = false, image = false;
+  // Drawn into since the game last copied the back buffer out; copied out
+  // this frame (the game's own picture: not shown).
+  bool uncopied = false, captured = false;
+  // The game cleared the back buffer under its viewport since its last draw:
+  // the next draw starts the view anew. keyed: it cleared the colour there,
+  // which is the view's background then (opaque, as the game made it).
+  bool restart = false, keyed = false;
+  D3DCOLOR background = 0;
+};
+// The game's last clear of the back buffer: a view that starts under the
+// same viewport in that frame starts from it.
+struct {
+  uint64_t frame = ~0ull;
+  D3DVIEWPORT9 viewport = {};
+  DWORD flags = 0;
+  D3DCOLOR color = 0;
+} g_cleared;
+bool sameRect(const D3DVIEWPORT9 &a, const D3DVIEWPORT9 &b) {
+  return a.X == b.X && a.Y == b.Y && a.Width == b.Width && a.Height == b.Height;
+}
+// A spawn icon is drawn several times in one frame, each time on another
+// colour (the game works its transparency out from the differences): every
+// clear starts the view again, on that colour.
+void noteClear(DWORD flags, D3DCOLOR color) {
+  g_cleared.frame = g_d3dFrame;
+  g_cleared.viewport = g_viewport;
+  g_cleared.flags = flags;
+  g_cleared.color = color;
+}
+void begin(Target &t) {
+  const bool cleared = g_cleared.frame == g_d3dFrame && sameRect(g_cleared.viewport, t.rect);
+  t.keyed = cleared && (g_cleared.flags & D3DCLEAR_TARGET);
+  t.background = t.keyed ? g_cleared.color : 0;
+  t.restart = false;
+  g_cleared.frame = ~0ull; // taken
+}
+std::vector<std::unique_ptr<Target>> g_targets;
+IDirect3DPixelShader9 *g_cover = nullptr;
+IDirect3DQuery9 *g_flush = nullptr;
+D3DMULTISAMPLE_TYPE g_samples = D3DMULTISAMPLE_NONE;
+bool g_samplesKnown = false;
+// Render-target textures: those a world view was drawn into, and the model
+// views' (by the frame of the last).
+std::unordered_map<const void *, uint64_t> g_worldTextures, g_textures;
+std::atomic<uint32_t> g_draws{0}, g_views{0}, g_textureDraws{0}, g_failures{0}, g_reads{0}, g_copies{0};
+// ReadPixels calls by what was bound: the back buffer, a model view's
+// texture, another render-target texture, another surface.
+std::atomic<uint32_t> g_pixelReads[4] = {};
+
+bool enabled() {
+  static const bool on = [] {
+    char v[8] = {};
+    if (GetEnvironmentVariableA("OPENREMIX_PROXY_D3D_DRAWS", v, sizeof(v)) && v[0] == '1')
+      return false; // D3D draws everything as it is
+    if (GetEnvironmentVariableA("OPENREMIX_PROXY_MODEL_VIEWS", v, sizeof(v)))
+      return v[0] != '0';
+#ifdef PROXY_GAME_GMOD
+    return true;
+#else
+    return false;
+#endif
+  }();
+  return on;
+}
+
+uint64_t idOf(const Target &t) { return uint64_t(reinterpret_cast<uintptr_t>(&t)); }
+
+void drop(Target &t) {
+  for (IDirect3DSurface9 **surface : {&t.color, &t.depth, &t.resolved, &t.system}) {
+    if (*surface)
+      (*surface)->Release();
+    *surface = nullptr;
+  }
+  if (t.image)
+    remix::freeModelViewImage(idOf(t));
+  t.image = t.pending = t.dirty = false;
+}
+void release() {
+  for (auto &t : g_targets)
+    drop(*t);
+  g_targets.clear();
+  if (g_cover)
+    g_cover->Release();
+  if (g_flush)
+    g_flush->Release();
+  g_cover = nullptr;
+  g_flush = nullptr;
+  g_samplesKnown = false;
+}
+
+// Four samples where the device has them for both surfaces.
+D3DMULTISAMPLE_TYPE samples(IDirect3DDevice9 *dev) {
+  if (g_samplesKnown)
+    return g_samples;
+  g_samplesKnown = true;
+  g_samples = D3DMULTISAMPLE_NONE;
+  IDirect3D9 *d3d = nullptr;
+  D3DDEVICE_CREATION_PARAMETERS made = {};
+  if (SUCCEEDED(dev->GetDirect3D(&d3d)) && d3d && SUCCEEDED(dev->GetCreationParameters(&made)) &&
+      SUCCEEDED(d3d->CheckDeviceMultiSampleType(made.AdapterOrdinal, made.DeviceType, D3DFMT_A8R8G8B8, TRUE,
+                                                D3DMULTISAMPLE_4_SAMPLES, nullptr)) &&
+      SUCCEEDED(d3d->CheckDeviceMultiSampleType(made.AdapterOrdinal, made.DeviceType, D3DFMT_D24S8, TRUE,
+                                                D3DMULTISAMPLE_4_SAMPLES, nullptr)))
+    g_samples = D3DMULTISAMPLE_4_SAMPLES;
+  if (d3d)
+    d3d->Release();
+  return g_samples;
+}
+
+bool create(IDirect3DDevice9 *dev, Target &t) {
+  const D3DMULTISAMPLE_TYPE count = samples(dev);
+  if (SUCCEEDED(dev->CreateRenderTarget(t.width, t.height, D3DFMT_A8R8G8B8, count, 0, FALSE, &t.color, nullptr)) &&
+      SUCCEEDED(dev->CreateDepthStencilSurface(t.width, t.height, D3DFMT_D24S8, count, 0, TRUE, &t.depth, nullptr)) &&
+      (count == D3DMULTISAMPLE_NONE ||
+       SUCCEEDED(dev->CreateRenderTarget(t.width, t.height, D3DFMT_A8R8G8B8, D3DMULTISAMPLE_NONE, 0, FALSE,
+                                         &t.resolved, nullptr))) &&
+      SUCCEEDED(dev->CreateOffscreenPlainSurface(t.width, t.height, D3DFMT_A8R8G8B8, D3DPOOL_SYSTEMMEM, &t.system,
+                                                 nullptr)))
+    return true;
+  ++g_failures;
+  drop(t);
+  return false;
+}
+
+// The target of the view being drawn (the viewport's rectangle): the one this
+// frame's draws there went to already, else one of that size idle this frame
+// (the one last drawn at that place first, so that a panel keeps its image
+// while others of its size come and go). `fresh`: its first draw this frame.
+Target *session(IDirect3DDevice9 *dev, bool &fresh) {
+  const D3DVIEWPORT9 &vp = g_viewport;
+  if (!vp.Width || !vp.Height || vp.Width > 8192 || vp.Height > 8192)
+    return nullptr;
+  Target *idle = nullptr;
+  for (auto &t : g_targets) {
+    if (t->width != vp.Width || t->height != vp.Height)
+      continue;
+    const bool here = t->rect.X == vp.X && t->rect.Y == vp.Y;
+    if (t->used == g_d3dFrame) {
+      if (here) {
+        if (g_cleared.frame == g_d3dFrame && sameRect(g_cleared.viewport, t->rect)) {
+          begin(*t);
+          fresh = true;
+        }
+        return t.get();
+      }
+    } else if (!idle || (here && (idle->rect.X != vp.X || idle->rect.Y != vp.Y))) {
+      idle = t.get();
+    }
+  }
+  if (!idle) {
+    if (g_targets.size() >= kTargets)
+      return nullptr;
+    auto made = std::make_unique<Target>();
+    made->width = vp.Width, made->height = vp.Height;
+    if (!create(dev, *made))
+      return nullptr;
+    idle = made.get();
+    g_targets.push_back(std::move(made));
+  }
+  idle->used = g_d3dFrame;
+  idle->rect = vp;
+  idle->dirty = true;
+  fresh = true;
+  begin(*idle);
+  ++g_views;
+  if (idle->image)
+    remix::drawModelViewImage(idOf(*idle), float(vp.X), float(vp.Y), float(vp.X + vp.Width), float(vp.Y + vp.Height));
+  return idle;
+}
+
+// The viewport is part of the back buffer only (the scene's own views fill it).
+bool partOfBackBuffer() {
+  uint32_t width = 0, height = 0;
+  return g_viewport.Width && backBufferSize(width, height) && (g_viewport.Width < width || g_viewport.Height < height);
+}
+
+struct NeutralLightScale {
+  IDirect3DDevice9 *dev;
+  explicit NeutralLightScale(IDirect3DDevice9 *device) : dev(device) {
+    const float *scale = &g_psConstants[kLightScale * 4];
+    const float neutral[4] = {1, scale[1], scale[2], 1};
+    g_setPixelShaderConstantF(dev, kLightScale, neutral, 1);
+  }
+  ~NeutralLightScale() { g_setPixelShaderConstantF(dev, kLightScale, &g_psConstants[kLightScale * 4], 1); }
+};
+
+// A model view's draw into the back buffer: into its own target. False: not
+// taken (no target to be had); the caller goes on as before.
+bool draw(IDirect3DDevice9 *dev, D3DPRIMITIVETYPE type, INT baseVertex, UINT minIndex, UINT numVertices,
+          UINT startIndex, UINT primCount) {
+  bool fresh = false;
+  Target *t = session(dev, fresh);
+  if (!t)
+    return false;
+  ++g_draws;
+  t->uncopied = true;
+  IDirect3DSurface9 *oldDepth = nullptr;
+  dev->GetDepthStencilSurface(&oldDepth);
+  g_setRenderTarget(dev, 0, t->color);
+  dev->SetDepthStencilSurface(t->depth);
+  const D3DVIEWPORT9 viewport = {0, 0, t->width, t->height, g_viewport.MinZ, g_viewport.MaxZ};
+  g_setViewport(dev, &viewport);
+  const DWORD scissor = g_renderStates[D3DRS_SCISSORTESTENABLE], colorWrite = g_renderStates[D3DRS_COLORWRITEENABLE];
+  if (fresh) {
+    if (scissor) // a clear is clipped by it
+      g_setRenderState(dev, D3DRS_SCISSORTESTENABLE, FALSE);
+    g_clear(dev, 0, nullptr, D3DCLEAR_TARGET | D3DCLEAR_ZBUFFER | D3DCLEAR_STENCIL, t->background & 0xffffff, 1.0f, 0);
+    if (scissor)
+      g_setRenderState(dev, D3DRS_SCISSORTESTENABLE, TRUE);
+  }
+  // The scissor rectangle (a panel clipped by its parent), in the target.
+  bool visible = true;
+  if (scissor) {
+    const LONG x = LONG(t->rect.X), y = LONG(t->rect.Y);
+    const RECT r = {std::max<LONG>(g_scissor.left - x, 0), std::max<LONG>(g_scissor.top - y, 0),
+                    std::min<LONG>(g_scissor.right - x, LONG(t->width)),
+                    std::min<LONG>(g_scissor.bottom - y, LONG(t->height))};
+    visible = r.right > r.left && r.bottom > r.top;
+    if (visible)
+      g_setScissorRect(dev, &r);
+  }
+  if (visible) {
+    g_setRenderState(dev, D3DRS_COLORWRITEENABLE, colorWrite & ~DWORD(D3DCOLORWRITEENABLE_ALPHA));
+    {
+      NeutralLightScale neutral(dev);
+      g_drawIndexedPrimitive(dev, type, baseVertex, minIndex, numVertices, startIndex, primCount);
+    }
+    g_setRenderState(dev, D3DRS_COLORWRITEENABLE, colorWrite);
+  }
+  // (SetRenderTarget resets the viewport and the scissor rectangle.)
+  g_setRenderTarget(dev, 0, g_renderTarget0);
+  dev->SetDepthStencilSurface(oldDepth);
+  if (oldDepth)
+    oldDepth->Release();
+  if (g_viewport.Width)
+    g_setViewport(dev, &g_viewport);
+  if (g_scissor.right > g_scissor.left)
+    g_setScissorRect(dev, &g_scissor);
+  return true;
+}
+
+// Alpha 1 wherever the view wrote depth (see above).
+void cover(IDirect3DDevice9 *dev, Target &t) {
+  if (!g_cover) {
+    // ps_2_0: def c0, 1, 1, 1, 1; mov oC0, c0
+    static const DWORD code[] = {0xffff0200, 0x05000051, 0xa00f0000, 0x3f800000, 0x3f800000, 0x3f800000,
+                                 0x3f800000, 0x02000001, 0x800f0800, 0xa0e40000, 0x0000ffff};
+    if (FAILED(g_createPixelShader(dev, code, &g_cover)) || !g_cover) {
+      g_cover = nullptr;
+      ++g_failures;
+      return;
+    }
+  }
+  IDirect3DStateBlock9 *saved = nullptr;
+  if (FAILED(dev->CreateStateBlock(D3DSBT_ALL, &saved)) || !saved)
+    return;
+  IDirect3DSurface9 *oldDepth = nullptr;
+  dev->GetDepthStencilSurface(&oldDepth);
+  g_setRenderTarget(dev, 0, t.color);
+  dev->SetDepthStencilSurface(t.depth);
+  const D3DVIEWPORT9 viewport = {0, 0, t.width, t.height, 0, 1};
+  g_setViewport(dev, &viewport);
+  // Past the hooks: the state block restores the device, and their tracking
+  // would not see that.
+  g_setVertexShader(dev, nullptr);
+  g_setPixelShader(dev, g_cover);
+  g_setFVF ? g_setFVF(dev, D3DFVF_XYZRHW) : dev->SetFVF(D3DFVF_XYZRHW);
+  static const std::pair<D3DRENDERSTATETYPE, DWORD> states[] = {
+      {D3DRS_ZENABLE, D3DZB_TRUE}, {D3DRS_ZWRITEENABLE, FALSE},
+      {D3DRS_COLORWRITEENABLE, D3DCOLORWRITEENABLE_ALPHA}, {D3DRS_CULLMODE, D3DCULL_NONE},
+      {D3DRS_ALPHABLENDENABLE, FALSE}, {D3DRS_ALPHATESTENABLE, FALSE}, {D3DRS_STENCILENABLE, FALSE},
+      {D3DRS_FOGENABLE, FALSE}, {D3DRS_CLIPPLANEENABLE, 0}, {D3DRS_DEPTHBIAS, 0}, {D3DRS_SLOPESCALEDEPTHBIAS, 0},
+      {D3DRS_SCISSORTESTENABLE, FALSE}, {D3DRS_FILLMODE, D3DFILL_SOLID}, {D3DRS_SRGBWRITEENABLE, FALSE},
+      {D3DRS_MULTISAMPLEANTIALIAS, TRUE}};
+  for (auto [state, value] : states)
+    g_setRenderState(dev, state, value);
+  g_setRenderState(dev, D3DRS_ZFUNC, t.keyed ? D3DCMP_ALWAYS : D3DCMP_NOTEQUAL); // keyed: opaque all over
+  // At the far plane, where a cleared depth buffer is: NOTEQUAL passes where
+  // something was drawn.
+  const float w = float(t.width) - .5f, h = float(t.height) - .5f;
+  const float quad[4][4] = {{-.5f, -.5f, 1, 1}, {w, -.5f, 1, 1}, {-.5f, h, 1, 1}, {w, h, 1, 1}};
+  g_drawPrimitiveUP(dev, D3DPT_TRIANGLESTRIP, 2, quad, sizeof(quad[0]));
+  g_setRenderTarget(dev, 0, g_renderTarget0);
+  dev->SetDepthStencilSurface(oldDepth);
+  if (oldDepth)
+    oldDepth->Release();
+  saved->Apply();
+  saved->Release();
+}
+
+// At Present: the images copied out at the Present before, then this frame's
+// views copied out for the next.
+void present(IDirect3DDevice9 *dev) {
+  bool issued = false;
+  for (auto it = g_targets.begin(); it != g_targets.end();) {
+    Target &t = **it;
+    if (t.pending && t.issued != g_d3dFrame) {
+      t.pending = false;
+      D3DLOCKED_RECT locked = {};
+      if (SUCCEEDED(t.system->LockRect(&locked, nullptr, D3DLOCK_READONLY)) && locked.pBits) {
+        t.image = remix::modelViewImage(idOf(t), t.width, t.height, static_cast<const uint8_t *>(locked.pBits),
+                                        uint32_t(locked.Pitch), t.image);
+        t.system->UnlockRect();
+        ++g_reads;
+      } else {
+        ++g_failures;
+      }
+    }
+    if (t.captured) {
+      t.captured = t.dirty = false;
+      if (t.image)
+        remix::freeModelViewImage(idOf(t));
+      t.image = false;
+    }
+    if (t.dirty) {
+      t.dirty = false;
+      cover(dev, t);
+      IDirect3DSurface9 *source = t.color;
+      if (t.resolved)
+        source = SUCCEEDED(g_stretchRect(dev, t.color, nullptr, t.resolved, nullptr, D3DTEXF_NONE)) ? t.resolved
+                                                                                                    : nullptr;
+      if (source && SUCCEEDED(g_getRenderTargetData(dev, source, t.system))) {
+        t.pending = true;
+        t.issued = g_d3dFrame;
+        issued = true;
+      } else {
+        ++g_failures;
+      }
+    }
+    if (!t.pending && g_d3dFrame - t.used > kIdleFrames) {
+      drop(t);
+      it = g_targets.erase(it);
+    } else {
+      ++it;
+    }
+  }
+  // Nothing presents through D3D (see present): the copies are submitted now,
+  // so that the locks a frame later find them done.
+  if (issued) {
+    if (!g_flush && FAILED(dev->CreateQuery(D3DQUERYTYPE_EVENT, &g_flush)))
+      g_flush = nullptr;
+    if (g_flush && SUCCEEDED(g_flush->Issue(D3DISSUE_END)))
+      g_flush->GetData(nullptr, 0, D3DGETDATA_FLUSH);
+  }
+}
+
+void describe(IDirect3DSurface9 *surface, char *out, size_t size);
+// The game copies `rect` of the back buffer (nullptr: all of it) into
+// something of its own (`dst`): with this frame's model views there (colour
+// times coverage, alpha the coverage). A rectangle inside one view is copied
+// from that view's image itself, alpha and all (true: done, the game's copy
+// is not made); otherwise the views are put into the back buffer first, where
+// the game drew them (whose format may have no alpha).
+bool copyOut(IDirect3DDevice9 *dev, const RECT *rect, IDirect3DSurface9 *dst, const RECT *dstRect,
+             D3DTEXTUREFILTERTYPE filter) {
+  for (auto &target : g_targets) {
+    Target &t = *target;
+    if (t.used != g_d3dFrame || (!t.uncopied && !t.captured))
+      continue;
+    const RECT place = {LONG(t.rect.X), LONG(t.rect.Y), LONG(t.rect.X + t.width), LONG(t.rect.Y + t.height)};
+    if (rect && (rect->left >= place.right || rect->right <= place.left || rect->top >= place.bottom ||
+                 rect->bottom <= place.top))
+      continue;
+    IDirect3DSurface9 *source = t.color;
+    if (t.uncopied) {
+      cover(dev, t);
+      if (t.resolved && FAILED(g_stretchRect(dev, t.color, nullptr, t.resolved, nullptr, D3DTEXF_NONE))) {
+        ++g_failures;
+        continue;
+      }
+    }
+    if (t.resolved)
+      source = t.resolved;
+    const bool first = t.uncopied;
+    t.uncopied = false;
+    t.captured = true;
+    if (rect && rect->left >= place.left && rect->top >= place.top && rect->right <= place.right &&
+        rect->bottom <= place.bottom) {
+      const RECT inside = {rect->left - place.left, rect->top - place.top, rect->right - place.left,
+                           rect->bottom - place.top};
+      const HRESULT copied = g_stretchRect(dev, source, &inside, dst, dstRect, filter);
+      if (tracing()) {
+        char text[256];
+        describe(dst, text, sizeof(text));
+        D3DSURFACE_DESC back = {};
+        g_backBuffer->GetDesc(&back);
+        diag::stage("model views: copy out of a view %ux%u [%ld %ld %ld %ld] -> %s: HRESULT %08lx, filter %u, back buffer format %u",
+                    t.width, t.height, inside.left, inside.top, inside.right, inside.bottom, text,
+                    static_cast<unsigned long>(copied), unsigned(filter), unsigned(back.Format));
+      }
+      if (SUCCEEDED(copied)) {
+        ++g_copies;
+        return true;
+      }
+      ++g_failures;
+    }
+    if (first) {
+      if (FAILED(g_stretchRect(dev, source, nullptr, g_backBuffer, &place, D3DTEXF_NONE)))
+        ++g_failures;
+      else
+        ++g_copies;
+    }
+  }
+  return false;
+}
+
+// The draw being issued goes into a model view's render-target texture (the
+// bound one): one already, or one from now on.
+bool textureDraw() {
+  const void *const texture = g_renderTargetTexture;
+  if (auto it = g_textures.find(texture); it != g_textures.end()) {
+    it->second = g_d3dFrame;
+    return true;
+  }
+  if (g_worldTextures.count(texture) || texture == g_nativeBound || g_nativeTargets.count(texture) ||
+      g_textures.size() >= kTextures || !remix::modelView(true))
+    return false;
+  g_textures[texture] = g_d3dFrame;
+  return true;
+}
+void forget(const void *texture) {
+  g_worldTextures.erase(texture);
+  g_textures.erase(texture);
+}
+
+bool tracing() {
+  static const bool on = [] {
+    char v[8] = {};
+    return GetEnvironmentVariableA("OPENREMIX_PROXY_MODEL_VIEW_TRACE", v, sizeof(v)) && v[0] == '1';
+  }();
+  return on;
+}
+std::deque<std::pair<std::string, uint32_t>> g_trace;
+uint32_t g_traceDumps = 0;
+void trace(const char *fmt, ...) {
+  char text[300];
+  va_list args;
+  va_start(args, fmt);
+  vsnprintf(text, sizeof(text), fmt, args);
+  va_end(args);
+  if (!g_trace.empty() && g_trace.back().first == text) {
+    ++g_trace.back().second;
+    return;
+  }
+  g_trace.emplace_back(text, 1);
+  if (g_trace.size() > 120)
+    g_trace.pop_front();
+}
+void traceDump(const char *why) {
+  if (g_traceDumps >= 6)
+    return;
+  ++g_traceDumps;
+  diag::stage("model view trace (%s), frame %llu:", why, static_cast<unsigned long long>(g_d3dFrame));
+  for (const auto &[text, count] : g_trace)
+    diag::stage("   %s x%u", text.c_str(), count);
+  g_trace.clear();
+}
+
+// Diagnostics (shaderapi_proxy_diag.log): one line per render target, the
+// first time something of interest happens to it.
+std::unordered_set<const void *> g_toldDraw, g_toldRead;
+void describe(IDirect3DSurface9 *surface, char *out, size_t size) {
+  D3DSURFACE_DESC desc = {};
+  if (!surface || FAILED(surface->GetDesc(&desc))) {
+    std::snprintf(out, size, "surface %p", static_cast<void *>(surface));
+    return;
+  }
+  IDirect3DTexture9 *container = nullptr;
+  if (SUCCEEDED(surface->GetContainer(IID_IDirect3DTexture9, reinterpret_cast<void **>(&container))) && container)
+    container->Release();
+  std::snprintf(out, size, "surface %p %ux%u format %u samples %u usage %lx, texture %p%s%s%s", static_cast<void *>(surface),
+                desc.Width, desc.Height, unsigned(desc.Format), unsigned(desc.MultiSampleType), desc.Usage,
+                static_cast<void *>(container), container && g_targetTextures.count(container) ? " (target)" : "",
+                container && g_worldTextures.count(container) ? " (world views)" : "",
+                container && g_textures.count(container) ? " (model views)" : "");
+}
+// A perspective draw outside world lists into something else than the back buffer.
+void tellDraw() {
+  if (g_toldDraw.size() >= 48 || g_toldDraw.count(g_renderTarget0) || remix::insideWorldLists() ||
+      !remix::drawIsPerspective())
+    return;
+  g_toldDraw.insert(g_renderTarget0);
+  char text[256];
+  describe(g_renderTarget0, text, sizeof(text));
+  diag::stage("model views: 3D draw outside world lists into %s | bound target texture %p, a model view: %d, frame %llu",
+              text, g_renderTargetTexture, int(remix::modelView(true)), static_cast<unsigned long long>(g_d3dFrame));
+}
+// The game reads a render target back (GetRenderTargetData).
+void noteRead(IDirect3DSurface9 *source) {
+  IDirect3DTexture9 *container = nullptr;
+  if (source && SUCCEEDED(source->GetContainer(IID_IDirect3DTexture9, reinterpret_cast<void **>(&container))) &&
+      container)
+    container->Release();
+  if (g_toldRead.size() < 48 && g_toldRead.insert(source).second) {
+    char text[256];
+    describe(source, text, sizeof(text));
+    diag::stage("model views: the game reads back %s%s | render target 0 is %p, frame %llu", text,
+                source == g_backBuffer ? " (the back buffer)" : "", static_cast<void *>(g_renderTarget0),
+                static_cast<unsigned long long>(g_d3dFrame));
+  }
+}
+} // namespace modelview
+
+HRESULT STDMETHODCALLTYPE getRenderTargetData(IDirect3DDevice9 *dev, IDirect3DSurface9 *source,
+                                              IDirect3DSurface9 *destination) {
+  if (remix::enabled())
+    modelview::noteRead(source);
+  if (modelview::tracing()) {
+    modelview::trace("GetRenderTargetData %p -> %p", static_cast<void *>(source), static_cast<void *>(destination));
+    if (source != g_backBuffer)
+      modelview::traceDump("readback");
+  }
+  return g_getRenderTargetData(dev, source, destination);
+}
+
 void wantTargetContents(const void *texture, bool chained) {
   auto target = g_targetTextures.find(texture);
   if (target == g_targetTextures.end() || target->second.width > targetread::kMaxSize ||
@@ -2727,6 +3318,34 @@ HRESULT STDMETHODCALLTYPE drawIndexedPrimitive(IDirect3DDevice9 *dev, D3DPRIMITI
   ++g_stats.dip;
   g_stats.dipPrims += primCount;
   if (remix::enabled()) {
+    if (modelview::tracing())
+      modelview::trace("draw into %p%s texture %p | perspective %d world lists %d model view %d/%d | viewport %lu %lu %lu %lu",
+                       static_cast<void *>(g_renderTarget0), g_renderTarget0 == g_backBuffer ? " (back buffer)" : "",
+                       g_renderTargetTexture, int(remix::drawIsPerspective()), int(remix::insideWorldLists()),
+                       int(remix::modelView(false)), int(remix::modelView(true)), g_viewport.X, g_viewport.Y,
+                       g_viewport.Width, g_viewport.Height);
+    // Model views: rasterized by D3D, never the scene's.
+    if (modelview::enabled()) {
+      if (g_renderTargetTexture) {
+        if (modelview::textureDraw()) {
+          ++modelview::g_textureDraws;
+          // Read for a 2D draw that shows it (requestModelViewTexture).
+          if (auto live = targetread::g_live.find(g_renderTargetTexture); live != targetread::g_live.end()) {
+            live->second.scene = false;
+            live->second.dirty = true;
+          }
+          modelview::NeutralLightScale neutral(dev);
+          return g_drawIndexedPrimitive(dev, type, baseVertex, minIndex, numVertices, startIndex, primCount);
+        }
+      } else if (g_renderTarget0 == g_backBuffer && remix::modelView(modelview::partOfBackBuffer()) &&
+                 modelview::draw(dev, type, baseVertex, minIndex, numVertices, startIndex, primCount)) {
+        return D3D_OK;
+      }
+      if (g_renderTarget0 != g_backBuffer)
+        modelview::tellDraw();
+      else
+        modelview::g_cleared.frame = ~0ull; // the clear was the scene's or the interface's own
+    }
     // Before the draw is taken (hostpass's record asks paintedNative).
     const bool painted = g_renderTargetTexture && paintedDraw();
     if (captureDraw(type, baseVertex, minIndex, numVertices, startIndex, primCount))
@@ -2788,6 +3407,8 @@ HRESULT STDMETHODCALLTYPE drawIndexedPrimitive(IDirect3DDevice9 *dev, D3DPRIMITI
 HRESULT STDMETHODCALLTYPE drawPrimitiveUP(IDirect3DDevice9 *dev, D3DPRIMITIVETYPE type, UINT count, const void *data,
                                           UINT stride) {
   ++g_stats.dpUP;
+  if (modelview::tracing())
+    modelview::trace("DrawPrimitiveUP into %p", static_cast<void *>(g_renderTarget0));
   if (g_renderTargetTexture)
     paintedDraw();
   return g_drawPrimitiveUP(dev, type, count, data, stride);
@@ -2808,6 +3429,7 @@ void hookDevice(IDirect3DDevice9 *device) {
   void **vt = vtableOf(device);
   hookSlot(vt, kReset, &reset, g_reset);
   hookSlot(vt, kPresent, &present, g_present);
+  hookSlot(vt, kGetRenderTargetData, &getRenderTargetData, g_getRenderTargetData);
   hookSlot(vt, kCreateTexture, &createTexture, g_createTexture);
   if (kEz2)
     hookSlot(vt, kCreateVolumeTexture, &createVolumeTexture, g_createVolumeTexture);
@@ -3082,7 +3704,7 @@ bool readPainted(const void *texture, uint32_t &width, uint32_t &height, std::ve
       device &&
       SUCCEEDED(device->CreateOffscreenPlainSurface(desc.Width, desc.Height, desc.Format, D3DPOOL_SYSTEMMEM, &copy,
                                                     nullptr)) &&
-      copy && SUCCEEDED(device->GetRenderTargetData(level, copy))) {
+      copy && SUCCEEDED(g_getRenderTargetData(device, level, copy))) {
     D3DLOCKED_RECT locked = {};
     if (SUCCEEDED(copy->LockRect(&locked, nullptr, D3DLOCK_READONLY)) && locked.pBits) {
       width = desc.Width;
@@ -3131,6 +3753,37 @@ bool nativeTarget(const void *texture) {
 void noteSceneSample(const void *texture) {
   if (g_targetTextures.count(texture))
     g_sceneSampled[texture] = g_d3dFrame;
+}
+void noteWorldView() {
+  const void *const texture = g_renderTargetTexture;
+  if (!texture)
+    return;
+  modelview::g_textures.erase(texture);
+  if (modelview::g_worldTextures.size() < modelview::kWorldTextures || modelview::g_worldTextures.count(texture))
+    modelview::g_worldTextures[texture] = g_d3dFrame;
+}
+void noteReadPixels() {
+  const void *const texture = g_renderTargetTexture;
+  if (!texture) {
+    ++modelview::g_pixelReads[g_renderTarget0 == g_backBuffer ? 0 : 3];
+    return;
+  }
+  ++modelview::g_pixelReads[modelview::g_textures.count(texture) ? 1 : 2];
+}
+bool requestModelViewTexture(const void *texture) {
+  if (!modelview::g_textures.count(texture))
+    return false;
+  const auto before = targetread::g_live.find(texture);
+  const bool wanted = before != targetread::g_live.end() && before->second.requested &&
+                      g_d3dFrame - before->second.wanted <= targetread::kWantedFrames;
+  wantTargetContents(texture, false);
+  // Drawn before anything asked: what it holds now, at this frame's Present.
+  if (!wanted)
+    if (auto live = targetread::g_live.find(texture); live != targetread::g_live.end()) {
+      live->second.scene = false;
+      live->second.readNow = true;
+    }
+  return true;
 }
 uint32_t volumeVersion(const void *texture) {
   std::lock_guard<std::mutex> lock(g_volumeMutex);
@@ -3205,6 +3858,16 @@ void dumpStatistics(FILE *out) {
                  "could not be replayed (cleared in parts, or many draws a frame); draws %.1f per frame\n",
             g_painted.size(), valid, native, g_paintedDraws.exchange(0) / f);
   }
+  fprintf(out, "   model views rasterized by D3D%s: on the back buffer %.2f views and %.1f draws per frame, %zu targets "
+               "(%s), %.2f images read per frame; into render-target textures %.1f draws per frame, %zu textures; "
+               "%u failures, %u put into the back buffer for the game's own copies | ReadPixels of the back buffer %u, a model view's texture %u, another texture %u, "
+               "another surface %u\n",
+          modelview::enabled() ? "" : " (off)", modelview::g_views.exchange(0) / f, modelview::g_draws.exchange(0) / f,
+          modelview::g_targets.size(), modelview::g_samples ? "4 samples" : "1 sample",
+          modelview::g_reads.exchange(0) / f, modelview::g_textureDraws.exchange(0) / f, modelview::g_textures.size(),
+          modelview::g_failures.exchange(0), modelview::g_copies.exchange(0), modelview::g_pixelReads[0].exchange(0),
+          modelview::g_pixelReads[1].exchange(0), modelview::g_pixelReads[2].exchange(0),
+          modelview::g_pixelReads[3].exchange(0));
   fprintf(out, "   addon render-target views rasterized by D3D (render.RenderView into a target not named _rt_...): "
                "%.2f views and %.1f draws per frame, %zu targets\n",
           g_nativeViews.exchange(0) / f, g_nativeDraws.exchange(0) / f, g_nativeTargets.size());

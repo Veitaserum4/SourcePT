@@ -175,6 +175,30 @@ void onTargetPixels(const void *texture, uint32_t width, uint32_t height, D3DFOR
                     uint32_t pitch);
 // The draw being captured has a perspective projection (not 2D).
 bool drawIsPerspective();
+// Model views: 3D the game draws outside its scene, for the 2D interface (a
+// model panel's cam.Start3D in a panel's Paint, a spawn icon rendered into a
+// render target and read back). No camera of the scene sees them, so the
+// runtime has nothing to show there: D3D rasterizes them (d3d_hooks.cpp).
+// modelView: the draw being issued is one, by its matrices: perspective,
+// outside any world lists, with a view of its own (not identity, a
+// camera-space draw's) turned differently from every world view of the frame
+// (the 3D skybox, the view model and Lua's cam.Start3D() in a scene hook keep
+// the main view's rotation). In a frame with no world view yet it is one only
+// if the frame before had none either (a menu without a map), or if it is
+// `apart` from where the scene's own views go: into a render-target texture
+// (those announce themselves, d3d::noteWorldView), or into a viewport that is
+// part of the back buffer only (a spawn icon is drawn in a corner of it
+// before the frame's scene, copied into a texture and read back). Render thread.
+bool modelView(bool apart);
+// The engine is inside DrawWorldLists (or a portal view's). Render thread.
+bool insideWorldLists();
+// A model view's image for the interface (B8G8R8A8 rows, colour times
+// coverage, alpha the coverage), under `id`; `update`: one of that size is
+// registered already. drawModelViewImage appends it to this frame's 2D draws,
+// over the rectangle given in back-buffer pixels. Render thread.
+bool modelViewImage(uint64_t id, uint32_t width, uint32_t height, const uint8_t *bgra, uint32_t pitch, bool update);
+void freeModelViewImage(uint64_t id);
+void drawModelViewImage(uint64_t id, float x0, float y0, float x1, float y1);
 // The engine is drawing world lists (IVRenderView::DrawWorldLists: the
 // world's surfaces) or static props, not entities (props, NPCs, doors...).
 bool drawOfWorldOrStaticProp();

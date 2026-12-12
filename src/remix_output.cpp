@@ -2885,6 +2885,10 @@ void captureUi(const Draw &d) {
       maskGroup = stencilReader(value + 1);
   }
   remixapi_UITextureHandle texture = 0;
+  // A model view's target (an icon an addon rendered, shown on the HUD) is
+  // read back while 2D draws show it.
+  if (d.texture0Target)
+    d3d::requestModelViewTexture(d.texture0);
   if (d.texture0 && !(texture = uiTextureFor(d.texture0))) {
     ++g_stats.uiNoTexture; // render-target sampling (post-processing): not UI
     // A halo's blurred image, composited once per pass outside the sources.
@@ -3107,6 +3111,91 @@ void captureUi(const Draw &d) {
   g_uiCommandMasks.push_back({maskGroup, maskOutside});
   ++g_stats.uiDraws;
 }
+
+} // namespace
+
+// Model views (remix_output.h): the frame before drew a world.
+bool g_worldViewsBefore = false;
+std::atomic<uint32_t> g_modelViewImages{0}, g_modelViewQuads{0};
+
+bool modelView(bool apart) {
+  if (!g_ready || !g_shaderApi || g_worldLists > 0 || g_portalWorldLists > 0)
+    return false;
+  float view[16], projection[16];
+  getMatrix(kMatrixView, view);
+  getMatrix(kMatrixProjection, projection);
+  if (!(std::fabs(std::fabs(projection[11]) - 1.0f) < 1e-3f && std::fabs(projection[15]) < 1e-3f))
+    return false;
+  // Camera-space draws (see CameraSpace) belong to the view before them.
+  bool identity = true;
+  for (int i = 0; i < 16 && identity; ++i)
+    identity = std::fabs(view[i] - (i % 5 == 0 ? 1.0f : 0.0f)) < 1e-6f;
+  if (identity)
+    return false;
+  // No world yet in a frame that follows one with a world: the scene's own
+  // draws before its world lists.
+  // (Apart from the scene's views it is one all the same: a spawn icon is
+  // drawn before the frame's scene, in a corner of the back buffer.)
+  if (g_worldViews.empty())
+    return apart || !g_worldViewsBefore;
+  if (projection[11] < 0) // as world views are stored: left-handed
+    for (int r = 0; r < 4; ++r)
+      view[r * 4 + 2] = -view[r * 4 + 2];
+  for (const WorldView &w : g_worldViews)
+    if (sameRotation(view, w.view))
+      return false;
+  return true;
+}
+
+bool insideWorldLists() { return g_worldLists > 0 || g_portalWorldLists > 0; }
+
+bool modelViewImage(uint64_t id, uint32_t width, uint32_t height, const uint8_t *bgra, uint32_t pitch, bool update) {
+  if (!g_ready || !bgra || !width || !height)
+    return false;
+  ++g_modelViewImages;
+  static const auto updateRegion = reinterpret_cast<PFN_remixapi_UpdateUITextureRegionEXT>(
+      GetProcAddress(game::runtimeModule(), "remixapi_UpdateUITextureRegionEXT"));
+  if (update && updateRegion &&
+      updateRegion(id, 0, 0, width, height, REMIXAPI_FORMAT_B8G8R8A8_UNORM, bgra, pitch) == REMIXAPI_ERROR_CODE_SUCCESS)
+    return true;
+  std::vector<uint8_t> pixels(size_t(width) * height * 4);
+  for (uint32_t y = 0; y < height; ++y)
+    std::memcpy(pixels.data() + size_t(y) * width * 4, bgra + size_t(y) * pitch, size_t(width) * 4);
+  return g_api.RegisterUITexture(id, width, height, REMIXAPI_FORMAT_B8G8R8A8_UNORM, pixels.data(), pixels.size()) ==
+         REMIXAPI_ERROR_CODE_SUCCESS;
+}
+
+void freeModelViewImage(uint64_t id) {
+  if (g_ready)
+    g_api.FreeUITexture(id);
+}
+
+void drawModelViewImage(uint64_t id, float x0, float y0, float x1, float y1) {
+  if (!g_ready || !g_displayWidth || !g_displayHeight)
+    return;
+  const uint32_t base = uint32_t(g_uiVertices.size());
+  const float corners[4][4] = {{x0, y0, 0, 0}, {x1, y0, 1, 0}, {x1, y1, 1, 1}, {x0, y1, 0, 1}};
+  for (const auto &c : corners) {
+    remixapi_UIVertex v = {};
+    v.x = c[0], v.y = c[1], v.u = c[2], v.v = c[3];
+    v.color = 0xffffffff;
+    g_uiVertices.push_back(v);
+  }
+  remixapi_UIDrawCommand command = {};
+  command.textureId = id;
+  // The image's colour is already times its coverage (ONE, INVSRCALPHA).
+  command.flags = REMIXAPI_UI_NATIVE_CUSTOM_BLEND | 1u << REMIXAPI_UI_NATIVE_SRC_BLEND_SHIFT |
+                  7u << REMIXAPI_UI_NATIVE_DST_BLEND_SHIFT;
+  command.indexCount = 6;
+  command.indexOffset = uint32_t(g_uiIndices.size());
+  for (uint32_t i : {0u, 1u, 2u, 0u, 2u, 3u})
+    g_uiIndices.push_back(base + i);
+  g_uiCommands.push_back(command);
+  g_uiCommandMasks.push_back({-1, false});
+  ++g_modelViewQuads;
+}
+
+namespace {
 
 // What a model draw's vertex shader declares (its constant table, read once
 // per shader object): where cFlexScale and the eye shaders' iris projection
@@ -9267,6 +9356,7 @@ void discardFrame() {
   g_stencilMasksAssigned = false;
   g_views.clear();
   g_cameraSpace.valid = false;
+  g_worldViewsBefore = !g_worldViews.empty();
   g_worldViews.clear();
   g_portalViews.clear();
   g_viewOrder = 0;
@@ -10828,6 +10918,7 @@ void onPresent() {
   g_stencilMasksAssigned = false;
   g_views.clear();
   g_cameraSpace.valid = false;
+  g_worldViewsBefore = !g_worldViews.empty();
   g_worldViews.clear();
   g_portalViews.clear();
   g_viewOrder = 0;
@@ -12854,6 +12945,8 @@ void dumpStatistics(FILE *out) {
     fprintf(out, "   engine-drawn models with back faces hidden from the camera "
                  "(OPENREMIX_PROXY_CULL_BACKFACES_MODELS): %.1f per frame\n", culled);
   fprintf(out, "   UI line draws, as pixel-wide quads: %.1f per frame\n", g_stats.uiLines.exchange(0) / f);
+  fprintf(out, "   model views (3D drawn outside the scene, rasterized by D3D): %.1f shown per frame, %.1f images taken per frame\n",
+          g_modelViewQuads.exchange(0) / f, g_modelViewImages.exchange(0) / f);
   fprintf(out, "   UI draws %.1f (render-target sampling skipped %.1f, stencil-masked dropped %.1f); CPU texture copies %zu\n",
           g_stats.uiDraws.exchange(0) / f, g_stats.uiNoTexture.exchange(0) / f, g_stats.uiStencil.exchange(0) / f, [] {
             std::lock_guard<std::recursive_mutex> lock(g_textureLock);
@@ -13078,6 +13171,8 @@ bool onMarker(const char *text) {
       counter = 0;
   };
   if (const char *v = argument("world_lists")) {
+    if (g_worldLists == 0 && std::atoi(v))
+      d3d::noteWorldView();
     // (A world view after a portal view in the frame is one drawn through a
     // portal, Portal 2's 3D skybox seen through it: never the main camera.)
     if (g_worldLists == 0 && std::atoi(v) && g_shaderApi && !g_portalViews.empty() && d3d::backBufferBound()) {
