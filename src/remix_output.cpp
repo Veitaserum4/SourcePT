@@ -9969,6 +9969,12 @@ void onPresent() {
         // the sky camera does (the runtime lights no SKY sprite): the cells
         // that light sprites are around the camera and do not reach it.
         inst.spriteFlags &= ~uint32_t(REMIXAPI_SPRITE_LIT_EXT);
+        // A glow drawn there without a depth test (a map's own sun sprite,
+        // rendermode 3) is over the skybox only: the engine draws the map
+        // over that view afterwards. Moved into the world it is behind the
+        // map, so the map's depth hides it (it showed through every wall).
+        if (inst.rasterOnly)
+          inst.depthTest = true;
         ++g_skyMoved;
       }
       if (role == Role::ViewModel && !rasterViewModel) {
