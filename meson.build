@@ -145,7 +145,7 @@ if game == 'sdk2013sp-x32' or (game == 'all' and cpu == 'x86')
   # Its OpenVR runtime over OpenRemix's OpenXR session through the bridge
   # (src/hl2vr/openvr_api.cpp), deployed as bin/openvr_api.dll.
   shared_library('openvr_api', 'src/hl2vr/openvr_api.cpp',
-    include_directories: include_directories('deps/openvr', 'bridge/src'),
+    include_directories: include_directories('deps/openvr/headers', 'bridge/src'),
     name_prefix: '',
     vs_module_defs: 'src/hl2vr/openvr_api.def',
     link_args: link_args,
