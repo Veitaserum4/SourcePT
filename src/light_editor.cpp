@@ -193,7 +193,7 @@ std::filesystem::path lightsDirectory() {
 
 // ---- the wrapper's options ----
 // "openremix-wrapper-options 1", then a line per option: name value.
-std::atomic<bool> g_particleLights{true};
+std::atomic<bool> g_particleLights{false}; // off until the tab turns them on
 std::once_flag g_optionsRead;
 bool g_particleLightsForcedOff = false;
 std::filesystem::path optionsFile() { return lightsDirectory().parent_path() / L"options.txt"; }

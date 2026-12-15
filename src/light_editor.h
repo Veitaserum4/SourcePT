@@ -48,7 +48,7 @@ bool takeCommand(std::string &command);
 void setTeleportAvailable(bool available);
 
 // Any thread: whether glowing particles light the scene (remix_output's
-// particle lights). The tab's option, on unless it was saved off;
+// particle lights). The tab's option, off unless it was saved on;
 // OPENREMIX_PROXY_PARTICLE_LIGHTS=0 turns them off whatever it says.
 bool particleLights();
 

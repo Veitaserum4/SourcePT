@@ -5,6 +5,7 @@
 #include "engine_patches.h"
 #include "engine_shadows.h"
 #include "game.h"
+#include "gmod_lua.h"
 #include "frame_profile.h"
 #include "light_editor.h"
 
@@ -141,6 +142,9 @@ void openremix_worldListsBegin() {
   if (profile) worldListsStarted = WorldListClock::now();
   proxy::engine::noteLevel();
   proxy::engine_lights::sample();
+#ifdef PROXY_GAME_GMOD
+  proxy::gmod_lua::poll(); // the sourcept Lua table, in a state that has none
+#endif
   const auto patchStarted = profile ? WorldListClock::now() : WorldListClock::time_point{};
   proxy::engine_patches::beginWorldLists();
   if (profile) worldPatchMicroseconds = microseconds(WorldListClock::now() - patchStarted);

@@ -1,4 +1,5 @@
 #include "source_lights.h"
+#include "api_lights.h"
 #include "source_rendering.h"
 #include <remix/remix_reflection_ext.h>
 #include "styled_lights.h"
@@ -105,7 +106,7 @@ float g_modulationSample[4] = {}; // the last tinted draw's modulation colour (g
 
 struct Stats {
   std::atomic<uint32_t> draws{0}, accepted{0}, offTarget{0}, noPosition{0}, noData{0}, skinned{0}, badPrim{0},
-      badRange{0}, cacheHits{0}, created{0}, transient{0}, evicted{0}, submitted{0}, frames{0}, nonFinite{0}, rejected{0}, flat{0}, uiDraws{0}, uiNoTexture{0}, depthOnly{0}, additive{0}, blended{0}, duplicate{0}, skyFrames{0}, lights{0}, playerBody{0}, textures{0}, textureSkipped{0}, ignored{0}, bspDropped{0}, bspKeptBlended{0}, bspKeptDynamic{0}, bspPropsDropped{0}, bspOverlaysDropped{0}, bspBrushEntitiesDropped{0}, skyViewDemoted{0}, flashlightPasses{0}, worldViewCameras{0}, uiStencil{0}, additiveBlack{0}, haloSources{0}, haloGroups{0}, maskGroups{0}, maskSources{0}, maskOverlays{0}, maskUi{0}, maskCuts{0}, emissiveNotItsTexture{0}, rigidModels{0}, contentNamed{0}, contentRefreshSkipped{0}, projectedCopies{0}, lightCookies{0}, lightCookieFrameMax{0}, shatteredSolid{0}, shatteredEdges{0}, shatteredTinted{0}, shatteredTextures{0}, tracedEnergy{0}, energyLit{0}, energyTriangles{0}, energyMeshes{0}, opaqueTranslucent{0}, screenDraws{0}, screenInstances{0}, screenViewsFull{0}, flashlightLitPasses{0}, cameraCulledModels{0};
+      badRange{0}, hostStencilComposites{0}, cacheHits{0}, created{0}, transient{0}, evicted{0}, submitted{0}, frames{0}, nonFinite{0}, rejected{0}, flat{0}, uiLines{0}, uiDraws{0}, uiNoTexture{0}, depthOnly{0}, additive{0}, blended{0}, duplicate{0}, skyFrames{0}, lights{0}, playerBody{0}, textures{0}, textureSkipped{0}, ignored{0}, bspDropped{0}, bspKeptBlended{0}, bspKeptDynamic{0}, bspPropsDropped{0}, bspOverlaysDropped{0}, bspBrushEntitiesDropped{0}, skyViewDemoted{0}, flashlightPasses{0}, worldViewCameras{0}, uiStencil{0}, additiveBlack{0}, haloSources{0}, haloGroups{0}, maskGroups{0}, maskSources{0}, maskOverlays{0}, maskUi{0}, maskCuts{0}, emissiveNotItsTexture{0}, rigidModels{0}, modelBoneDraws{0}, emissiveColored{0}, contentNamed{0}, contentRefreshSkipped{0}, projectedCopies{0}, lightCookies{0}, lightCookieFrameMax{0}, shatteredSolid{0}, shatteredEdges{0}, shatteredTinted{0}, shatteredTextures{0}, tracedEnergy{0}, energyLit{0}, energyTriangles{0}, energyMeshes{0}, opaqueTranslucent{0}, screenDraws{0}, screenInstances{0}, screenViewsFull{0}, flashlightLitPasses{0}, cameraCulledModels{0};
   std::atomic<uint32_t> setLightKept[4] = {};
   // Unlit and self-illuminated draws (engine_materials): by kind, and why some stayed lit.
   std::atomic<uint32_t> luaLitDraws{0}; // unlit Lua meshes lit as surfaces (onDraw)
@@ -157,6 +158,7 @@ struct Stats {
   // Winding of the meshes built with vertex normals under D3DCULL_CCW: their
   // first triangle's e1 x e2 along / against its vertex normals (since launch).
   std::atomic<uint32_t> windingAlong{0}, windingAgainst{0};
+  std::atomic<uint32_t> outlineHulls{0}; // inside-out black model shells made camera-only
 } g_stats;
 
 // CPU time accounting (microseconds), reset with the statistics.
@@ -292,8 +294,172 @@ struct CachedMesh {
   uint64_t lastFrame = 0;
   uint32_t bones = 0; // skinned: bone matrices the mesh indexes (0 = rigid)
   uint64_t geometry = 0; // dxvk::geometryHash of the draw that built it
+  bool insideOut = false; // g_builtInsideOut when it was built
+  remixapi_MeshHandle hull = nullptr; // g_builtHull when it was built
 };
 std::unordered_map<uint64_t, CachedMesh> g_meshes;
+// buildMesh's last mesh is a shell seen from its inside: the faces D3D shows
+// (D3DCULL_CCW) look toward the mesh's middle, as a room's walls do, or the
+// inverted hull a cel-shaded model draws its outline with (render thread).
+// From the triangles' own winding: sum of (centre - mesh centre) . (e1 x e2),
+// which is negative for a surface seen from outside (faceNormalSign), over
+// twice its area times its extent.
+bool g_builtInsideOut = false;
+// Whether buildMesh's last call read the mesh in full: a refresh of vertices
+// alone measures nothing, and leaves g_builtInsideOut another mesh's (a face
+// refreshed after a decal's mesh was built lost its outline's mark, and its
+// outline hull shadowed it again until the decals were cleared).
+bool g_builtInFull = false;
+constexpr float kInsideOutFlux = 0.01f;
+// OPENREMIX_PROXY_OUTLINE_HULLS=0: outline hulls stay surfaces like any other.
+bool outlineHullsEnabled() {
+  static const bool on = [] {
+    char v[8] = {};
+    return !(GetEnvironmentVariableA("OPENREMIX_PROXY_OUTLINE_HULLS", v, sizeof(v)) && v[0] == '0');
+  }();
+  return on;
+}
+// A model that keeps its outline hull in the mesh it outlines (one material:
+// Stylized Teto): buildMesh takes the hull's triangles out of the mesh, and
+// hands a cached build (not a refresh) a mesh of them for a camera-only
+// instance (see Instance::cameraOnly); other builds draw the model without
+// its outline. A hull's triangles are of one colour, each on a single point
+// of the texture (its black patch); the part of the mesh they make up, by
+// their vertices' positions, is inside out (as g_builtInsideOut) and lies
+// around a textured part that is not, of its size: the one it outlines. A
+// model coloured from a palette has such triangles seen from outside, and a
+// black bowl behind an iris or a mouth's inside are inside out around nothing
+// (taken for hulls, the eyes showed what is behind them).
+remixapi_MeshHandle g_builtHull = nullptr;
+std::atomic<uint32_t> g_hullsSplit{0}, g_hullTriangles{0};
+constexpr uint32_t kHullMinTriangles = 32;
+constexpr float kHullFlux = 0.003f, kHullTexel = 1e-3f, kHullFit = 0.15f;
+
+// The parts some of a mesh's triangles make up (`first`: each one's first
+// index in `indices`), vertices at one position being one vertex.
+struct ShellPart {
+  double centre[3] = {0, 0, 0}, low[3] = {1e30, 1e30, 1e30}, high[3] = {-1e30, -1e30, -1e30};
+  double flux = 0, area = 0; // as g_builtInsideOut's
+  uint32_t triangles = 0;
+  bool hull = false;
+  double extent() const { return std::max({high[0] - low[0], high[1] - low[1], high[2] - low[2]}); }
+};
+template <typename Vertices>
+std::vector<ShellPart> shellParts(const Vertices &vertices, const std::vector<uint32_t> &indices,
+                                  const std::vector<uint32_t> &first, std::vector<uint32_t> &partOf) {
+  struct Key {
+    uint32_t bits[3];
+    bool operator==(const Key &o) const { return !std::memcmp(bits, o.bits, sizeof(bits)); }
+  };
+  struct KeyHash {
+    size_t operator()(const Key &k) const { return size_t(fnv(k.bits, sizeof(k.bits), 0x68756c6cull)); }
+  };
+  std::unordered_map<Key, uint32_t, KeyHash> welded;
+  welded.reserve(first.size() * 2);
+  std::vector<uint32_t> parent, corner(first.size() * 3);
+  const auto find = [&](uint32_t v) {
+    while (parent[v] != v)
+      v = parent[v] = parent[parent[v]];
+    return v;
+  };
+  for (size_t t = 0; t < first.size(); ++t)
+    for (int k = 0; k < 3; ++k) {
+      Key key;
+      std::memcpy(key.bits, vertices[indices[first[t] + k]].position, sizeof(key.bits));
+      const auto [it, added] = welded.try_emplace(key, uint32_t(parent.size()));
+      if (added)
+        parent.push_back(it->second);
+      corner[t * 3 + k] = it->second;
+    }
+  for (size_t t = 0; t < first.size(); ++t)
+    for (int k = 1; k < 3; ++k)
+      parent[find(corner[t * 3 + k])] = find(corner[t * 3]);
+  std::unordered_map<uint32_t, uint32_t> number;
+  std::vector<ShellPart> parts;
+  partOf.resize(first.size());
+  for (size_t t = 0; t < first.size(); ++t) {
+    const auto [it, added] = number.try_emplace(find(corner[t * 3]), uint32_t(parts.size()));
+    if (added)
+      parts.emplace_back();
+    partOf[t] = it->second;
+    ShellPart &p = parts[it->second];
+    ++p.triangles;
+    for (int k = 0; k < 3; ++k)
+      for (int j = 0; j < 3; ++j) {
+        const double x = vertices[indices[first[t] + k]].position[j];
+        p.centre[j] += x;
+        p.low[j] = std::min(p.low[j], x);
+        p.high[j] = std::max(p.high[j], x);
+      }
+  }
+  for (ShellPart &p : parts)
+    for (double &c : p.centre)
+      c /= 3.0 * p.triangles;
+  for (size_t t = 0; t < first.size(); ++t) {
+    ShellPart &p = parts[partOf[t]];
+    const float *a = vertices[indices[first[t]]].position, *b = vertices[indices[first[t] + 1]].position,
+                *c = vertices[indices[first[t] + 2]].position;
+    const double e1[3] = {double(b[0]) - a[0], double(b[1]) - a[1], double(b[2]) - a[2]},
+                 e2[3] = {double(c[0]) - a[0], double(c[1]) - a[1], double(c[2]) - a[2]};
+    const double n[3] = {e1[1] * e2[2] - e1[2] * e2[1], e1[2] * e2[0] - e1[0] * e2[2], e1[0] * e2[1] - e1[1] * e2[0]};
+    for (int j = 0; j < 3; ++j)
+      p.flux += ((double(a[j]) + b[j] + c[j]) / 3 - p.centre[j]) * n[j];
+    p.area += std::sqrt(n[0] * n[0] + n[1] * n[1] + n[2] * n[2]);
+  }
+  return parts;
+}
+
+// The triangles of `indices` that are an outline hull, moved out into `hull`.
+template <typename Vertices>
+void splitOutlineHulls(const Vertices &vertices, std::vector<uint32_t> &indices, std::vector<uint32_t> &hull) {
+  if (indices.size() / 3 < kHullMinTriangles * 2)
+    return;
+  std::vector<uint32_t> flat, textured; // triangles on one point of the texture, and the others
+  for (size_t i = 0; i + 2 < indices.size(); i += 3) {
+    const float *a = vertices[indices[i]].texcoord, *b = vertices[indices[i + 1]].texcoord,
+                *c = vertices[indices[i + 2]].texcoord;
+    const bool point = std::abs(b[0] - a[0]) < kHullTexel && std::abs(b[1] - a[1]) < kHullTexel &&
+                       std::abs(c[0] - a[0]) < kHullTexel && std::abs(c[1] - a[1]) < kHullTexel;
+    (point ? flat : textured).push_back(uint32_t(i));
+  }
+  if (flat.size() < kHullMinTriangles || textured.size() < kHullMinTriangles)
+    return;
+  std::vector<uint32_t> flatPart, texturedPart;
+  std::vector<ShellPart> shells = shellParts(vertices, indices, flat, flatPart);
+  bool any = false;
+  for (const ShellPart &p : shells)
+    any |= p.triangles >= kHullMinTriangles && p.flux > 0;
+  if (!any)
+    return;
+  const std::vector<ShellPart> bodies = shellParts(vertices, indices, textured, texturedPart);
+  any = false;
+  for (ShellPart &h : shells) {
+    const double size = h.extent();
+    if (h.triangles < kHullMinTriangles || !(h.area > 0 && size > 0) || h.flux <= kHullFlux * h.area * size)
+      continue;
+    for (const ShellPart &b : bodies) {
+      bool fits = b.flux < 0;
+      for (int j = 0; j < 3 && fits; ++j)
+        fits = std::abs(h.low[j] - b.low[j]) <= kHullFit * size && std::abs(h.high[j] - b.high[j]) <= kHullFit * size;
+      if (fits) {
+        h.hull = any = true;
+        break;
+      }
+    }
+  }
+  if (!any)
+    return;
+  std::vector<uint8_t> out(indices.size() / 3, 0);
+  for (size_t t = 0; t < flat.size(); ++t)
+    out[flat[t] / 3] = shells[flatPart[t]].hull;
+  std::vector<uint32_t> kept;
+  kept.reserve(indices.size());
+  for (size_t i = 0; i + 2 < indices.size(); i += 3) {
+    auto &to = out[i / 3] ? hull : kept;
+    to.insert(to.end(), indices.begin() + i, indices.begin() + i + 3);
+  }
+  indices = std::move(kept);
+}
 // Flexed meshes (faces, see flexScale): one runtime mesh per draw whose
 // vertices are refreshed in place when the flex deltas change
 // (remixapi_MeshInfoDeformEXT), so the face stays the same mesh and
@@ -322,6 +488,7 @@ struct FlexMesh {
   uint32_t bones = 0;
   uint64_t geometry = 0;
   uint64_t builtFrame = ~0ull; // the frame its vertices were last refreshed (diagnostics)
+  bool insideOut = false; // g_builtInsideOut when it was last built
 };
 std::unordered_map<uint64_t, FlexMesh> g_flexMeshes;
 // Diagnostics: deforming instances submitted with a mesh refreshed this frame, and with an older one.
@@ -847,14 +1014,21 @@ void noteReplacementKey(uint64_t key, char kind = 'M') {
 // textures by XXH64 (rtx.useObsoleteHashOnTextureUpload), the hash its
 // mat_<hash> keys use too (materialFor's replacement): its mesh keys hold that
 // hash, and none of them matched with XXH3.
-uint64_t meshKeyTextureHash(const void *texture) {
-  if (!hl2rtxHashes())
-    return textureHash(texture);
+//
+// In the other games that is the draw's alternate key (Instance's
+// alternateHash, remixapi_InstanceReplacementKeysEXT): Garry's Mod runs mods
+// captured either way, the compatibility mod's own (its rtx.conf set the
+// option) and Half-Life 2 RTX's, mounted by RTXLauncher.
+uint64_t legacyTextureHash(const void *texture) {
   if (!texture)
     return 0;
   std::lock_guard<std::recursive_mutex> lock(g_textureLock);
   auto it = g_textures.find(texture);
   return it == g_textures.end() ? 0 : it->second->legacyHash;
+}
+
+uint64_t meshKeyTextureHash(const void *texture) {
+  return hl2rtxHashes() ? legacyTextureHash(texture) : textureHash(texture);
 }
 
 // Whether a D3D9 sampler state requests point (nearest) filtering (e.g. for
@@ -1268,6 +1442,14 @@ remixapi_MaterialHandle clampedMaterialFor(const void *texture, bool nearest = f
     remixapi_MaterialInfoPbrEXT diffuse = {};
     diffuse.sType = REMIXAPI_STRUCT_TYPE_MATERIAL_PBR_EXT;
     opaque.pNext = &diffuse;
+    // A mod's material for the texture (mat_<hash>, by the key ensureMaterial
+    // names) replaces this one as well: Half-Life 2 RTX's trash and stain
+    // overlays, which the engine samples clamped.
+    remixapi_MaterialInfoReplacementHashEXT replacement = {};
+    replacement.sType = REMIXAPI_STRUCT_TYPE_MATERIAL_INFO_REPLACEMENT_HASH_EXT;
+    replacement.materialHash = t.legacyHash;
+    if (t.legacyHash)
+      diffuse.pNext = &replacement;
     remixapi_MaterialInfo info = {};
     info.sType = REMIXAPI_STRUCT_TYPE_MATERIAL_INFO;
     info.pNext = &opaque;
@@ -2006,12 +2188,21 @@ struct Instance {
   remixapi_InstanceInfoBlendEXT blend;
   uint32_t categories;
   uint64_t replacementHash; // dxvk-remix mesh replacement key (0: none)
+  // The key with the texture's other hash (legacyTextureHash; 0: none), tried
+  // when no mod has the first.
+  uint64_t alternateHash = 0;
+  // remixapi_InstanceInfoEmissiveColorEXT: the material's $remixemissivecolor
+  // (linear; all zero: none).
+  float emissiveColor[3] = {};
+  // remixapi_InstanceInfoTransmittanceColorEXT: its $remixtransmittancecolor.
+  float transmittanceColor[3] = {};
   // remixapi_InstanceInfoTexcoordTransformEXT (g_drawTexcoord): scale, offset.
   float texcoord[4] = {1, 1, 0, 0};
   bool texcoordSet = false;
   bool persistent;          // mesh from static buffers (cached across frames)
   bool singleSided = false; // D3D culls its back faces (opaque models, blended draws by choice): not seen by any ray
   bool cameraCullBack = false; // D3D culls its back faces: hidden from the camera only
+  bool cameraOnly = false; // an outline hull: no shadow, light or bounce ray meets it
   std::vector<remixapi_Transform> bones; // skinned instances
   float transform[3][4];
   uint64_t view;
@@ -2672,10 +2863,38 @@ uint32_t paletteBone(uint32_t slot) {
 
 // The draw's bones as cModel's rows, and how many it can index: a shader
 // draw's registers (kMaxBones), a fixed-function draw's world matrices.
+#ifdef PROXY_GAME_GMOD
+// Garry's Mod, a model mounted from Half-Life 2 RTX (RTX Launcher's
+// Hl2RtxSoftwareVtx): that game's Remix mod skins its replacements by the
+// model's own bone numbers, where a Garry's Mod strip has a palette of its
+// own (up to the registers' 53 of them). Such a model's strips therefore load,
+// before their palette, every bone of the model in order, into matrix 1 each,
+// after loading the first three times as a mark; onLoadBoneMatrix reads that
+// off the shader API's LoadBoneMatrix calls (render thread). The draws that
+// follow are then skinned by the model's bones (g_modelBones), their vertices'
+// palette indices renumbered (g_paletteBone).
+constexpr uint32_t kMaxModelBones = 256;
+constexpr int kModelBoneMatrix = 1, kModelBoneMark = 3;
+float g_modelBones[kMaxModelBones * 12];
+uint32_t g_modelBoneCount = 0;         // of the run being read, or read last
+uint32_t g_paletteBone[kMaxBones] = {}; // palette index -> model bone
+bool g_modelBonesActive = false;       // for the draws until the next run
+enum class BoneRun { kPalette, kModelBones, kModelPalette } g_boneRun = BoneRun::kPalette;
+float g_lastBoneLoaded[12];
+int g_boneLoadsAlike = 0; // consecutive equal loads of kModelBoneMatrix
+bool g_drawnSinceBoneLoad = false;
+const float *boneRows(const Draw &d) {
+  return g_ffDraw ? g_ffDraw->bones : g_modelBonesActive ? g_modelBones
+         : g_studioBoneCount ? g_studioBones.data() : d.vsConstants + kRegModel * 4;
+}
+uint32_t boneLimit() { return g_ffDraw ? g_ffDraw->boneRows : g_modelBonesActive ? g_modelBoneCount
+         : g_studioBoneCount ? g_studioBoneCount : kMaxBones; }
+#else
 const float *boneRows(const Draw &d) {
   return g_ffDraw ? g_ffDraw->bones : g_studioBoneCount ? g_studioBones.data() : d.vsConstants + kRegModel * 4;
 }
 uint32_t boneLimit() { return g_ffDraw ? g_ffDraw->boneRows : g_studioBoneCount ? g_studioBoneCount : kMaxBones; }
+#endif
 // Fixed-function draws (fixed_function.h): what they were, what was made of
 // them, per statistics interval.
 struct FixedFunctionStats {
@@ -2881,6 +3100,10 @@ void captureUi(const Draw &d) {
       maskGroup = stencilReader(value + 1);
   }
   remixapi_UITextureHandle texture = 0;
+  // A model view's target (an icon an addon rendered, shown on the HUD) is
+  // read back while 2D draws show it.
+  if (d.texture0Target)
+    d3d::requestModelViewTexture(d.texture0);
   if (d.texture0 && !(texture = uiTextureFor(d.texture0))) {
     ++g_stats.uiNoTexture; // render-target sampling (post-processing): not UI
     // A halo's blurred image, composited once per pass outside the sources.
@@ -2897,6 +3120,7 @@ void captureUi(const Draw &d) {
   }
   // Indices first (the declared vertex range may cover a whole buffer).
   std::vector<uint32_t> indices;
+  bool lines = false;
   auto index = [&](uint32_t i, uint32_t &out) {
     const uint64_t at = uint64_t(d.startIndex + i) * (d.indices.is32 ? 4 : 2);
     if (at + (d.indices.is32 ? 4 : 2) > d.indices.size)
@@ -2922,6 +3146,17 @@ void captureUi(const Draw &d) {
         std::swap(a, b);
       indices.insert(indices.end(), {a, b, c});
     }
+  } else if (d.type == D3DPT_LINELIST || d.type == D3DPT_LINESTRIP) {
+    // Lines (surface.DrawLine, DrawOutlinedRect's kin): their ends here, each
+    // a pixel-wide quad below.
+    const uint32_t step = d.type == D3DPT_LINELIST ? 2 : 1;
+    for (uint32_t i = 0; i < d.primCount; ++i) {
+      uint32_t a, b;
+      if (!index(i * step, a) || !index(i * step + 1, b))
+        return;
+      indices.insert(indices.end(), {a, b});
+    }
+    lines = true;
   } else {
     return;
   }
@@ -3037,6 +3272,38 @@ void captureUi(const Draw &d) {
 #endif
     }
   }
+  if (lines) {
+    // Each line as a quad a pixel wide: its ends moved half a pixel to either
+    // side, with the ends' own colours and texture coordinates.
+    std::vector<uint32_t> quads;
+    quads.reserve(indices.size() * 3);
+    for (size_t i = 0; i + 1 < indices.size(); i += 2) {
+      const remixapi_UIVertex a = g_uiVertices[base + indices[i] - low];
+      remixapi_UIVertex b = g_uiVertices[base + indices[i + 1] - low];
+      float nx = -(b.y - a.y), ny = b.x - a.x;
+      const float length = std::sqrt(nx * nx + ny * ny);
+      if (!std::isfinite(length))
+        continue;
+      if (length > 1e-4f)
+        nx *= .5f / length, ny *= .5f / length;
+      else
+        nx = .5f, ny = 0, b.y += 1; // a point: a pixel
+      const uint32_t first = uint32_t(g_uiVertices.size()) - base + low;
+      for (const remixapi_UIVertex &end : {a, b})
+        for (float side : {1.f, -1.f}) {
+          remixapi_UIVertex v = end;
+          v.x += nx * side, v.y += ny * side;
+          g_uiVertices.push_back(v);
+        }
+      quads.insert(quads.end(), {first, first + 1, first + 2, first + 1, first + 3, first + 2});
+    }
+    indices.swap(quads);
+    if (indices.empty()) {
+      g_uiVertices.resize(base);
+      return;
+    }
+    ++g_stats.uiLines;
+  }
   remixapi_UIDrawCommand command = {};
   command.textureId = texture;
   command.flags = uiBlendFlags(d);
@@ -3059,6 +3326,91 @@ void captureUi(const Draw &d) {
   g_uiCommandMasks.push_back({maskGroup, maskOutside});
   ++g_stats.uiDraws;
 }
+
+} // namespace
+
+// Model views (remix_output.h): the frame before drew a world.
+bool g_worldViewsBefore = false;
+std::atomic<uint32_t> g_modelViewImages{0}, g_modelViewQuads{0};
+
+bool modelView(bool apart) {
+  if (!g_ready || !g_shaderApi || g_worldLists > 0 || g_portalWorldLists > 0)
+    return false;
+  float view[16], projection[16];
+  getMatrix(kMatrixView, view);
+  getMatrix(kMatrixProjection, projection);
+  if (!(std::fabs(std::fabs(projection[11]) - 1.0f) < 1e-3f && std::fabs(projection[15]) < 1e-3f))
+    return false;
+  // Camera-space draws (see CameraSpace) belong to the view before them.
+  bool identity = true;
+  for (int i = 0; i < 16 && identity; ++i)
+    identity = std::fabs(view[i] - (i % 5 == 0 ? 1.0f : 0.0f)) < 1e-6f;
+  if (identity)
+    return false;
+  // No world yet in a frame that follows one with a world: the scene's own
+  // draws before its world lists.
+  // (Apart from the scene's views it is one all the same: a spawn icon is
+  // drawn before the frame's scene, in a corner of the back buffer.)
+  if (g_worldViews.empty())
+    return apart || !g_worldViewsBefore;
+  if (projection[11] < 0) // as world views are stored: left-handed
+    for (int r = 0; r < 4; ++r)
+      view[r * 4 + 2] = -view[r * 4 + 2];
+  for (const WorldView &w : g_worldViews)
+    if (sameRotation(view, w.view))
+      return false;
+  return true;
+}
+
+bool insideWorldLists() { return g_worldLists > 0 || g_portalWorldLists > 0; }
+
+bool modelViewImage(uint64_t id, uint32_t width, uint32_t height, const uint8_t *bgra, uint32_t pitch, bool update) {
+  if (!g_ready || !bgra || !width || !height)
+    return false;
+  ++g_modelViewImages;
+  static const auto updateRegion = reinterpret_cast<PFN_remixapi_UpdateUITextureRegionEXT>(
+      GetProcAddress(game::runtimeModule(), "remixapi_UpdateUITextureRegionEXT"));
+  if (update && updateRegion &&
+      updateRegion(id, 0, 0, width, height, REMIXAPI_FORMAT_B8G8R8A8_UNORM, bgra, pitch) == REMIXAPI_ERROR_CODE_SUCCESS)
+    return true;
+  std::vector<uint8_t> pixels(size_t(width) * height * 4);
+  for (uint32_t y = 0; y < height; ++y)
+    std::memcpy(pixels.data() + size_t(y) * width * 4, bgra + size_t(y) * pitch, size_t(width) * 4);
+  return g_api.RegisterUITexture(id, width, height, REMIXAPI_FORMAT_B8G8R8A8_UNORM, pixels.data(), pixels.size()) ==
+         REMIXAPI_ERROR_CODE_SUCCESS;
+}
+
+void freeModelViewImage(uint64_t id) {
+  if (g_ready)
+    g_api.FreeUITexture(id);
+}
+
+void drawModelViewImage(uint64_t id, float x0, float y0, float x1, float y1) {
+  if (!g_ready || !g_displayWidth || !g_displayHeight)
+    return;
+  const uint32_t base = uint32_t(g_uiVertices.size());
+  const float corners[4][4] = {{x0, y0, 0, 0}, {x1, y0, 1, 0}, {x1, y1, 1, 1}, {x0, y1, 0, 1}};
+  for (const auto &c : corners) {
+    remixapi_UIVertex v = {};
+    v.x = c[0], v.y = c[1], v.u = c[2], v.v = c[3];
+    v.color = 0xffffffff;
+    g_uiVertices.push_back(v);
+  }
+  remixapi_UIDrawCommand command = {};
+  command.textureId = id;
+  // The image's colour is already times its coverage (ONE, INVSRCALPHA).
+  command.flags = REMIXAPI_UI_NATIVE_CUSTOM_BLEND | 1u << REMIXAPI_UI_NATIVE_SRC_BLEND_SHIFT |
+                  7u << REMIXAPI_UI_NATIVE_DST_BLEND_SHIFT;
+  command.indexCount = 6;
+  command.indexOffset = uint32_t(g_uiIndices.size());
+  for (uint32_t i : {0u, 1u, 2u, 0u, 2u, 3u})
+    g_uiIndices.push_back(base + i);
+  g_uiCommands.push_back(command);
+  g_uiCommandMasks.push_back({-1, false});
+  ++g_modelViewQuads;
+}
+
+namespace {
 
 // What a model draw's vertex shader declares (its constant table, read once
 // per shader object): where cFlexScale and the eye shaders' iris projection
@@ -3202,6 +3554,7 @@ remixapi_MeshHandle buildMesh(const Draw &d, uint64_t hash, uint32_t bonesPerVer
                               const float *eyeProjection = nullptr, bool refresh = false,
                               float eyeScale = 1, RefreshTopology *topology = nullptr) {
   Timer timer(g_usBuild, &g_totalUs[1]);
+  g_builtInFull = false;
   const BuildKind kind = std::exchange(g_buildKind, kBuildCached);
   Timer kindTimer(g_usBuildKind[kind]);
   g_buildCalls[kind].fetch_add(1, std::memory_order_relaxed);
@@ -3553,7 +3906,13 @@ remixapi_MeshHandle buildMesh(const Draw &d, uint64_t hash, uint32_t bonesPerVer
       for (uint32_t k = 0; k < bonesPerVertex; ++k)
         w[k] = sum > 0 ? w[k] / sum : (k == 0 ? 1.0f : 0.0f);
       for (uint32_t k = 0; k < bonesPerVertex; ++k) {
+#ifdef PROXY_GAME_GMOD
+        // A palette index, as a bone of the model (onLoadBoneMatrix).
+        const uint32_t bone = !bi ? 0 : g_modelBonesActive ? g_paletteBone[std::min<uint32_t>(bi[k], kMaxBones - 1)]
+                                                           : paletteBone(bi[k]);
+#else
         const uint32_t bone = paletteBone(bi ? bi[k] : 0);
+#endif
         weights[size_t(v) * bonesPerVertex + k] = w[k];
         bones[size_t(v) * bonesPerVertex + k] = bone;
         maxBone = std::max(maxBone, bone);
@@ -3608,6 +3967,45 @@ remixapi_MeshHandle buildMesh(const Draw &d, uint64_t hash, uint32_t bonesPerVer
       ++g_stats.windingAlong;
     else if (along < 0)
       ++g_stats.windingAgainst;
+  }
+  g_builtInsideOut = false;
+  g_builtInFull = true;
+  if (d.cullMode == D3DCULL_CCW && indices.size() >= 12) {
+    double centre[3] = {0, 0, 0}, low[3] = {1e30, 1e30, 1e30}, high[3] = {-1e30, -1e30, -1e30};
+    for (const auto index : indices)
+      for (int j = 0; j < 3; ++j) {
+        const double p = vertices[index].position[j];
+        centre[j] += p;
+        low[j] = std::min(low[j], p);
+        high[j] = std::max(high[j], p);
+      }
+    for (double &c : centre)
+      c /= double(indices.size());
+    double flux = 0, area = 0;
+    for (size_t i = 0; i + 2 < indices.size(); i += 3) {
+      const float *a = vertices[indices[i]].position, *b = vertices[indices[i + 1]].position,
+                  *c = vertices[indices[i + 2]].position;
+      const double e1[3] = {double(b[0]) - a[0], double(b[1]) - a[1], double(b[2]) - a[2]},
+                   e2[3] = {double(c[0]) - a[0], double(c[1]) - a[1], double(c[2]) - a[2]};
+      const double n[3] = {e1[1] * e2[2] - e1[2] * e2[1], e1[2] * e2[0] - e1[0] * e2[2], e1[0] * e2[1] - e1[1] * e2[0]};
+      for (int j = 0; j < 3; ++j)
+        flux += ((double(a[j]) + b[j] + c[j]) / 3 - centre[j]) * n[j];
+      area += std::sqrt(n[0] * n[0] + n[1] * n[1] + n[2] * n[2]);
+    }
+    const double extent = std::max({high[0] - low[0], high[1] - low[1], high[2] - low[2]});
+    g_builtInsideOut = std::isfinite(flux) && area > 0 && extent > 0 && flux > kInsideOutFlux * area * extent;
+  }
+  // An outline hull inside the mesh (g_builtHull). Not of a mesh that is
+  // lifted or coloured (decals, effects), nor where the hulls stay surfaces.
+  std::vector<uint32_t> hullIndices;
+  g_builtHull = nullptr;
+  if (d.cullMode == D3DCULL_CCW && !g_builtInsideOut && (bonesPerVertex || kind == kBuildFlex) && normalOffset == 0 && !vertexColors &&
+      !eyeProjection && outlineHullsEnabled()) {
+    splitOutlineHulls(vertices, indices, hullIndices);
+    if (!hullIndices.empty()) {
+      ++g_hullsSplit;
+      g_hullTriangles += uint32_t(hullIndices.size() / 3);
+    }
   }
   if (normalOffset != 0) {
     // Vertex normal where present, else the summed face normals.
@@ -3746,6 +4144,14 @@ remixapi_MeshHandle buildMesh(const Draw &d, uint64_t hash, uint32_t bonesPerVer
     return nullptr;
   }
   ++g_stats.created;
+  if (!hullIndices.empty() && !refresh && !topology && kind == kBuildCached) {
+    surface.indices_values = hullIndices.data();
+    surface.indices_count = hullIndices.size();
+    info.hash = fnv(&info.hash, sizeof(info.hash), 0x6f75746c696e65ull) | 1;
+    info.pNext = nullptr;
+    if (g_api.CreateMesh(&info, &g_builtHull) != REMIXAPI_ERROR_CODE_SUCCESS)
+      g_builtHull = nullptr;
+  }
   if (topology) {
     *topology = {};
     if (simple)
@@ -6903,6 +7309,9 @@ void onFixedFunctionDraw(const Draw &d) {
 }
 
 void onDraw(const Draw &d) {
+#ifdef PROXY_GAME_GMOD
+  g_drawnSinceBoneLoad = true; // the next bone load starts a strip (onLoadBoneMatrix)
+#endif
   if (d.fixedFunction && !d.fixedFunctionConverted)
     return onFixedFunctionDraw(d);
   // Paint drawn additively: a lit surface material with $decal, $translucent
@@ -7127,7 +7536,18 @@ void onDraw(const Draw &d) {
 #else
     const bool refract = refractSprite && d.textureTargets;
 #endif
-    if (hostpass::wants(d) && (!perspective || custom || refract) && hostpass::recordDraw(d, projection))
+    // Not a stencil-tested composite onto the frame: a host pass has no
+    // stencil, and the path below knows the group the draw is limited to
+    // (StencilGroup). halo.lua's blurred image, laid outside the entities'
+    // silhouettes (NOTEQUAL) once per pass, was replayed over the whole
+    // screen, and what it blurred was a copy of the path-traced frame rather
+    // than the halo's colour on black: the frame added to itself, the
+    // entities included, while the player looked at a prop. It is the
+    // runtime's halo, as without host passes.
+    const bool stencilComposite = d.mainTarget && !d.target && d.stencil && d.stencilFunc != D3DCMP_ALWAYS && !custom;
+    g_stats.hostStencilComposites += stencilComposite && hostpass::wants(d);
+    if (hostpass::wants(d) && !stencilComposite && (!perspective || custom || refract) &&
+        hostpass::recordDraw(d, projection))
       return;
     // A screenspace_general material's own shaders on scene geometry (an
     // addon's water: Flood the world draws a flat grid its vertex shader
@@ -7234,10 +7654,11 @@ void onDraw(const Draw &d) {
   // rtx.conf texture categories, by the base texture's dxvk hash.
   const uint64_t baseTextureHash = textureHash(d.texture0);
   const uint64_t keyTextureHash = meshKeyTextureHash(d.texture0);
+  const uint64_t legacyKeyHash = legacyTextureHash(d.texture0);
   categories |= categories::lookup(baseTextureHash);
-  // (Half-Life 2 RTX's rtx.conf may list the XXH64 hash: see meshKeyTextureHash.)
-  if (keyTextureHash != baseTextureHash)
-    categories |= categories::lookup(keyTextureHash);
+  // (An rtx.conf may list the XXH64 hash: see legacyTextureHash.)
+  if (legacyKeyHash && legacyKeyHash != baseTextureHash)
+    categories |= categories::lookup(legacyKeyHash);
   if (categories & (REMIXAPI_INSTANCE_CATEGORY_BIT_IGNORE | REMIXAPI_INSTANCE_CATEGORY_BIT_HIDDEN)) {
     ++g_stats.ignored;
     return;
@@ -7346,6 +7767,16 @@ void onDraw(const Draw &d) {
         fclose(f);
       }
   }
+#ifdef PROXY_GAME_PORTAL2
+  // Portal 2 tells the player's own model by its materials and where it
+  // stands (Instance::playerModel: reflection-only near the eye). An rtx.conf
+  // left by an RTX Remix install of the game lists Chell's textures and the
+  // portal gun's as player model textures, the view model's among them (it
+  // shares the world model's): those draws went, the gun in the hands too.
+  if (portal2::enabled())
+    categories &= ~uint32_t(REMIXAPI_INSTANCE_CATEGORY_BIT_THIRD_PERSON_PLAYER_BODY |
+                            REMIXAPI_INSTANCE_CATEGORY_BIT_THIRD_PERSON_PLAYER_MODEL);
+#endif
   if (categories & (REMIXAPI_INSTANCE_CATEGORY_BIT_THIRD_PERSON_PLAYER_BODY |
                     REMIXAPI_INSTANCE_CATEGORY_BIT_THIRD_PERSON_PLAYER_MODEL)) {
     // l4d2-rtx's player body for first-person shadows. The runtime has no
@@ -8085,7 +8516,8 @@ void onDraw(const Draw &d) {
   remixapi_MeshHandle mesh = nullptr;
   uint32_t boneCount = 0;
   uint64_t geometry = 0;
-  bool faceNormals = false, meshBuilt = false;
+  bool faceNormals = false, meshBuilt = false, insideOut = false;
+  remixapi_MeshHandle hullMesh = nullptr;
   uint64_t meshBuiltFrame = ~0ull;
   if (flexTracked) {
     FlexMesh &f = g_flexMeshes[flexHash];
@@ -8099,6 +8531,8 @@ void onDraw(const Draw &d) {
         f.content = flexContent;
         f.bones = boneCount;
         f.builtFrame = g_frame;
+        if (g_builtInFull)
+          f.insideOut = g_builtInsideOut;
         if (!f.geometry)
           f.geometry = timedGeometryHash(d);
         ++g_stats.flexRefreshed;
@@ -8114,6 +8548,7 @@ void onDraw(const Draw &d) {
     boneCount = f.bones;
     meshBuiltFrame = f.builtFrame;
     geometry = f.geometry;
+    insideOut = f.insideOut;
   } else if (transientDraw) {
     // Dynamic buffers are rewritten every frame: build, draw once, destroy.
     // (Decals on the world, on displacements and on models all come this
@@ -8140,6 +8575,8 @@ void onDraw(const Draw &d) {
     mesh = it->second.handle;
     boneCount = it->second.bones;
     geometry = it->second.geometry;
+    insideOut = it->second.insideOut;
+    hullMesh = it->second.hull;
     it->second.lastFrame = g_frame;
     ++g_stats.cacheHits;
   } else {
@@ -8151,7 +8588,9 @@ void onDraw(const Draw &d) {
     }
     meshBuilt = true;
     geometry = timedGeometryHash(d);
-    g_meshes[hash] = {mesh, g_frame, boneCount, geometry};
+    insideOut = g_builtInsideOut;
+    hullMesh = g_builtHull;
+    g_meshes[hash] = {mesh, g_frame, boneCount, geometry, insideOut, hullMesh};
     {
       std::lock_guard<std::mutex> lock(g_transientSampleLock);
       const char *name = engine_materials::currentName();
@@ -8470,6 +8909,28 @@ void onDraw(const Draw &d) {
     return GetEnvironmentVariableA("OPENREMIX_PROXY_CULL_BACKFACES_MODELS", v, sizeof(v)) && v[0] == '1';
   }();
   inst.cameraCullBack = cullModels && !d.blend && !inst.singleSided && d.cullMode == D3DCULL_CCW;
+  // A cel-shaded model's outline: a black copy of each part, turned inside
+  // out and drawn a little larger, of which D3D shows the far side around the
+  // part's silhouette. Its near side, culled, faces the part it wraps: every
+  // shadow and bounce ray leaving the model met it, and the model was black
+  // ([ZZZ] Caesar King's "toon" meshes). Only the camera sees it
+  // (remixapi_InstanceInfoCameraOnlyEXT); OPENREMIX_PROXY_OUTLINE_HULLS=0
+  // leaves it a surface like any other. A hull is black, or its material is
+  // called an outline (Stylized Miku's, in the colours of what it outlines);
+  // a mouth's inside or a room's is inside out too, and stays a surface.
+  if (outlineHullsEnabled() && insideOut && inst.singleSided && !d.blend && bound.known &&
+      nameStarts(bound.shader, "vertexlitgeneric")) {
+    std::string base = engine_materials::currentTextureName("$basetexture");
+    std::transform(base.begin(), base.end(), base.begin(), [](unsigned char c) { return char(std::tolower(c)); });
+    const float luminance = base.empty() ? -1 : bsp::textureLuminance(base);
+    std::string material = engine_materials::currentName();
+    std::transform(material.begin(), material.end(), material.begin(),
+                   [](unsigned char c) { return char(std::tolower(c)); });
+    const size_t leaf = material.find_last_of("/\\");
+    inst.cameraOnly = (luminance >= 0 && luminance < 0.02f) ||
+                      material.find("outline", leaf == std::string::npos ? 0 : leaf) != std::string::npos;
+    g_stats.outlineHulls += inst.cameraOnly;
+  }
   inst.categories = categories;
   // Half-Life 2 RTX's key for a model's draw: its strip's in that engine.
   uint64_t keyGeometry = geometry;
@@ -8477,8 +8938,10 @@ void onDraw(const Draw &d) {
     if (const uint64_t strip = hl2rtxModelGeometry(d, geometry))
       keyGeometry = strip;
   inst.replacementHash = keyGeometry ? keyGeometry ^ keyTextureHash : 0;
+  inst.alternateHash = geometry && legacyKeyHash && legacyKeyHash != keyTextureHash ? geometry ^ legacyKeyHash : 0;
   inst.persistent = !transientDraw;
   noteReplacementKey(inst.replacementHash);
+  noteReplacementKey(inst.alternateHash, 'A');
   {
     // Dev aid (OPENREMIX_PROXY_DUMP_KEYS=1): what a draw's key is made of, once
     // a key (D key geometry texture | position index descriptor hashes | index
@@ -8521,6 +8984,27 @@ void onDraw(const Draw &d) {
       }
     }
   }
+  // $remixemissivecolor: the colour a mod's replacement of this draw emits
+  // in place of its own, for a material whose game chooses it at run time (a
+  // proxy writes it: Garry's Mod's PlayerWeaponColor on the physics gun).
+  // Not a shader's parameter: a material names it to ask for this. As the
+  // engine's colours, gamma: only its ratios count, the brightness is the
+  // replacement's.
+  // $remixtransmittancecolor: likewise the colour of the replacement's glass.
+  auto replacementColor = [](const char *name, float out[3]) {
+    float color[3];
+    if (!engine_materials::currentVector(name, color))
+      return false;
+    const float peak = std::max({color[0], color[1], color[2]});
+    if (!(peak > 0))
+      return false;
+    for (int c = 0; c < 3; ++c)
+      out[c] = std::pow(std::max(color[c], 0.0f) / peak, 2.2f);
+    return true;
+  };
+  const bool emissiveColored = replacementColor("$remixemissivecolor", inst.emissiveColor);
+  const bool glassColored = replacementColor("$remixtransmittancecolor", inst.transmittanceColor);
+  g_stats.emissiveColored += emissiveColored || glassColored;
   inst.texture0 = d.texture0;
   if (boneCount > 1) {
     // Bone matrices map the bind pose straight to world space.
@@ -8535,6 +9019,11 @@ void onDraw(const Draw &d) {
     // So with this engine's draws: the model's every bone (see g_boneRemap).
     if (g_studioBoneCount)
       sent = std::max(sent, g_studioBoneCount);
+#ifdef PROXY_GAME_GMOD
+    // Likewise all of a mounted Half-Life 2 RTX model's (onLoadBoneMatrix).
+    if (g_modelBonesActive)
+      sent = std::max(sent, g_modelBoneCount);
+#endif
     inst.bones.resize(sent);
     std::memcpy(inst.bones.data(), boneRows(d), sent * sizeof(remixapi_Transform));
     static const float identity[3][4] = {{1, 0, 0, 0}, {0, 1, 0, 0}, {0, 0, 1, 0}};
@@ -8549,6 +9038,9 @@ void onDraw(const Draw &d) {
       std::memcpy(inst.transform, d.vsConstants + kRegModel * 4, sizeof(inst.transform));
     g_stats.rigidModels += boneCount == 1;
   }
+#ifdef PROXY_GAME_GMOD
+  g_stats.modelBoneDraws += boneCount && g_modelBonesActive;
+#endif
   inst.view = instanceView;
   inst.offTarget = !d.mainTarget;
   inst.primitives = d.primCount;
@@ -8763,6 +9255,15 @@ void onDraw(const Draw &d) {
     }
 #endif
   g_instances.push_back(inst);
+  // The mesh's outline hull (g_builtHull): the same draw, for the camera only.
+  if (hullMesh && !inst.rasterOnly) {
+    Instance outline = inst;
+    outline.mesh = hullMesh;
+    outline.cameraOnly = true;
+    outline.replacementHash = outline.alternateHash = 0;
+    g_instances.push_back(outline);
+    ++g_stats.outlineHulls;
+  }
   // Eyes (Source's Eyes shader; not EyeRefract): the draw above is the eyeball
   // with its sclera texture, sampler 0. The iris and pupil are a second
   // texture (sampler 1) the pixel shader lays over it by its alpha, at
@@ -8829,6 +9330,48 @@ void onDraw(const Draw &d) {
     view.ambientUp.push_back({d.vsConstants[kRegAmbientUp * 4], d.vsConstants[kRegAmbientUp * 4 + 1],
                               d.vsConstants[kRegAmbientUp * 4 + 2]});
   ++g_stats.accepted;
+}
+
+void onLoadBoneMatrix(int bone, const float *matrix) {
+#ifdef PROXY_GAME_GMOD
+  if (!matrix)
+    return;
+  if (g_drawnSinceBoneLoad) { // a strip's first load
+    g_drawnSinceBoneLoad = false;
+    g_modelBonesActive = false;
+    g_boneRun = BoneRun::kPalette;
+    g_boneLoadsAlike = 0;
+  }
+  if (g_boneRun == BoneRun::kModelBones) {
+    if (bone == kModelBoneMatrix && g_modelBoneCount < kMaxModelBones) {
+      std::memcpy(g_modelBones + size_t(g_modelBoneCount++) * 12, matrix, 12 * sizeof(float));
+      return;
+    }
+    g_boneRun = BoneRun::kModelPalette;
+    g_modelBonesActive = g_modelBoneCount > 0;
+    std::fill(std::begin(g_paletteBone), std::end(g_paletteBone), 0u);
+  }
+  if (g_boneRun == BoneRun::kModelPalette) {
+    // The palette's matrix is one of the model's bones, loaded again.
+    if (bone >= 0 && bone < int(kMaxBones))
+      for (uint32_t i = 0; i < g_modelBoneCount; ++i)
+        if (!std::memcmp(g_modelBones + size_t(i) * 12, matrix, 12 * sizeof(float))) {
+          g_paletteBone[bone] = i;
+          break;
+        }
+    return;
+  }
+  g_boneLoadsAlike = bone != kModelBoneMatrix                                                      ? 0
+                     : g_boneLoadsAlike && !std::memcmp(g_lastBoneLoaded, matrix, sizeof(g_lastBoneLoaded)) ? g_boneLoadsAlike + 1
+                                                                                                    : 1;
+  std::memcpy(g_lastBoneLoaded, matrix, sizeof(g_lastBoneLoaded));
+  if (g_boneLoadsAlike == kModelBoneMark) {
+    g_boneRun = BoneRun::kModelBones;
+    g_modelBoneCount = 0;
+  }
+#else
+  (void)bone, (void)matrix;
+#endif
 }
 
 void onSetLights(int count, const void *lights) {
@@ -9267,6 +9810,7 @@ void discardFrame() {
   g_stencilMasksAssigned = false;
   g_views.clear();
   g_cameraSpace.valid = false;
+  g_worldViewsBefore = !g_worldViews.empty();
   g_worldViews.clear();
   g_portalViews.clear();
   g_viewOrder = 0;
@@ -9895,6 +10439,12 @@ void onPresent() {
         // the sky camera does (the runtime lights no SKY sprite): the cells
         // that light sprites are around the camera and do not reach it.
         inst.spriteFlags &= ~uint32_t(REMIXAPI_SPRITE_LIT_EXT);
+        // A glow drawn there without a depth test (a map's own sun sprite,
+        // rendermode 3) is over the skybox only: the engine draws the map
+        // over that view afterwards. Moved into the world it is behind the
+        // map, so the map's depth hides it (it showed through every wall).
+        if (inst.rasterOnly)
+          inst.depthTest = true;
         ++g_skyMoved;
       }
       if (role == Role::ViewModel && !rasterViewModel) {
@@ -10006,10 +10556,29 @@ void onPresent() {
       remixapi_InstanceInfoBlendEXT blend = inst.blend;
       blend.pNext = inst.material ? static_cast<void *>(&material)
                                   : (inst.bones.empty() ? tail : static_cast<void *>(&bones));
+      remixapi_InstanceInfoEmissiveColorEXT emissive = {};
+      emissive.sType = REMIXAPI_STRUCT_TYPE_INSTANCE_INFO_EMISSIVE_COLOR_EXT;
+      emissive.color = {inst.emissiveColor[0], inst.emissiveColor[1], inst.emissiveColor[2]};
+      emissive.pNext = blend.pNext;
+      if (inst.emissiveColor[0] > 0 || inst.emissiveColor[1] > 0 || inst.emissiveColor[2] > 0)
+        blend.pNext = &emissive;
+      remixapi_InstanceInfoTransmittanceColorEXT glass = {};
+      glass.sType = REMIXAPI_STRUCT_TYPE_INSTANCE_INFO_TRANSMITTANCE_COLOR_EXT;
+      glass.color = {inst.transmittanceColor[0], inst.transmittanceColor[1], inst.transmittanceColor[2]};
+      glass.pNext = blend.pNext;
+      if (inst.transmittanceColor[0] > 0 || inst.transmittanceColor[1] > 0 || inst.transmittanceColor[2] > 0)
+        blend.pNext = &glass;
       remixapi_InstanceInfoReplacementHashEXT replacement = {};
       replacement.sType = REMIXAPI_STRUCT_TYPE_INSTANCE_INFO_REPLACEMENT_HASH_EXT;
       replacement.pNext = &blend;
       replacement.meshHash = inst.replacementHash;
+      remixapi_InstanceReplacementKeysEXT alternates = {};
+      alternates.sType = REMIXAPI_STRUCT_TYPE_INSTANCE_REPLACEMENT_KEYS_EXT;
+      alternates.pNext = &blend;
+      alternates.count = 1;
+      alternates.keys = &inst.alternateHash;
+      if (inst.alternateHash)
+        replacement.pNext = &alternates;
       // World brushes (static buffers, identity transform, opaque) are static
       // instances: the runtime keeps them in its static acceleration structure
       // (with rtx.native.pathtrace.combinedTlas, set at startup, one traversal
@@ -10082,6 +10651,12 @@ void onPresent() {
         backdrop.pNext = info.pNext;
         backdrop.role = REMIXAPI_INSTANCE_BACKDROP_GEOMETRY_EXT;
         info.pNext = &backdrop;
+      }
+      remixapi_InstanceInfoCameraOnlyEXT cameraOnly = {};
+      if (inst.cameraOnly) {
+        cameraOnly.sType = REMIXAPI_STRUCT_TYPE_INSTANCE_INFO_CAMERA_ONLY_EXT;
+        cameraOnly.pNext = info.pNext;
+        info.pNext = &cameraOnly;
       }
       remixapi_InstanceInfoCameraCullingEXT cameraCulling = {};
       if (inst.cameraCullBack) {
@@ -10624,7 +11199,10 @@ void onPresent() {
 #ifdef PROXY_GAME_L4D2
     l4d2::submitLights(g_api); // the survivors' flashlights (their own Remix lights)
 #endif
-    if (g_skyDome)
+    // A script's lights (api_lights). Its dome is the scene's: the captured
+    // sky's then stays out.
+    const bool scriptDome = api_lights::submit(g_api);
+    if (g_skyDome && !scriptDome)
       g_api.DrawLightInstance(g_skyDome); // the captured 2D skybox (setSkyFaces)
     // Styled lights capture a separate immutable fully-on definition. The retained
     // BSP snapshot supplies emissive materials independently of this list.
@@ -10816,6 +11394,7 @@ void onPresent() {
   g_stencilMasksAssigned = false;
   g_views.clear();
   g_cameraSpace.valid = false;
+  g_worldViewsBefore = !g_worldViews.empty();
   g_worldViews.clear();
   g_portalViews.clear();
   g_viewOrder = 0;
@@ -10854,6 +11433,8 @@ void onPresent() {
   for (auto it = g_meshes.begin(); it != g_meshes.end();) {
     if (g_frame - it->second.lastFrame > meshAge) {
       g_api.DestroyMesh(it->second.handle);
+      if (it->second.hull)
+        g_api.DestroyMesh(it->second.hull);
       ++g_stats.evicted;
       it = g_meshes.erase(it);
     } else {
@@ -12146,12 +12727,14 @@ void dumpStatistics(FILE *out) {
   fprintf(out,
           "== Remix per frame (%u frames, %zu cached meshes): draws %.1f accepted %.1f submitted %.1f | skipped: "
           "offTarget %.1f noPos %.1f noData %.1f skinned %.1f badPrim %.1f badRange %.1f | hits %.1f created %.1f "
-          "transient %.1f evicted %.1f | single-bone models drawn rigid %.1f\n",
+          "transient %.1f evicted %.1f | single-bone models drawn rigid %.1f, by a mounted model's own bone numbers "
+          "%.1f, with a colour for replacements ($remixemissivecolor, $remixtransmittancecolor) %.1f\n",
           frames, g_meshes.size(), g_stats.draws.exchange(0) / f, g_stats.accepted.exchange(0) / f,
           g_stats.submitted.exchange(0) / f, g_stats.offTarget.exchange(0) / f, g_stats.noPosition.exchange(0) / f,
           g_stats.noData.exchange(0) / f, g_stats.skinned.exchange(0) / f, g_stats.badPrim.exchange(0) / f,
           g_stats.badRange.exchange(0) / f, g_stats.cacheHits.exchange(0) / f, g_stats.created.exchange(0) / f,
-          g_stats.transient.exchange(0) / f, g_stats.evicted.exchange(0) / f, g_stats.rigidModels.exchange(0) / f);
+          g_stats.transient.exchange(0) / f, g_stats.evicted.exchange(0) / f, g_stats.rigidModels.exchange(0) / f,
+          g_stats.modelBoneDraws.exchange(0) / f, g_stats.emissiveColored.exchange(0) / f);
   if (const uint32_t studio = g_studioBoneStats.draws.exchange(0))
     fprintf(out, "   Half-Life 2 RTX studio bones: %.1f skinned draws per frame, %.1f with the engine's bone setup, %.1f "
                  "where it differed from the draw's\n",
@@ -12813,6 +13396,9 @@ void dumpStatistics(FILE *out) {
     g_rebound.clear();
   }
   }
+  if (const double composites = g_stats.hostStencilComposites.exchange(0) / f; composites > 0)
+    fprintf(out, "   stencil-tested composites onto the frame kept from the host passes (halos): %.2f per frame\n",
+            composites);
   fprintf(out, "   halos per frame: %.2f groups, %.2f source instances | stencil masks: %.2f groups, %.2f sources, "
                "%.2f overlays, %.2f UI draws, %.2f cut instances\n",
           g_stats.haloGroups.exchange(0) / f, g_stats.haloSources.exchange(0) / f, g_stats.maskGroups.exchange(0) / f,
@@ -12831,9 +13417,16 @@ void dumpStatistics(FILE *out) {
 #endif
             g_stats.energyLit.exchange(0) / f, g_stats.energyTriangles.exchange(0) / f,
             g_stats.energyMeshes.exchange(0) / f);
+  if (const double hulls = g_stats.outlineHulls.exchange(0) / f; hulls > 0 || g_hullsSplit.load())
+    fprintf(out, "   outline hulls (inside-out black model shells) seen by the camera only (OPENREMIX_PROXY_OUTLINE_HULLS): "
+                 "%.1f per frame | taken out of the mesh they outline since the last dump: %u meshes, %u triangles\n",
+            hulls, g_hullsSplit.exchange(0), g_hullTriangles.exchange(0));
   if (const double culled = g_stats.cameraCulledModels.exchange(0) / f; culled > 0)
     fprintf(out, "   engine-drawn models with back faces hidden from the camera "
                  "(OPENREMIX_PROXY_CULL_BACKFACES_MODELS): %.1f per frame\n", culled);
+  fprintf(out, "   UI line draws, as pixel-wide quads: %.1f per frame\n", g_stats.uiLines.exchange(0) / f);
+  fprintf(out, "   model views (3D drawn outside the scene, rasterized by D3D): %.1f shown per frame, %.1f images taken per frame\n",
+          g_modelViewQuads.exchange(0) / f, g_modelViewImages.exchange(0) / f);
   fprintf(out, "   UI draws %.1f (render-target sampling skipped %.1f, stencil-masked dropped %.1f); CPU texture copies %zu\n",
           g_stats.uiDraws.exchange(0) / f, g_stats.uiNoTexture.exchange(0) / f, g_stats.uiStencil.exchange(0) / f, [] {
             std::lock_guard<std::recursive_mutex> lock(g_textureLock);
@@ -13077,6 +13670,8 @@ bool onMarker(const char *text) {
     return true;
   }
   if (const char *v = argument("world_lists")) {
+    if (g_worldLists == 0 && std::atoi(v))
+      d3d::noteWorldView();
     // (A world view after a portal view in the frame is one drawn through a
     // portal, Portal 2's 3D skybox seen through it: never the main camera.)
     if (g_worldLists == 0 && std::atoi(v) && g_shaderApi && !g_portalViews.empty() && d3d::backBufferBound()) {

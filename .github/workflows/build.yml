@@ -57,9 +57,18 @@ jobs:
           name: shaderapidx9-x64
           path: proxy/_build/shaderapidx9.dll
 
+      # Garry's Mod's Lua (the light tools), for the bundle.
+      - name: Upload the addon
+        uses: actions/upload-artifact@v4
+        with:
+          name: gmod-addon
+          path: proxy/gmod/addon
+
       # The launcher (RTXLauncher) installs from a rolling "nightly" prerelease:
       # each push to main moves its tag and replaces its zip, whose upload time
-      # tells the launcher's download cache it is new.
+      # tells the launcher's download cache it is new. The zip: shaderapidx9.dll
+      # and Garry's Mod's addon as addons/sourcept, which the launcher puts in
+      # garrysmod/addons (launchers before it take the DLL alone).
       - name: Publish nightly release
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         working-directory: proxy
@@ -68,7 +77,17 @@ jobs:
           GH_REPO: ${{ github.repository }}
         run: |
           git config --global --add safe.directory "$PWD"
-          python3 -c "import zipfile; zipfile.ZipFile('shaderapidx9-x64.zip', 'w', zipfile.ZIP_DEFLATED).write('_build/shaderapidx9.dll', 'shaderapidx9.dll')"
+          python3 - <<'PY'
+          import os, zipfile
+          addon = 'gmod/addon/sourcept'
+          with zipfile.ZipFile('shaderapidx9-x64.zip', 'w', zipfile.ZIP_DEFLATED) as z:
+              z.write('_build/shaderapidx9.dll', 'shaderapidx9.dll')
+              for root, _, files in os.walk(addon):
+                  for name in sorted(files):
+                      path = os.path.join(root, name)
+                      z.write(path, 'addons/sourcept/' + os.path.relpath(path, addon).replace(os.sep, '/'))
+          assert any(n.startswith('addons/sourcept/lua/') for n in zipfile.ZipFile('shaderapidx9-x64.zip').namelist())
+          PY
           git tag -f nightly
           git push -f origin refs/tags/nightly
           title="Nightly ${GITHUB_SHA::7}"
@@ -153,6 +172,7 @@ jobs:
   #   x86/        shaderapidx9.dll, remix_bridge.dll,
   #               openremix/openremix_bridge_host.exe
   #   openremix/  the runtime (both use it)
+  #   gmod-addon/ Garry's Mod's addon (sourcept: the light tools)
   #   README.txt  how to install (below)
   bundle:
     needs: [build, build-x86]
@@ -173,6 +193,11 @@ jobs:
           name: shaderapidx9-x86
           path: x86
 
+      - uses: actions/download-artifact@v4
+        with:
+          name: gmod-addon
+          path: gmod-addon
+
       - name: Add the OpenRemix runtime
         run: |
           gh release download nightly -R OpenRenderCollective/OpenRemix -p openremix-windows-x64.zip
@@ -184,7 +209,8 @@ jobs:
           test -f x64/shaderapidx9.dll
           test -f x86/shaderapidx9.dll -a -f x86/remix_bridge.dll -a -f x86/openremix/openremix_bridge_host.exe
           mkdir package
-          mv x64 x86 package/
+          test -d gmod-addon/sourcept/lua
+          mv x64 x86 gmod-addon package/
           mv runtime package/openremix
           cat > package/README.txt <<'TEXT'
           SourcePT with the OpenRemix runtime
@@ -196,6 +222,9 @@ jobs:
           2. Copy in the contents of x64 (64-bit games) or x86 (32-bit games).
           3. Copy in the openremix folder (32-bit games: merge it with the one
              from x86).
+
+          Garry's Mod, for the light tools: copy gmod-addon/sourcept into
+          garrysmod/addons.
           TEXT
           (cd package && zip -q -r ../sourcept.zip .)
           ls -l sourcept.zip

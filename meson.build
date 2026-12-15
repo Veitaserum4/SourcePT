@@ -43,7 +43,7 @@ common_sources = [
   'src/vertex_program.cpp', 'src/particles.cpp', 'src/diag.cpp', 'src/lzma_source.cpp',
   'src/host_passes.cpp', 'src/vb_origins.cpp', 'src/bake_sky.cpp', 'src/bake_sky_cache.cpp',
   'src/source_lights.cpp', 'src/styled_lights.cpp', 'src/frame_profile.cpp', 'src/light_editor.cpp',
-  'src/shader_tables.cpp', 'src/fixed_function.cpp',
+  'src/shader_tables.cpp', 'src/fixed_function.cpp', 'src/api_lights.cpp',
   'deps/lzma/LzmaDec.c', host_shaders,
 ]
 cpp_compiler = meson.get_compiler('cpp')
@@ -70,7 +70,7 @@ variants = {
     'cpu': 'x86_64', 'what': 'Garry\'s Mod', 'args': ['-DPROXY_GAME_GMOD'],
     'sources': ['src/engine_hooks.cpp', 'src/remix_ui.cpp', 'src/engine_patches.cpp', 'src/engine_lights.cpp',
                 'src/engine_shadows.cpp', 'src/engine_nocull.cpp', 'src/engine_mirrors.cpp',
-                'src/workshop_content.cpp', 'src/gmod_build.cpp', 'src/pe_module.cpp'],
+                'src/workshop_content.cpp', 'src/gmod_build.cpp', 'src/pe_module.cpp', 'src/gmod_lua.cpp'],
     'def': 'shaderapidx9.def',
   },
   # Source SDK 2013 Multiplayer x64 (Source SDK Base 2013 Multiplayer, Team

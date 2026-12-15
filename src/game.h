@@ -117,6 +117,9 @@ constexpr unsigned kSlotReadPixels = 158;
 constexpr unsigned kSlotGetMatrix = 12;
 // int GetCurrentNumBones() const.
 constexpr unsigned kSlotGetCurrentNumBones = 34;
+// void LoadBoneMatrix(int boneIndex, const float *m) (IShaderDynamicAPI; a
+// matrix3x4_t): watched for a mounted model's bones (main.cpp).
+constexpr unsigned kSlotLoadBoneMatrix = 59;
 // IShaderDynamicAPI: MaterialFogMode_t GetSceneFogMode(), void
 // GetSceneFogColor(unsigned char *rgb); IShaderAPI: void GetFogDistances(float
 // *start, float *end, float *fogZ).

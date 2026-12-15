@@ -7,6 +7,8 @@
 #include "diagnostic_workers.h"
 #include "d3d_hooks.h"
 #include "game.h"
+#include "api_lights.h"
+#include "gmod_lua.h"
 #include "engine_lights.h"
 #include "engine_materials.h"
 #include "engine_mirrors.h"
@@ -310,6 +312,17 @@ void PROXY_THISCALL shaderApiSetLight(proxy::Wrapper *self, int index, const voi
   proxy::original<Fn>(self, proxy::game::kSlotSetLight)(self->real, index, desc);
 }
 
+#ifdef PROXY_GAME_GMOD
+// IShaderDynamicAPI slot 59: void LoadBoneMatrix(int boneIndex, const float
+// *m): watched for the bones a mounted Half-Life 2 RTX model's strips load in
+// the model's order (remix_output's onLoadBoneMatrix).
+void PROXY_THISCALL shaderApiLoadBoneMatrix(proxy::Wrapper *self, int bone, const float *matrix) {
+  using Fn = void(PROXY_THISCALL *)(void *, int, const float *);
+  proxy::remix::onLoadBoneMatrix(bone, matrix);
+  proxy::original<Fn>(self, proxy::game::kSlotLoadBoneMatrix)(self->real, bone, matrix);
+}
+#endif
+
 // IShaderAPI slot 114 (L4D2 76, Half-Life 2 RTX 113, Portal 2 80): void
 // Bind(IMaterial *pMaterial): the material of the draws that follow (GMod,
 // Half-Life 2 RTX: those buffered for the previous one are flushed inside).
@@ -343,6 +356,7 @@ void PROXY_THISCALL shaderApiReadPixels(proxy::Wrapper *self, ReadRect *src, Rea
                                         int format, int stride) {
   using Fn = void(PROXY_THISCALL *)(void *, ReadRect *, ReadRect *, unsigned char *, int, int);
   proxy::original<Fn>(self, proxy::game::kSlotReadPixels)(self->real, src, dst, data, format, stride);
+  proxy::d3d::noteReadPixels();
   uint32_t width = 0, height = 0;
   if (!data || !proxy::d3d::backBufferBound() || !proxy::d3d::backBufferSize(width, height))
     return;
@@ -413,6 +427,7 @@ const KnownInterface kKnown[] = {
        proxy::setHook(k, proxy::game::kSlotSetPIXMarker, reinterpret_cast<void *>(&shaderApiSetPIXMarker));
 #ifdef PROXY_GAME_GMOD
        proxy::setHook(k, proxy::game::kSlotReadPixels, reinterpret_cast<void *>(&shaderApiReadPixels));
+       proxy::setHook(k, proxy::game::kSlotLoadBoneMatrix, reinterpret_cast<void *>(&shaderApiLoadBoneMatrix));
 #endif
        if (proxy::engine_materials::install(k->realVtbl))
          proxy::setHook(k, proxy::game::kSlotBind, reinterpret_cast<void *>(&shaderApiBind));
@@ -1035,6 +1050,10 @@ DWORD WINAPI statisticsThread(void *) {
       proxy::engine_shadows::dumpStatistics(f);
       proxy::engine_mirrors::dumpStatistics(f);
       proxy::light_editor::dumpStatistics(f);
+      proxy::api_lights::dumpStatistics(f);
+#ifdef PROXY_GAME_GMOD
+      proxy::gmod_lua::dumpStatistics(f);
+#endif
 #ifdef PROXY_X86_ENGINE
       proxy::x86::dumpEngineStatistics(f);
 #endif

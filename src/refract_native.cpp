@@ -42,11 +42,15 @@ remixapi_ErrorCode create(PFN_remixapi_CreateMaterial createMaterial, const Desc
   sheet.pNext = resources.normal ? static_cast<void *>(&normalScroll) : resources.replacementChain;
   sheet.transmittanceTexture = resources.tint;
   sheet.refractiveIndex = 1.5f;
-  // One virtual Source unit for both lengths gives the authored transmittance
-  // at normal incidence. Screen-space $refractamount is intentionally unrelated.
-  sheet.transmittanceMeasurementDistance = 1;
+  // The same virtual length for both gives the authored transmittance at
+  // normal incidence. Screen-space $refractamount is intentionally unrelated.
+  // A sixteenth of a Source unit: the runtime starts the transmitted ray that
+  // far behind the sheet, and a sheet lying on a floor (Portal 2's fractured
+  // glass, its shards within a unit of the ground) would start it under the map.
+  constexpr float kSheetThickness = 0.0625f;
+  sheet.transmittanceMeasurementDistance = kSheetThickness;
   sheet.thinWallThickness_hasvalue = 1;
-  sheet.thinWallThickness_value = 1;
+  sheet.thinWallThickness_value = kSheetThickness;
   sheet.transmittanceColor = resources.tint ? remixapi_Float3D{1, 1, 1}
       : remixapi_Float3D{std::min(1.f, description.tint[0]), std::min(1.f, description.tint[1]),
                         std::min(1.f, description.tint[2])};

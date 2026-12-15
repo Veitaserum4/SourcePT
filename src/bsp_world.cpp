@@ -253,11 +253,15 @@ std::string lower(std::string s) {
 }
 
 // A material's texture file. Source drops an extension the VMT spells out
-// ("$basetexture" "models/props_mvm/sack_flat.vtf").
+// ("$basetexture" "models/props_mvm/sack_flat.vtf"), whichever it is: Portal 2's fractured glass names its
+// tint "models\props_destruction\glass_192x128_B_frosted_002b.vmt" and is drawn with the .vtf of that name.
 std::string vtfPath(const std::string &name) {
   std::string path = lower(name);
-  if (path.size() > 4 && path.compare(path.size() - 4, 4, ".vtf") == 0)
-    path.resize(path.size() - 4);
+  for (const char *extension : {".vtf", ".vmt", ".tga"})
+    if (path.size() > 4 && path.compare(path.size() - 4, 4, extension) == 0) {
+      path.resize(path.size() - 4);
+      break;
+    }
   return "materials/" + path + ".vtf";
 
 }
@@ -537,6 +541,21 @@ uint32_t textureCategories(const std::string &baseTexture, const std::vector<uin
       for (uint64_t h : textureHashes(vtfPath(baseTexture), engine, true))
         found |= categories::lookup(h);
   return found;
+}
+
+// Whether the runtime has a folder of USD mods to look in (its
+// OPENREMIX_MODS_DIRECTORY, or rtx-remix/mods under the working directory):
+// without one no prop needs its alternate replacement key read.
+bool modsDirectoryExists() {
+  static const bool exists = [] {
+    wchar_t configured[32768] = {};
+    const DWORD count = GetEnvironmentVariableW(L"OPENREMIX_MODS_DIRECTORY", configured, 32768);
+    std::error_code error;
+    return std::filesystem::is_directory(count && count < 32768 ? std::filesystem::path(configured)
+                                                                : std::filesystem::current_path(error) / L"rtx-remix/mods",
+                                         error);
+  }();
+  return exists;
 }
 
 // Source water has no stable base texture. Generated packs key it by its
@@ -850,6 +869,7 @@ struct PropPart {
   // white at night.
   mutable int skyMaterial = -1;
   uint64_t replacementHash = 0;
+  uint64_t alternateHash = 0; // with the texture's XXH64 hash (0: none): see loadPropModel
   std::vector<remixapi_HardcodedVertex> loadVertices; // temporary, released after sky placement clipping
   std::vector<float> positions; // model space, for occluders()
   std::vector<uint32_t> indices;
@@ -1642,6 +1662,17 @@ bool loadPropModel(const std::string &path, int skin, PropModel &out, bool lit =
           it->second = textureReplacementHash(g_world.materials[material].baseTexture, candidates[0]);
         textureHash = it->second ? it->second : candidates[0];
       }
+      // The other games' mods may hold either hash (Garry's Mod: the
+      // compatibility mod's captures and Half-Life 2 RTX's mounted mod use
+      // XXH64): the XXH64 one makes the part's alternate key
+      // (remixapi_InstanceReplacementKeysEXT).
+      uint64_t alternateTextureHash = 0;
+      if (!hl2rtxHashes() && !candidates.empty() && modsDirectoryExists()) {
+        auto [it, added] = legacyKeys.try_emplace(candidates[0], 0);
+        if (added)
+          it->second = textureReplacementHash(g_world.materials[material].baseTexture, candidates[0]);
+        alternateTextureHash = it->second;
+      }
       const size_t vtxMesh = vtxMeshOffset + size_t(m) * 9;
       const int32_t numGroups = i32(vtx, vtxMesh);
       const size_t groupOffset = vtxMesh + i32(vtx, vtxMesh + 4);
@@ -1733,6 +1764,8 @@ bool loadPropModel(const std::string &path, int skin, PropModel &out, bool lit =
           part.material = material;
           part.replacementHash = geometry ^ textureHash;
           noteBspKey(part.replacementHash);
+          part.alternateHash =
+              alternateTextureHash && alternateTextureHash != textureHash ? geometry ^ alternateTextureHash : 0;
           if (g_world.api->CreateMesh(&info, &part.mesh) != REMIXAPI_ERROR_CODE_SUCCESS) {
             complete = false;
             continue;
@@ -2944,6 +2977,7 @@ const PropModel *clipSkyProp(const Bsp &bsp, const PropModel &source, const floa
     PropPart part;
     part.material = source.parts[i].material;
     part.replacementHash = source.parts[i].replacementHash;
+    part.alternateHash = source.parts[i].alternateHash;
     if (g_world.api->CreateMesh(&info, &part.mesh) != REMIXAPI_ERROR_CODE_SUCCESS) {
       for (auto &made : model->parts) g_world.api->DestroyMesh(made.mesh);
       ++g_world.propModelsFailed; // refuse an incomplete map bake; engine retains fallback ownership
@@ -5623,6 +5657,13 @@ template <typename Emit> void describePropPart(const Prop &prop, const PropPart 
   replacement.sType = REMIXAPI_STRUCT_TYPE_INSTANCE_INFO_REPLACEMENT_HASH_EXT;
   replacement.pNext = &blend;
   replacement.meshHash = part.replacementHash;
+  remixapi_InstanceReplacementKeysEXT alternates = {};
+  alternates.sType = REMIXAPI_STRUCT_TYPE_INSTANCE_REPLACEMENT_KEYS_EXT;
+  alternates.pNext = &blend;
+  alternates.count = 1;
+  alternates.keys = &part.alternateHash;
+  if (part.alternateHash)
+    replacement.pNext = &alternates;
   remixapi_InstanceIdentityEXT identity = {};
   identity.sType = REMIXAPI_STRUCT_TYPE_INSTANCE_IDENTITY_EXT;
   identity.pNext = &replacement;

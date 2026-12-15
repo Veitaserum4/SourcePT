@@ -293,16 +293,12 @@ remixapi_MaterialHandle materialFor(const remixapi_Interface &api, int index) {
   portal.sType = REMIXAPI_STRUCT_TYPE_MATERIAL_INFO_PORTAL_EXT;
   portal.rayPortalIndex = uint8_t(index);
   portal.rotationSpeed = 0;
-  remixapi_MaterialInfoOpaqueEXT opaque = {};
-  opaque.sType = REMIXAPI_STRUCT_TYPE_MATERIAL_INFO_OPAQUE_EXT;
-  opaque.pNext = &portal;
-  opaque.albedoConstant = {color[0], color[1], color[2]};
-  opaque.opacityConstant = 1;
-  opaque.roughnessConstant = 0.6f;
-  opaque.alphaTestType = 7; // always
   remixapi_MaterialInfo info = {};
   info.sType = REMIXAPI_STRUCT_TYPE_MATERIAL_INFO;
-  info.pNext = &opaque;
+  // The portal alone, not chained to an opaque material: the runtime takes a portal over an opaque material for a
+  // screen (a surface showing another place), whose rays leave from the mapped point itself with no exit plane.
+  // This mesh stands 0.05 in front of the wall, so they would start 0.05 inside the partner's wall and show it.
+  info.pNext = &portal;
   info.hash = 0x706f7274616c0000ull + uint64_t(index); // "portal"
   if (emissive > 0) {
     info.emissiveIntensity = emissive;
@@ -1011,8 +1007,10 @@ void sample() {
     const Found *partner = f.linked >= 0 ? byEntity(f.linked) : nullptr;
     if (partner && (!partner->activated || partner->linked != f.entity || partner->portal2 == f.portal2))
       partner = nullptr; // not (yet) a pair
-    // The pair's name: its player, else its primary portal's entity.
-    uint32_t key = f.firedBy ? 0x80000000u | f.firedBy : 0;
+    // The pair's name: its player (either portal's: a map's own portal linked
+    // to a player's has none, sp_a1_intro4's orange ones, and the two were
+    // named apart and shown closed), else its primary portal's entity.
+    uint32_t key = f.firedBy ? 0x80000000u | f.firedBy : partner && partner->firedBy ? 0x80000000u | partner->firedBy : 0;
     if (!key) {
       const Found &primary = partner && f.portal2 ? *partner : f;
       key = uint32_t(primary.entity);

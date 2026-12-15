@@ -63,88 +63,90 @@ enum StructId : uint16_t {
   S_InstanceInfoWireframeEXT = 55,
   S_InstanceInfoWoundCutEXT = 56,
   S_InstanceRasterStateEXT = 57,
-  S_LightInfo = 58,
-  S_LightInfoBakingEXT = 59,
-  S_LightInfoCookieEXT = 60,
-  S_LightInfoCylinderEXT = 61,
-  S_LightInfoDiskEXT = 62,
-  S_LightInfoDistantEXT = 63,
-  S_LightInfoDomeEXT = 64,
-  S_LightInfoFalloffEXT = 65,
-  S_LightInfoForwardCutoffEXT = 66,
-  S_LightInfoIesProfileEXT = 67,
-  S_LightInfoLightShaping = 68,
-  S_LightInfoLocalOriginEXT = 69,
-  S_LightInfoRangeEXT = 70,
-  S_LightInfoRectEXT = 71,
-  S_LightInfoShadowClearanceEXT = 72,
-  S_LightInfoSphereEXT = 73,
-  S_LightInfoUSDEXT = 74,
-  S_LocalLightGuidingStatisticsEXT = 75,
-  S_LocalLightSetStatisticsEXT = 76,
-  S_LocalLightStatisticsEXT = 77,
-  S_MaterialBakeTintAverageEXT = 78,
-  S_MaterialBlendModulationEXT = 79,
-  S_MaterialDirectSpecularEXT = 80,
-  S_MaterialGradientMapEXT = 81,
-  S_MaterialInfo = 82,
-  S_MaterialInfoEmissionEXT = 83,
-  S_MaterialInfoOpaqueEXT = 84,
-  S_MaterialInfoOpaqueSubsurfaceEXT = 85,
-  S_MaterialInfoPaintFinishEXT = 86,
-  S_MaterialInfoPbrEXT = 87,
-  S_MaterialInfoPortalEXT = 88,
-  S_MaterialInfoReplacementHashEXT = 89,
-  S_MaterialInfoScreenCameraEXT = 90,
-  S_MaterialInfoSelfIlluminationEXT = 91,
-  S_MaterialInfoTranslucentEXT = 92,
-  S_MaterialInfoViewEffectsEXT = 93,
-  S_MaterialIridescenceEXT = 94,
-  S_MaterialMetalColorEXT = 95,
-  S_MaterialNormalEncodingEXT = 96,
-  S_MaterialNormalScrollEXT = 97,
-  S_MaterialPbrBlurEXT = 98,
-  S_MaterialPbrChannelEXT = 99,
-  S_MaterialPbrRemapEXT = 100,
-  S_MaterialPortalRimEXT = 101,
-  S_MaterialReplacementKeysEXT = 102,
-  S_MaterialSolidEnergyEXT = 103,
-  S_MaterialSubsurfaceWeightEXT = 104,
-  S_MaterialTranslucentFogEXT = 105,
-  S_MaterialTransmittanceScrollEXT = 106,
-  S_MeshInfo = 107,
-  S_MeshInfoDeformEXT = 108,
-  S_MeshInfoMotionEXT = 109,
-  S_MeshInfoSkinning = 110,
-  S_MeshInfoSpriteVerticesEXT = 111,
-  S_MeshInfoSurfaceTriangles = 112,
-  S_MeshInfoUpdateEXT = 113,
-  S_MeshVerticesEXT = 114,
-  S_MouseState = 115,
-  S_PreparationStatisticsEXT = 116,
-  S_PresentInfo = 117,
-  S_PresentedImageEXT = 118,
-  S_Rect2D = 119,
-  S_SceneInstanceChangeEXT = 120,
-  S_ScreenCameraEXT = 121,
-  S_ShadowStatisticsEXT = 122,
-  S_SharcStatisticsEXT = 123,
-  S_StartupInfo = 124,
-  S_TextureInfo = 125,
-  S_TextureInfoDynamicEXT = 126,
-  S_TextureInfoGenerateMipsEXT = 127,
-  S_TextureStatisticsEXT = 128,
-  S_TracingStatisticsEXT = 129,
-  S_Transform = 130,
-  S_UIDrawCommand = 131,
-  S_UIDrawList = 132,
-  S_UIVertex = 133,
-  S_VisibilityPartitionEXT = 134,
-  S_VolumeShaftEXT = 135,
-  S_WindowMetrics = 136,
-  S_WindowState = 137,
-  S_WoundEllipsoidEXT = 138,
-  S_COUNT = 139,
+  S_InstanceReplacementKeysEXT = 58,
+  S_LightInfo = 59,
+  S_LightInfoBakingEXT = 60,
+  S_LightInfoCookieEXT = 61,
+  S_LightInfoCylinderEXT = 62,
+  S_LightInfoDiskEXT = 63,
+  S_LightInfoDistantEXT = 64,
+  S_LightInfoDomeEXT = 65,
+  S_LightInfoFalloffEXT = 66,
+  S_LightInfoForwardCutoffEXT = 67,
+  S_LightInfoIesProfileEXT = 68,
+  S_LightInfoLightShaping = 69,
+  S_LightInfoLocalOriginEXT = 70,
+  S_LightInfoRangeEXT = 71,
+  S_LightInfoRectEXT = 72,
+  S_LightInfoShadowClearanceEXT = 73,
+  S_LightInfoSphereEXT = 74,
+  S_LightInfoUSDEXT = 75,
+  S_LocalLightGuidingStatisticsEXT = 76,
+  S_LocalLightSetStatisticsEXT = 77,
+  S_LocalLightStatisticsEXT = 78,
+  S_MaterialBakeTintAverageEXT = 79,
+  S_MaterialBlendModulationEXT = 80,
+  S_MaterialColorModulationEXT = 81,
+  S_MaterialDirectSpecularEXT = 82,
+  S_MaterialGradientMapEXT = 83,
+  S_MaterialInfo = 84,
+  S_MaterialInfoEmissionEXT = 85,
+  S_MaterialInfoOpaqueEXT = 86,
+  S_MaterialInfoOpaqueSubsurfaceEXT = 87,
+  S_MaterialInfoPaintFinishEXT = 88,
+  S_MaterialInfoPbrEXT = 89,
+  S_MaterialInfoPortalEXT = 90,
+  S_MaterialInfoReplacementHashEXT = 91,
+  S_MaterialInfoScreenCameraEXT = 92,
+  S_MaterialInfoSelfIlluminationEXT = 93,
+  S_MaterialInfoTranslucentEXT = 94,
+  S_MaterialInfoViewEffectsEXT = 95,
+  S_MaterialIridescenceEXT = 96,
+  S_MaterialMetalColorEXT = 97,
+  S_MaterialNormalEncodingEXT = 98,
+  S_MaterialNormalScrollEXT = 99,
+  S_MaterialPbrBlurEXT = 100,
+  S_MaterialPbrChannelEXT = 101,
+  S_MaterialPbrRemapEXT = 102,
+  S_MaterialPortalRimEXT = 103,
+  S_MaterialReplacementKeysEXT = 104,
+  S_MaterialSolidEnergyEXT = 105,
+  S_MaterialSubsurfaceWeightEXT = 106,
+  S_MaterialTranslucentFogEXT = 107,
+  S_MaterialTransmittanceScrollEXT = 108,
+  S_MeshInfo = 109,
+  S_MeshInfoDeformEXT = 110,
+  S_MeshInfoMotionEXT = 111,
+  S_MeshInfoSkinning = 112,
+  S_MeshInfoSpriteVerticesEXT = 113,
+  S_MeshInfoSurfaceTriangles = 114,
+  S_MeshInfoUpdateEXT = 115,
+  S_MeshVerticesEXT = 116,
+  S_MouseState = 117,
+  S_PreparationStatisticsEXT = 118,
+  S_PresentInfo = 119,
+  S_PresentedImageEXT = 120,
+  S_Rect2D = 121,
+  S_SceneInstanceChangeEXT = 122,
+  S_ScreenCameraEXT = 123,
+  S_ShadowStatisticsEXT = 124,
+  S_SharcStatisticsEXT = 125,
+  S_StartupInfo = 126,
+  S_TextureInfo = 127,
+  S_TextureInfoDynamicEXT = 128,
+  S_TextureInfoGenerateMipsEXT = 129,
+  S_TextureStatisticsEXT = 130,
+  S_TracingStatisticsEXT = 131,
+  S_Transform = 132,
+  S_UIDrawCommand = 133,
+  S_UIDrawList = 134,
+  S_UIVertex = 135,
+  S_VisibilityPartitionEXT = 136,
+  S_VolumeShaftEXT = 137,
+  S_WindowMetrics = 138,
+  S_WindowState = 139,
+  S_WoundEllipsoidEXT = 140,
+  S_COUNT = 141,
 };
 
 inline constexpr FieldDesc kAnimatedFloat1DFields[] = {
@@ -706,6 +708,12 @@ inline constexpr FieldDesc kInstanceRasterStateEXTFields[] = {
     {16, 24, 4, F_POD, 0, 65535}, // uint32_t depthCompare
     {20, 28, 4, F_POD, 0, 65535}, // remixapi_Bool disableColorWrites
 };
+inline constexpr FieldDesc kInstanceReplacementKeysEXTFields[] = {
+    {0, 0, 4, F_POD, 0, 65535}, // remixapi_StructType sType
+    {4, 8, 8, F_PNEXT, 0, 65535}, // const void * pNext
+    {8, 16, 4, F_POD, 0, 65535}, // uint32_t count
+    {12, 24, 8, F_ARRAY, 8, 2}, // const uint64_t * keys
+};
 inline constexpr FieldDesc kLightInfoFields[] = {
     {0, 0, 4, F_POD, 0, 65535}, // remixapi_StructType sType
     {4, 8, 8, F_PNEXT, 0, 65535}, // void * pNext
@@ -910,6 +918,13 @@ inline constexpr FieldDesc kMaterialBlendModulationEXTFields[] = {
     {4, 8, 8, F_PNEXT, 0, 65535}, // const void * pNext
     {8, 16, 8, F_WSTR, 0, 65535}, // remixapi_Path maskTexture
     {12, 24, 24, F_POD, 0, 65535}, // float[2][3] transform
+};
+inline constexpr FieldDesc kMaterialColorModulationEXTFields[] = {
+    {0, 0, 4, F_POD, 0, 65535}, // remixapi_StructType sType
+    {4, 8, 8, F_PNEXT, 0, 65535}, // const void * pNext
+    {8, 16, 8, F_WSTR, 0, 65535}, // remixapi_Path texture
+    {12, 24, 24, F_POD, 0, 65535}, // float[2][3] transform
+    {36, 48, 8, F_POD, 0, 65535}, // float[2] scroll
 };
 inline constexpr FieldDesc kMaterialDirectSpecularEXTFields[] = {
     {0, 0, 4, F_POD, 0, 65535}, // remixapi_StructType sType
@@ -1138,7 +1153,7 @@ inline constexpr FieldDesc kMeshInfoFields[] = {
     {0, 0, 4, F_POD, 0, 65535}, // remixapi_StructType sType
     {4, 8, 8, F_PNEXT, 0, 65535}, // void * pNext
     {8, 16, 8, F_POD, 0, 65535}, // uint64_t hash
-    {16, 24, 8, F_ARRAY_STRUCT, 112, 4}, // const remixapi_MeshInfoSurfaceTriangles * surfaces_values
+    {16, 24, 8, F_ARRAY_STRUCT, 114, 4}, // const remixapi_MeshInfoSurfaceTriangles * surfaces_values
     {20, 32, 4, F_POD, 0, 65535}, // uint32_t surfaces_count
 };
 inline constexpr FieldDesc kMeshInfoDeformEXTFields[] = {
@@ -1168,7 +1183,7 @@ inline constexpr FieldDesc kMeshInfoSurfaceTrianglesFields[] = {
     {16, 16, 8, F_ARRAY, 4, 3}, // const uint32_t * indices_values
     {24, 24, 8, F_POD, 0, 65535}, // uint64_t indices_count
     {32, 32, 4, F_POD, 0, 65535}, // remixapi_Bool skinning_hasvalue
-    {36, 40, 40, F_NESTED, 110, 65535}, // remixapi_MeshInfoSkinning skinning_value
+    {36, 40, 40, F_NESTED, 112, 65535}, // remixapi_MeshInfoSkinning skinning_value
     {56, 80, 8, F_HANDLE_MATERIAL, 0, 65535}, // remixapi_MaterialHandle material
 };
 inline constexpr FieldDesc kMeshInfoUpdateEXTFields[] = {
@@ -1486,6 +1501,7 @@ inline constexpr StructDesc kStructs[S_COUNT] = {
   {"remixapi_InstanceInfoWireframeEXT", 0x7fff101du, 12, 24, 4, 8, 3, kInstanceInfoWireframeEXTFields},
   {"remixapi_InstanceInfoWoundCutEXT", 0x7fff1026u, 184, 200, 4, 8, 10, kInstanceInfoWoundCutEXTFields},
   {"remixapi_InstanceRasterStateEXT", 0x7fff1001u, 24, 32, 4, 8, 6, kInstanceRasterStateEXTFields},
+  {"remixapi_InstanceReplacementKeysEXT", 0x7fff107du, 16, 32, 4, 8, 4, kInstanceReplacementKeysEXTFields},
   {"remixapi_LightInfo", 0x6u, 40, 48, 8, 8, 7, kLightInfoFields},
   {"remixapi_LightInfoBakingEXT", 0x7fff1075u, 12, 24, 4, 8, 3, kLightInfoBakingEXTFields},
   {"remixapi_LightInfoCookieEXT", 0x7fff101fu, 28, 40, 4, 8, 5, kLightInfoCookieEXTFields},
@@ -1508,6 +1524,7 @@ inline constexpr StructDesc kStructs[S_COUNT] = {
   {"remixapi_LocalLightStatisticsEXT", 0x0u, 344, 344, 8, 8, 17, kLocalLightStatisticsEXTFields},
   {"remixapi_MaterialBakeTintAverageEXT", 0x7fff1071u, 12, 24, 4, 8, 3, kMaterialBakeTintAverageEXTFields},
   {"remixapi_MaterialBlendModulationEXT", 0x7fff1034u, 36, 48, 4, 8, 4, kMaterialBlendModulationEXTFields},
+  {"remixapi_MaterialColorModulationEXT", 0x7fff107bu, 44, 56, 4, 8, 5, kMaterialColorModulationEXTFields},
   {"remixapi_MaterialDirectSpecularEXT", 0x7fff1077u, 12, 24, 4, 8, 3, kMaterialDirectSpecularEXTFields},
   {"remixapi_MaterialGradientMapEXT", 0x7fff1027u, 76, 104, 4, 8, 13, kMaterialGradientMapEXTFields},
   {"remixapi_MaterialInfo", 0x2u, 56, 80, 8, 8, 15, kMaterialInfoFields},

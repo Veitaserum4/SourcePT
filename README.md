@@ -4,22 +4,11 @@
   <img src="https://github.com/user-attachments/assets/4dc256a6-8795-4c1b-885c-addf341d66eb" width="150" />
 </p>
 
-
-This is currently a proxy `shaderapidx9.dll` for a few Source Engine games that wraps the
-Source shader API (and later D3D9) to submit the game's rendering to
-[OpenRemix](https://github.com/OpenRenderCollective/OpenRemix) through the Remix C API. 
-
-This removes the need to force the engine to run in the fixed function pipeline, so all shader-based systems are supported and are translated when applicable. OpenRemix has its own rasterization pass for sprites and other effects that would not work well in path-tracing and can be integrated seamlessly.
-
-RTX Remix mods from the old version of the project will be supported, and also any lua stools like the Remix API lights, etc for Garry's Mod.
-
-Multiplayer works out of the box since everything lives in the wrapper.
+Path tracing for Source games, powered by [OpenRemix](https://github.com/OpenRenderCollective/OpenRemix).
 
 ---
-### Games the wrapper works with
-CI builds one `shaderapidx9.dll` for all 64-bit games (`shaderapidx9-x64.zip`) and one for all 32-bit games, with the bridge (`shaderapidx9-x86.zip`).
-
-* Garry's Mod [(Supports SheepyLord's Workshop PBR mods)](https://github.com/SheepyLord/Gmod-Workshop-RTX-Remix/blob/main/docs/PACKAGE_FORMAT.md)
+### Tested and Supported Games
+* Garry's Mod
 * Left 4 Dead 2
 * SFM
 * Half-Life 2 RTX
@@ -35,7 +24,14 @@ CI builds one `shaderapidx9.dll` for all 64-bit games (`shaderapidx9-x64.zip`) a
   * Eye Candy 2
 
 ---
-## Bundle Installation Instructions
+### Extra Features
+- **ToPBR**: Automatically converts Source Engine materials to PBR at runtime
+- **Shader Passthrough**: Original DX9 shader-based effects are passed to the Path Traced image
+- Full mounting support for **Half-Life 2: RTX** and **Portal with RTX** for **Garry's Mod**, requires [RTXLauncher](https://github.com/Xenthio/RTXLauncher/releases)
+- [SheepyLord's Workshop PBR mods for Garry's Mod](https://github.com/SheepyLord/Gmod-Workshop-RTX-Remix/blob/main/docs/PACKAGE_FORMAT.md)
+
+---
+## Other Source Game Instructions
 1. Download the latest [nightly-bundle](https://github.com/sambow23/SourcePT/releases/tag/nightly-bundle)
 2. Depending on what architecture the game is, rename the original `shaderapidx9.dll` in `./bin` (or ./bin/win64 or ./bin/x64) to `shaderapidx9_orig.dll`.
 3. Copy the binaries from either the `x86` or `x64` folders in the archive to the aforementioned `bin` folder.

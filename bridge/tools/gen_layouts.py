@@ -23,6 +23,7 @@ HEADERS = ('remix_c.h', 'remix_native_ext.h')
 # (struct, field) -> (kind, size field or element-count field)
 ARRAYS = {
     ('remixapi_MaterialReplacementKeysEXT', 'keys'): 'count',
+    ('remixapi_InstanceReplacementKeysEXT', 'keys'): 'count',
     ('remixapi_UIDrawList', 'pVertices'): 'vertexCount',
     ('remixapi_UIDrawList', 'pIndices'): 'indexCount',
     ('remixapi_UIDrawList', 'pCommands'): 'commandCount',

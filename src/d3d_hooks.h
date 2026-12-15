@@ -60,6 +60,17 @@ bool paintedNative(const void *texture);
 bool readPainted(const void *texture, uint32_t &width, uint32_t &height, std::vector<uint8_t> &pixels);
 bool nativeTarget(const void *texture);
 void noteSceneSample(const void *texture);
+// Model views (remix_output.h) drawn into a render-target texture are
+// rasterized by D3D. noteWorldView: a world view starts on the bound
+// render-target texture (its "world_lists" marker): never a model view's.
+// requestModelViewTexture: a 2D draw of the frame shows such a texture (an
+// addon's icon drawn on the HUD): its contents are read back as the scene's
+// targets are (requestTargetContents); false when it is not one. Render thread.
+void noteWorldView();
+// The game reads render target 0 back (IShaderAPI::ReadPixels): counted, by
+// what was bound (statistics).
+void noteReadPixels();
+bool requestModelViewTexture(const void *texture);
 
 // A render-target texture's size and D3DFORMAT (false: not one).
 bool targetTexture(const void *texture, uint32_t &width, uint32_t &height, uint32_t &format);

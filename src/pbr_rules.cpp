@@ -31,6 +31,21 @@ float phongRoughness(float exponent, float boost) {
     alpha = std::min(alpha, 0.5f / std::sqrt(boost));
   return std::clamp(std::sqrt(alpha), 0.04f, 1.0f);
 }
+// The least roughness of a highlight weaker than Source's default
+// ($phongboost under 1): the same peak, read the other way. A GGX lobe is as
+// dim as boost x the Fresnel term at alpha = 1 / (2 sqrt(boost)); less the
+// 0.5 that gives at boost 1, where the exponent alone decides. From 0 (boost
+// 1) to fully rough (boost 0.11 and under): cel-shaded character models set
+// $phongboost to 0.02 - 0.25 to keep Phong's rim light or light warp while
+// showing next to no highlight, and were drawn glossy.
+float weakPhongRoughness(float boost) {
+  if (boost >= 1)
+    return 0;
+  return boost > 0 ? std::sqrt(std::clamp(0.5f / std::sqrt(boost) - 0.5f, 0.0f, 1.0f)) : 1;
+}
+// Past this floor a weak highlight's roughness is the floor itself, whatever
+// its exponent texture says (the texture's curve has no floor).
+constexpr float kWeakPhongFlat = 0.7f;
 
 } // namespace
 
@@ -54,6 +69,12 @@ Material convert(const Inputs &given) {
   // from the shader's parameters).
   Inputs in = given;
   if (in.shader.rfind("vertexlitgeneric", 0) != 0 && in.shader.rfind("lightmappedgeneric", 0) != 0) {
+    in.phong = false;
+    in.phongExponentTexture.clear();
+    in.baseAlphaPhongMask = false;
+  }
+  // $phongboost 0: Phong left on for its other terms, with no highlight.
+  if (in.phong && in.phongBoost <= 0) {
     in.phong = false;
     in.phongExponentTexture.clear();
     in.baseAlphaPhongMask = false;
@@ -106,6 +127,7 @@ Material convert(const Inputs &given) {
   if (in.phong) {
     if (in.phongExponent > 0)
       roughness = phongRoughness(in.phongExponent, in.phongBoost);
+    roughness = std::max(roughness, weakPhongRoughness(in.phongBoost));
   } else if (in.envmap) {
     // $envmaptint is the reflection's strength, which a dielectric's cannot
     // follow (Fresnel sets it): a faint one is a rough sheen. ToPBR's 0.6 -
@@ -134,11 +156,20 @@ Material convert(const Inputs &given) {
     metal.texture = in.base;
     metal.channel = 3;
     out.metalByBaseAlpha = true;
-  } else if (in.phong && in.phongAlbedoTint && !in.phongExponentTexture.empty()) {
+  } else if (in.phong && in.phongAlbedoTint && !in.phongExponentTexture.empty() && in.phongBoost > 0.5f) {
+    // An albedo-coloured highlight is metal where it outshines the diffuse
+    // under it: at Valve's boosts (1 and up; the Combine soldiers' 1.5, the
+    // Vortigaunt's 10), fading out toward half that. Character models ported
+    // with a flat exponent texture (green 0.67 all over) and $phongboost 0 -
+    // 0.5 are not metal: skin and hair came out as chrome.
     metal.texture = in.phongExponentTexture;
     metal.channel = 1;
+    metal.scale = std::min((in.phongBoost - 0.5f) / 0.5f, 1.0f);
   }
-  if (in.phong) {
+  const float weak = in.phong ? weakPhongRoughness(in.phongBoost) : 0;
+  if (in.phong && weak >= kWeakPhongFlat && !darkColor2) {
+    // A highlight this weak is as wide as its strength allows all over.
+  } else if (in.phong) {
     if (!in.phongExponentTexture.empty()) {
       rough.texture = in.phongExponentTexture;
       rough.bias = 1;
@@ -239,7 +270,7 @@ Material convert(const Inputs &given) {
   // shows it as its highlight on a dark base, which is how metal looks (HL2's
   // helicopter bomb). Under its Phong mask; a light (painted) one stays
   // dielectric.
-  if (metal.texture.empty() && !out.metallic && in.phong && phongMetal() &&
+  if (metal.texture.empty() && !out.metallic && in.phong && weak < kWeakPhongFlat && phongMetal() &&
       in.surfaceProp.find("metal") != std::string::npos && in.luminance && !in.base.empty()) {
     const float luminance = in.luminance(in.base);
     if (luminance >= 0 && luminance < 0.35f) {
