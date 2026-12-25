@@ -43,7 +43,7 @@ common_sources = [
   'src/vertex_program.cpp', 'src/particles.cpp', 'src/diag.cpp', 'src/lzma_source.cpp',
   'src/host_passes.cpp', 'src/vb_origins.cpp', 'src/bake_sky.cpp', 'src/bake_sky_cache.cpp',
   'src/source_lights.cpp', 'src/styled_lights.cpp', 'src/frame_profile.cpp', 'src/light_editor.cpp',
-  'src/shader_tables.cpp', 'src/fixed_function.cpp', 'src/api_lights.cpp',
+  'src/shader_tables.cpp', 'src/fixed_function.cpp', 'src/api_lights.cpp', 'src/physics_effects.cpp',
   'deps/lzma/LzmaDec.c', host_shaders,
 ]
 cpp_compiler = meson.get_compiler('cpp')
@@ -354,6 +354,10 @@ styled_lights_test = executable('styled-lights-test', 'tests/styled_lights.cpp',
   include_directories: include_directories('src', remix_inc),
   link_args: ['-static', '-static-libgcc', '-static-libstdc++'])
 test('Styled light immutable capture and live identity', styled_lights_test)
+physics_effects_test = executable('physics-effects-test', 'tests/physics_effects.cpp', 'src/physics_effects.cpp',
+  include_directories: include_directories('src'),
+  link_args: ['-static', '-static-libgcc', '-static-libstdc++'])
+test('Explosion detection from dlights and explosion sprites', physics_effects_test)
 
 cubemap_overrides_test = executable('cubemap-overrides-test', 'tests/cubemap_overrides.cpp', 'src/cubemap_overrides.cpp',
   include_directories: include_directories('src', remix_inc), dependencies: bcrypt_dep,

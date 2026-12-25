@@ -42,6 +42,8 @@ struct Light {
   // Dynamic lights: no stronger within holdDistance than at it, and nothing
   // past fadeRange (SourceLight's). 0: none.
   float holdDistance = 0, fadeRange = 0;
+  // Dynamic lights: dlight_t's radius (units), for what reads the light's size.
+  float radius = 0;
   // Dynamic lights: nothing nearer than this shadows it (SourceLight's).
   float shadowClearance = 0;
   // Projected textures: how far along its direction the light stands from

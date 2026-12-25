@@ -357,6 +357,7 @@ bool fromDLight(const DLight &d, float style, Light &l) {
   for (int i = 0; i < 3; ++i)
     l.color[i] = d.color[i] * scale;
   std::memcpy(l.position, d.origin, 12);
+  l.radius = d.radius;
   const float radius = std::max(d.radius, 0.1f), minlight = std::max(std::isfinite(d.minlight) ? d.minlight : 1, 1.0f);
   l.attenuation[2] = 1 / (minlight * radius * radius);
   static const bool falloff = [] {
@@ -468,7 +469,7 @@ bool sameLights(const std::vector<Light> &a, const std::vector<Light> &b) {
         !floats(x.position, y.position, 3) || !floats(x.direction, y.direction, 3) ||
         !floats(x.attenuation, y.attenuation, 3) || x.thetaDot != y.thetaDot || x.phiDot != y.phiDot ||
         !floats(x.up, y.up, 3) || x.fov != y.fov || x.holdDistance != y.holdDistance ||
-        x.fadeRange != y.fadeRange || x.shadowClearance != y.shadowClearance || x.forward != y.forward)
+        x.fadeRange != y.fadeRange || x.radius != y.radius || x.shadowClearance != y.shadowClearance || x.forward != y.forward)
       return false;
   }
   return true;

@@ -32,6 +32,7 @@
 #include "source_fs.h"
 #include "texture_categories.h"
 #include "vb_origins.h"
+#include "physics_effects.h"
 #ifdef PROXY_GAME_GMOD
 #include "workshop_content.h"
 #endif
@@ -46,6 +47,7 @@
 #include <remix/remix_native_ext.h>
 #include <remix/remix_bake_ext.h>
 #include <remix/remix_usd_ext.h>
+#include <remix/remix_physics_ext.h>
 
 #include <algorithm>
 #include <array>
@@ -142,6 +144,13 @@ struct Stats {
   // Candidates that made none: too weak, too young, a light beside them.
   std::atomic<uint32_t> particleLightViewModel{0}; // glowing sprites drawn in a view model's view
   std::atomic<uint32_t> particleLightWeak{0}, particleLightYoung{0}, particleLightLit{0};
+  // Physics effects (physics_effects.h): explosions started, dlights left to the runtime.
+  std::atomic<uint32_t> flowExplosions{0}, flowLightsReplaced{0};
+  // Explosion sprites the particle path did not take (not a particle draw, or
+  // one it could not expand), dropped all the same while the runtime draws
+  // the fire; and the volume sources sent.
+  std::atomic<uint32_t> flowSpritesDropped{0}, flowSources{0};
+  std::atomic<uint32_t> splashSpritesReplaced{0}, splashesSpawned{0};
   // Decals (onDraw): by kind (DecalKind order), by what marked them, and how
   // they were lifted off their receiver.
   std::atomic<uint32_t> decalKinds[5] = {};
@@ -5702,11 +5711,13 @@ enum ParticleOutcome : uint8_t {
   kParticleTraced,
   kParticleFaded,
   kParticleStencil,
+  kParticleReplaced, // an explosion's sprite, the runtime's Flow fire instead (physics_effects.h)
   kParticleFailed,
   kParticleOutcomes
 };
 const char *const kParticleOutcomeNames[] = {"raster additive", "raster blended", "raster other blend", "traced",
-                                             "faded out",       "stencil only",   "not understood"};
+                                             "faded out",       "stencil only",   "replaced by Flow",
+                                             "not understood"};
 
 struct ParticleRow {
   std::string shader, declaration, material;
@@ -6032,6 +6043,89 @@ bool particleMaterialPath(const char *material) {
 #endif
       return true;
   return false;
+}
+
+// Explosions as the runtime's physics effects (remix_physics_ext.h,
+// physics_effects.h): while the runtime simulates them (FLOW_VOLUMES), the
+// engine's explosion sprites are not drawn and the dlight that lights one is
+// the runtime's to light. OPENREMIX_PROXY_FLOW=0: as before. The sprites
+// themselves, split one by one, become the runtime's volume sources
+// (EmitVolumeSourcesEXT), so its fire and smoke take their shape, size and
+// timing; OPENREMIX_PROXY_FLOW_SPRITES=0, or a runtime without the call: the
+// runtime's own shape of an explosion instead.
+struct PhysicsExports {
+  PFN_remixapi_GetPhysicsCapabilitiesEXT capabilities = nullptr;
+  PFN_remixapi_CreateExplosionEXT create = nullptr;
+  PFN_remixapi_GetPhysicsStatisticsEXT statistics = nullptr;
+  PFN_remixapi_EmitVolumeSourcesEXT emit = nullptr;
+  // Water splashes (PhysX); OPENREMIX_PROXY_SPLASH=0: the game's own.
+  PFN_remixapi_SpawnSplashEXT splash = nullptr;
+};
+const PhysicsExports &physicsExports() {
+  static const PhysicsExports exports = [] {
+    PhysicsExports e;
+    char v[8] = {};
+    if (GetEnvironmentVariableA("OPENREMIX_PROXY_FLOW", v, sizeof(v)) && v[0] == '0')
+      return e;
+    const HMODULE runtime = game::runtimeModule();
+    if (!runtime)
+      return e;
+    e.capabilities = reinterpret_cast<PFN_remixapi_GetPhysicsCapabilitiesEXT>(
+        reinterpret_cast<void *>(GetProcAddress(runtime, "remixapi_GetPhysicsCapabilitiesEXT")));
+    e.create = reinterpret_cast<PFN_remixapi_CreateExplosionEXT>(
+        reinterpret_cast<void *>(GetProcAddress(runtime, "remixapi_CreateExplosionEXT")));
+    e.statistics = reinterpret_cast<PFN_remixapi_GetPhysicsStatisticsEXT>(
+        reinterpret_cast<void *>(GetProcAddress(runtime, "remixapi_GetPhysicsStatisticsEXT")));
+    char sprites[8] = {};
+    if (!GetEnvironmentVariableA("OPENREMIX_PROXY_FLOW_SPRITES", sprites, sizeof(sprites)) || sprites[0] != '0')
+      e.emit = reinterpret_cast<PFN_remixapi_EmitVolumeSourcesEXT>(
+          reinterpret_cast<void *>(GetProcAddress(runtime, "remixapi_EmitVolumeSourcesEXT")));
+    char splashes[8] = {};
+    if (!GetEnvironmentVariableA("OPENREMIX_PROXY_SPLASH", splashes, sizeof(splashes)) || splashes[0] != '0')
+      e.splash = reinterpret_cast<PFN_remixapi_SpawnSplashEXT>(
+          reinterpret_cast<void *>(GetProcAddress(runtime, "remixapi_SpawnSplashEXT")));
+    if (!e.capabilities || !e.create)
+      e = {};
+    return e;
+  }();
+  return exports;
+}
+physics_effects::ExplosionTracker g_explosions;
+// Whether the runtime simulates explosions now (asked each Present).
+std::atomic<bool> g_flowActive{false};
+bool flowReplacing() { return g_flowActive.load(std::memory_order_relaxed); }
+physics_effects::SplashTracker g_splashes;
+// Whether the runtime simulates splashes now (asked each Present).
+std::atomic<bool> g_splashActive{false};
+bool splashReplacing() { return g_splashActive.load(std::memory_order_relaxed); }
+// This frame's replaced sprites as volume sources, sent at Present.
+std::mutex g_volumeSourceLock;
+// Blended materials drawn while an explosion is live, and what became of
+// them (the physics request dump): which of an effect's sprites stay.
+std::map<std::string, std::array<uint32_t, 3>> g_explosionMaterials; // replaced, dropped, drawn
+std::vector<remixapi_VolumeSourceEXT> g_volumeSources;
+void noteExplosionMaterial(int what) {
+  if (!g_explosions.active())
+    return;
+  const char *name = engine_materials::currentName();
+  std::lock_guard<std::mutex> lock(g_volumeSourceLock);
+  if (g_explosionMaterials.size() < 64 || g_explosionMaterials.count(name))
+    ++g_explosionMaterials[name && *name ? name : "(unnamed)"][what];
+}
+void queueVolumeSources(const std::vector<physics_effects::SpriteSource> &sprites, bool fire, uint64_t group) {
+  std::lock_guard<std::mutex> lock(g_volumeSourceLock);
+  for (const auto &sprite : sprites) {
+    if (g_volumeSources.size() >= 1024)
+      break;
+    remixapi_VolumeSourceEXT v = {};
+    v.sType = REMIXAPI_STRUCT_TYPE_VOLUME_SOURCE_EXT;
+    v.flags = fire ? REMIXAPI_VOLUME_SOURCE_FIRE_EXT : REMIXAPI_VOLUME_SOURCE_SMOKE_EXT;
+    v.position = {sprite.position[0], sprite.position[1], sprite.position[2]};
+    v.radius = sprite.radius;
+    v.density = sprite.density;
+    v.group = group;
+    g_volumeSources.push_back(v);
+  }
 }
 
 bool particleShader(const char *shader) {
@@ -6497,6 +6591,60 @@ bool submitParticles(const Draw &d, ParticleKind kind, uint64_t viewKey, const f
       spriteFlags &= ~(REMIXAPI_SPRITE_SEQUENCE_OVER_EXT | REMIXAPI_SPRITE_SEQUENCE_MAX_LUMINANCE_EXT);
     const bool spriteVertices = (spriteFlags & kSpriteVertexFlags) != 0;
 
+    // A splash's rising sprites over water: the runtime's water instead. Where they were
+    // drawn tells the tracker where the splash is (the rings on the surface stay).
+    if (splashReplacing() && physics_effects::splashMaterial(engine_materials::currentName())) {
+      float centre[3], world[3], extent = 0, surface = 0;
+      for (int k = 0; k < 3; ++k) {
+        centre[k] = (result.low[k] + result.high[k]) * .5f;
+        extent = std::max(extent, (result.high[k] - result.low[k]) * .5f);
+      }
+      for (int r = 0; r < 3; ++r)
+        world[r] = cameraToWorld ? cameraToWorld[r][0] * centre[0] + cameraToWorld[r][1] * centre[1] +
+                                       cameraToWorld[r][2] * centre[2] + cameraToWorld[r][3]
+                                 : centre[r];
+      if (bsp::waterSurfaceNear(world, 96 + extent, surface) && world[2] >= surface - 16) {
+        g_splashes.noteSprite(world, extent, surface);
+        ++g_stats.splashSpritesReplaced;
+        outcome = kParticleReplaced;
+        break;
+      }
+    }
+    // An explosion's fireball (and its smoke): the runtime's fire instead;
+    // where it was drawn tells the tracker where the explosion is, and its
+    // sprites, one by one, are the runtime's sources of fire and smoke.
+    if (flowReplacing()) {
+      const char *name = engine_materials::currentName();
+      const bool explosion = physics_effects::explosionMaterial(name);
+      const bool embers = !explosion && physics_effects::emberMaterial(name);
+      const bool fire = explosion || embers;
+      if (fire || physics_effects::smokeMaterial(name)) {
+        float centre[3], world[3], extent = 0;
+        for (int k = 0; k < 3; ++k) {
+          centre[k] = (result.low[k] + result.high[k]) * .5f;
+          extent = std::max(extent, (result.high[k] - result.low[k]) * .5f);
+        }
+        for (int r = 0; r < 3; ++r)
+          world[r] = cameraToWorld ? cameraToWorld[r][0] * centre[0] + cameraToWorld[r][1] * centre[1] +
+                                         cameraToWorld[r][2] * centre[2] + cameraToWorld[r][3]
+                                   : centre[r];
+        // Smoke only around an explosion: the game's other smoke stays its own.
+        const uint64_t group = g_explosions.groupAt(world);
+        if (explosion || group) {
+          if (explosion)
+            g_explosions.noteMaterial(world, extent);
+          if (physicsExports().emit) {
+            const bool usesAlpha = !d.blend || d.srcBlend == D3DBLEND_SRCALPHA || premultiplied;
+            queueVolumeSources(physics_effects::spriteSources(expanded.data(), count, cameraToWorld,
+                                                              float(result.gain), fire, usesAlpha),
+                               fire, group);
+          }
+          noteExplosionMaterial(0);
+          outcome = kParticleReplaced;
+          break;
+        }
+      }
+    }
     // What the blend state makes of a black or transparent draw: Source
     // fades particles out through their colour and keeps drawing them.
     const bool usesAlpha = d.blend && (d.srcBlend == D3DBLEND_SRCALPHA || premultiplied);
@@ -6714,6 +6862,8 @@ bool submitParticles(const Draw &d, ParticleKind kind, uint64_t viewKey, const f
                   ? kParticleRasterBlended
                   : kParticleRasterOther;
   } while (false);
+  if (outcome != kParticleReplaced && d.blend && flowReplacing())
+    noteExplosionMaterial(2);
 
   bool dump = false;
   {
@@ -6731,7 +6881,7 @@ bool submitParticles(const Draw &d, ParticleKind kind, uint64_t viewKey, const f
       ++row.outcomes[outcome];
       if (outcome == kParticleFailed)
         row.failure = failure;
-      else if (outcome != kParticleFaded && outcome != kParticleStencil) {
+      else if (outcome != kParticleFaded && outcome != kParticleStencil && outcome != kParticleReplaced) {
         row.vertices += count;
         row.triangles += uint32_t(indices.size() / 3);
         row.premultiplied += premultiplied;
@@ -8404,6 +8554,16 @@ void onDraw(const Draw &d) {
       submitParticles(d, particle, instanceView, cameraToWorld, categories & ~kDecalCategories, eye, view.projection))
     return;
 #endif
+  // An explosion's sprite the particle path did not take: hidden all the
+  // same while the runtime draws the fire (its centre still tells the
+  // tracker where the explosion is, without volume sources of its own).
+  if (d.blend && flowReplacing() && physics_effects::explosionMaterial(engine_materials::currentName())) {
+    ++g_stats.flowSpritesDropped;
+    noteExplosionMaterial(1);
+    return;
+  }
+  if (d.blend && flowReplacing())
+    noteExplosionMaterial(2);
   // What else is blended and rebuilt every frame, for the statistics: the
   // candidates the particle rules above did not take.
   if (particle == kNotParticle && particlesEnabled() && d.blend && !skinnedDraw && dynamicDraw) {
@@ -10297,6 +10457,116 @@ void discardFrame() {
 #endif
 
 void onPresent();
+
+// Each Present, with the frame's engine lights: the explosions the tracker
+// confirms become the runtime's (CreateExplosionEXT). The request file
+// shaderapi_proxy_physics.request writes the tracker's last decisions to
+// physics.txt.
+void servicePhysicsEffects(const engine_lights::Snapshot *lights) {
+  const auto &physics = physicsExports();
+  if (!physics.create) {
+    g_flowActive.store(false, std::memory_order_relaxed);
+    return;
+  }
+  remixapi_PhysicsCapabilitiesEXT caps = {};
+  caps.sType = REMIXAPI_STRUCT_TYPE_PHYSICS_CAPABILITIES_EXT;
+  const bool known = physics.capabilities(&caps) == REMIXAPI_ERROR_CODE_SUCCESS;
+  const bool active = known && (caps.flags & REMIXAPI_PHYSICS_FLOW_VOLUMES_EXT);
+  g_flowActive.store(active, std::memory_order_relaxed);
+  const bool splashing = known && physics.splash && (caps.flags & REMIXAPI_PHYSICS_GPU_PARTICLES_EXT);
+  g_splashActive.store(splashing, std::memory_order_relaxed);
+  std::vector<physics_effects::DLightSample> samples;
+  if (lights)
+    for (const auto &d : lights->dlights) {
+      physics_effects::DLightSample sample;
+      sample.hash = d.hash;
+      std::memcpy(sample.position, d.position, 12);
+      sample.radius = d.radius;
+      std::memcpy(sample.color, d.color, 12);
+      samples.push_back(sample);
+    }
+  const auto confirmed = g_explosions.update(g_frame, g_frameIntervalMs / 1000, samples);
+  {
+    std::lock_guard<std::mutex> lock(g_volumeSourceLock);
+    if (active && physics.emit && !g_volumeSources.empty() &&
+        physics.emit(g_volumeSources.data(), uint32_t(g_volumeSources.size())) == REMIXAPI_ERROR_CODE_SUCCESS)
+      g_stats.flowSources += uint32_t(g_volumeSources.size());
+    g_volumeSources.clear();
+  }
+  if (active)
+    for (const auto &e : confirmed) {
+      remixapi_ExplosionInfoEXT info = {};
+      info.sType = REMIXAPI_STRUCT_TYPE_EXPLOSION_INFO_EXT;
+      info.position = {e.position[0], e.position[1], e.position[2]};
+      info.radius = e.radius;
+      info.energy = e.energy;
+      info.smoke = 1;
+      info.seed = uint32_t(g_frame);
+      // Its sprites are its fire and smoke: the runtime adds the dust and light.
+      if (physics.emit)
+        info.flags |= REMIXAPI_EXPLOSION_SOURCES_EXT;
+      if (physics.create(&info, nullptr) == REMIXAPI_ERROR_CODE_SUCCESS)
+        ++g_stats.flowExplosions;
+    }
+  // Splashes: the sprites' (one each), and a plume where an explosion meets the water.
+  auto spawnSplash = [&](const physics_effects::Splash &s) {
+    remixapi_SplashInfoEXT info = {};
+    info.sType = REMIXAPI_STRUCT_TYPE_SPLASH_INFO_EXT;
+    info.kind = s.kind;
+    info.position = {s.position[0], s.position[1], s.position[2]};
+    info.radius = s.radius;
+    info.energy = s.energy;
+    info.seed = uint32_t(g_frame) * 31u + g_stats.splashesSpawned.load();
+    if (physics.splash(&info) == REMIXAPI_ERROR_CODE_SUCCESS)
+      ++g_stats.splashesSpawned;
+  };
+  if (splashing) {
+    for (const auto &e : confirmed) {
+      float surface = 0;
+      if (!bsp::waterSurfaceNear(e.position, e.radius, surface) || e.position[2] > surface + e.radius * .5f)
+        continue;
+      physics_effects::Splash plume;
+      std::memcpy(plume.position, e.position, sizeof(plume.position));
+      plume.position[2] = surface;
+      plume.radius = std::max(e.radius * .25f, 8.f);
+      plume.energy = std::clamp(e.energy * 3, .5f, 10.f);
+      plume.kind = REMIXAPI_SPLASH_PLUME_EXT;
+      g_splashes.noteSpawned(plume);
+      spawnSplash(plume);
+    }
+    for (const auto &s : g_splashes.update(g_frameIntervalMs / 1000))
+      spawnSplash(s);
+  } else {
+    g_splashes.update(g_frameIntervalMs / 1000); // sprites noted before the runtime stopped
+  }
+  if (g_frame % 16)
+    return;
+  const std::wstring request = g_moduleDir + L"\\shaderapi_proxy_physics.request";
+  if (GetFileAttributesW(request.c_str()) == INVALID_FILE_ATTRIBUTES)
+    return;
+  DeleteFileW(request.c_str());
+  if (FILE *out = _wfopen((g_moduleDir + L"\\physics.txt").c_str(), L"w")) {
+    fprintf(out, "physics effects at frame %llu: %s, %u confirmed; %u sources sent, %u sprites dropped outside the particle path%s; this frame's dlights:\n",
+            static_cast<unsigned long long>(g_frame), active ? "Flow on" : "Flow off", g_explosions.confirmed(),
+            g_stats.flowSources.load(), g_stats.flowSpritesDropped.load(), physics.emit ? "" : " (no EmitVolumeSourcesEXT)");
+    for (const auto &d : samples)
+      fprintf(out, "  dlight %016llX at (%.0f %.0f %.0f) radius %.0f colour %.2f %.2f %.2f%s\n",
+              static_cast<unsigned long long>(d.hash), d.position[0], d.position[1], d.position[2], d.radius,
+              d.color[0], d.color[1], d.color[2], g_explosions.replacedLight(d.hash) ? " (the runtime's)" : "");
+    for (const auto &decision : g_explosions.decisions())
+      fprintf(out, "frame %llu: %s\n", static_cast<unsigned long long>(decision.frame), decision.what.c_str());
+    fprintf(out, "splashes: %s; %u spawned, %u sprites replaced%s\n", splashing ? "PhysX on" : "PhysX off",
+            g_stats.splashesSpawned.load(), g_stats.splashSpritesReplaced.load(),
+            physics.splash ? "" : " (no SpawnSplashEXT)");
+    {
+      std::lock_guard<std::mutex> lock(g_volumeSourceLock);
+      fprintf(out, "blended materials drawn while an explosion was live (replaced as sources / dropped / drawn):\n");
+      for (const auto &[name, counts] : g_explosionMaterials)
+        fprintf(out, "  %s: %u / %u / %u\n", name.c_str(), counts[0], counts[1], counts[2]);
+    }
+    fclose(out);
+  }
+}
 #ifdef PROXY_GAME_SFM
 // A Present into a window the runtime does not show, while the one it shows is
 // not being presented into (the editor at rest presents its viewport only
@@ -11245,6 +11515,7 @@ void onPresent() {
     std::lock_guard<std::mutex> lock(g_lightLock);
     // The engine's own light state (engine_lights), as sampled for this frame.
     const auto engineLights = engine_lights::current();
+    servicePhysicsEffects(engineLights.get());
     uint32_t styled = 0, styledOff = 0, duplicates = 0, projectedCopies = 0;
     g_lightDefinitions.clear();
     g_frameEdits.clear();
@@ -11345,6 +11616,11 @@ void onPresent() {
     if (engineLights)
       for (const auto *list : {&engineLights->dlights, &engineLights->projected})
         for (const auto &e : *list) {
+          // An explosion's dlight: the runtime lights its fire.
+          if (list == &engineLights->dlights && flowReplacing() && g_explosions.replacedLight(e.hash)) {
+            ++g_stats.flowLightsReplaced;
+            continue;
+          }
           SourceLight l = {};
           l.type = e.type;
           std::memcpy(l.color, e.color, 12);
@@ -14227,6 +14503,20 @@ void dumpStatistics(FILE *out) {
           g_stats.particleLights.exchange(0) / f, g_stats.particleLightDraws.exchange(0) / f,
           g_stats.particleLightWeak.exchange(0) / f, g_stats.particleLightYoung.exchange(0) / f,
           g_stats.particleLightLit.exchange(0) / f);
+  {
+    const auto &physics = physicsExports();
+    remixapi_PhysicsStatisticsEXT st = {};
+    st.structSize = sizeof(st);
+    const bool have = physics.statistics && physics.statistics(&st) == REMIXAPI_ERROR_CODE_SUCCESS;
+    fprintf(out, "   physics effects: %s | explosions started %u, dlights left to the runtime per frame %.1f | runtime: live %u, "
+                 "blocks %u, volume %u B, latency %u frames, step %.2f ms\n",
+            !physics.create ? "off (no runtime exports or OPENREMIX_PROXY_FLOW=0)"
+            : flowReplacing() ? "Flow explosions replace the engine's"
+                              : "the runtime does not simulate explosions now",
+            g_stats.flowExplosions.exchange(0), g_stats.flowLightsReplaced.exchange(0) / f, have ? st.explosions : 0,
+            have ? st.activeBlocks : 0, have ? st.volumeBytes : 0, have ? st.latencyFrames : 0,
+            have ? st.simulateMilliseconds : 0.f);
+  }
   fprintf(out, "   glowing sprites per frame drawn in a view model view, and lights that go with the camera (brought to where they look to be): %.1f\n",
           g_stats.particleLightViewModel.exchange(0) / f);
   fprintf(out, "   alpha-blended particle draws per frame lit by the traced scene: %.1f\n",
