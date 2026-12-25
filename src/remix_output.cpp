@@ -150,7 +150,6 @@ struct Stats {
   // one it could not expand), dropped all the same while the runtime draws
   // the fire; and the volume sources sent.
   std::atomic<uint32_t> flowSpritesDropped{0}, flowSources{0};
-  std::atomic<uint32_t> splashSpritesReplaced{0}, splashesSpawned{0};
   // Decals (onDraw): by kind (DecalKind order), by what marked them, and how
   // they were lifted off their receiver.
   std::atomic<uint32_t> decalKinds[5] = {};
@@ -6058,8 +6057,6 @@ struct PhysicsExports {
   PFN_remixapi_CreateExplosionEXT create = nullptr;
   PFN_remixapi_GetPhysicsStatisticsEXT statistics = nullptr;
   PFN_remixapi_EmitVolumeSourcesEXT emit = nullptr;
-  // Water splashes (PhysX); OPENREMIX_PROXY_SPLASH=0: the game's own.
-  PFN_remixapi_SpawnSplashEXT splash = nullptr;
 };
 const PhysicsExports &physicsExports() {
   static const PhysicsExports exports = [] {
@@ -6080,10 +6077,6 @@ const PhysicsExports &physicsExports() {
     if (!GetEnvironmentVariableA("OPENREMIX_PROXY_FLOW_SPRITES", sprites, sizeof(sprites)) || sprites[0] != '0')
       e.emit = reinterpret_cast<PFN_remixapi_EmitVolumeSourcesEXT>(
           reinterpret_cast<void *>(GetProcAddress(runtime, "remixapi_EmitVolumeSourcesEXT")));
-    char splashes[8] = {};
-    if (!GetEnvironmentVariableA("OPENREMIX_PROXY_SPLASH", splashes, sizeof(splashes)) || splashes[0] != '0')
-      e.splash = reinterpret_cast<PFN_remixapi_SpawnSplashEXT>(
-          reinterpret_cast<void *>(GetProcAddress(runtime, "remixapi_SpawnSplashEXT")));
     if (!e.capabilities || !e.create)
       e = {};
     return e;
@@ -6094,10 +6087,6 @@ physics_effects::ExplosionTracker g_explosions;
 // Whether the runtime simulates explosions now (asked each Present).
 std::atomic<bool> g_flowActive{false};
 bool flowReplacing() { return g_flowActive.load(std::memory_order_relaxed); }
-physics_effects::SplashTracker g_splashes;
-// Whether the runtime simulates splashes now (asked each Present).
-std::atomic<bool> g_splashActive{false};
-bool splashReplacing() { return g_splashActive.load(std::memory_order_relaxed); }
 // This frame's replaced sprites as volume sources, sent at Present.
 std::mutex g_volumeSourceLock;
 // Blended materials drawn while an explosion is live, and what became of
@@ -6591,25 +6580,6 @@ bool submitParticles(const Draw &d, ParticleKind kind, uint64_t viewKey, const f
       spriteFlags &= ~(REMIXAPI_SPRITE_SEQUENCE_OVER_EXT | REMIXAPI_SPRITE_SEQUENCE_MAX_LUMINANCE_EXT);
     const bool spriteVertices = (spriteFlags & kSpriteVertexFlags) != 0;
 
-    // A splash's rising sprites over water: the runtime's water instead. Where they were
-    // drawn tells the tracker where the splash is (the rings on the surface stay).
-    if (splashReplacing() && physics_effects::splashMaterial(engine_materials::currentName())) {
-      float centre[3], world[3], extent = 0, surface = 0;
-      for (int k = 0; k < 3; ++k) {
-        centre[k] = (result.low[k] + result.high[k]) * .5f;
-        extent = std::max(extent, (result.high[k] - result.low[k]) * .5f);
-      }
-      for (int r = 0; r < 3; ++r)
-        world[r] = cameraToWorld ? cameraToWorld[r][0] * centre[0] + cameraToWorld[r][1] * centre[1] +
-                                       cameraToWorld[r][2] * centre[2] + cameraToWorld[r][3]
-                                 : centre[r];
-      if (bsp::waterSurfaceNear(world, 96 + extent, surface) && world[2] >= surface - 16) {
-        g_splashes.noteSprite(world, extent, surface);
-        ++g_stats.splashSpritesReplaced;
-        outcome = kParticleReplaced;
-        break;
-      }
-    }
     // An explosion's fireball (and its smoke): the runtime's fire instead;
     // where it was drawn tells the tracker where the explosion is, and its
     // sprites, one by one, are the runtime's sources of fire and smoke.
@@ -10470,11 +10440,9 @@ void servicePhysicsEffects(const engine_lights::Snapshot *lights) {
   }
   remixapi_PhysicsCapabilitiesEXT caps = {};
   caps.sType = REMIXAPI_STRUCT_TYPE_PHYSICS_CAPABILITIES_EXT;
-  const bool known = physics.capabilities(&caps) == REMIXAPI_ERROR_CODE_SUCCESS;
-  const bool active = known && (caps.flags & REMIXAPI_PHYSICS_FLOW_VOLUMES_EXT);
+  const bool active = physics.capabilities(&caps) == REMIXAPI_ERROR_CODE_SUCCESS &&
+                      (caps.flags & REMIXAPI_PHYSICS_FLOW_VOLUMES_EXT);
   g_flowActive.store(active, std::memory_order_relaxed);
-  const bool splashing = known && physics.splash && (caps.flags & REMIXAPI_PHYSICS_GPU_PARTICLES_EXT);
-  g_splashActive.store(splashing, std::memory_order_relaxed);
   std::vector<physics_effects::DLightSample> samples;
   if (lights)
     for (const auto &d : lights->dlights) {
@@ -10508,37 +10476,6 @@ void servicePhysicsEffects(const engine_lights::Snapshot *lights) {
       if (physics.create(&info, nullptr) == REMIXAPI_ERROR_CODE_SUCCESS)
         ++g_stats.flowExplosions;
     }
-  // Splashes: the sprites' (one each), and a plume where an explosion meets the water.
-  auto spawnSplash = [&](const physics_effects::Splash &s) {
-    remixapi_SplashInfoEXT info = {};
-    info.sType = REMIXAPI_STRUCT_TYPE_SPLASH_INFO_EXT;
-    info.kind = s.kind;
-    info.position = {s.position[0], s.position[1], s.position[2]};
-    info.radius = s.radius;
-    info.energy = s.energy;
-    info.seed = uint32_t(g_frame) * 31u + g_stats.splashesSpawned.load();
-    if (physics.splash(&info) == REMIXAPI_ERROR_CODE_SUCCESS)
-      ++g_stats.splashesSpawned;
-  };
-  if (splashing) {
-    for (const auto &e : confirmed) {
-      float surface = 0;
-      if (!bsp::waterSurfaceNear(e.position, e.radius, surface) || e.position[2] > surface + e.radius * .5f)
-        continue;
-      physics_effects::Splash plume;
-      std::memcpy(plume.position, e.position, sizeof(plume.position));
-      plume.position[2] = surface;
-      plume.radius = std::max(e.radius * .25f, 8.f);
-      plume.energy = std::clamp(e.energy * 3, .5f, 10.f);
-      plume.kind = REMIXAPI_SPLASH_PLUME_EXT;
-      g_splashes.noteSpawned(plume);
-      spawnSplash(plume);
-    }
-    for (const auto &s : g_splashes.update(g_frameIntervalMs / 1000))
-      spawnSplash(s);
-  } else {
-    g_splashes.update(g_frameIntervalMs / 1000); // sprites noted before the runtime stopped
-  }
   if (g_frame % 16)
     return;
   const std::wstring request = g_moduleDir + L"\\shaderapi_proxy_physics.request";
@@ -10555,9 +10492,6 @@ void servicePhysicsEffects(const engine_lights::Snapshot *lights) {
               d.color[0], d.color[1], d.color[2], g_explosions.replacedLight(d.hash) ? " (the runtime's)" : "");
     for (const auto &decision : g_explosions.decisions())
       fprintf(out, "frame %llu: %s\n", static_cast<unsigned long long>(decision.frame), decision.what.c_str());
-    fprintf(out, "splashes: %s; %u spawned, %u sprites replaced%s\n", splashing ? "PhysX on" : "PhysX off",
-            g_stats.splashesSpawned.load(), g_stats.splashSpritesReplaced.load(),
-            physics.splash ? "" : " (no SpawnSplashEXT)");
     {
       std::lock_guard<std::mutex> lock(g_volumeSourceLock);
       fprintf(out, "blended materials drawn while an explosion was live (replaced as sources / dropped / drawn):\n");

@@ -50,9 +50,6 @@ std::vector<uint64_t> textureCandidates(const std::string &name, uint32_t frame 
 // fogEnd (may be null): the water's fog end when it fades as Source's water
 // fog does (remixapi_CameraMediumFogEXT), 0 when it absorbs.
 bool waterAt(const float eye[3], float color[3], float &distance, float *fogEnd = nullptr);
-// The height (z) of the water's surface near p: the boundary of the map's water leaves
-// along z within `range` units of p, below or above it. False: no water within range.
-bool waterSurfaceNear(const float p[3], float range, float &height);
 // A texture's mean luminance as stored (0..1, gamma; its smallest mip), or
 // -1 when its file is missing or in a format not read. Cached by name.
 float textureLuminance(const std::string &name);

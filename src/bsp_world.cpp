@@ -6651,53 +6651,6 @@ bool waterAt(const float eye[3], float color[3], float &distance, float *fogEnd)
   return distance > 0;
 }
 
-namespace {
-// Whether p is in a leaf of water.
-bool inWaterLeaf(const float p[3]) {
-  int index = 0;
-  for (int guard = 0; index >= 0 && guard < 4096; ++guard) {
-    if (size_t(index) >= g_world.nodes.size() || size_t(g_world.nodes[index].plane) >= g_world.planes.size())
-      return false;
-    const auto &plane = g_world.planes[g_world.nodes[index].plane];
-    index = g_world.nodes[index].children[dot(plane.normal, p) - plane.dist >= 0 ? 0 : 1];
-  }
-  const int leaf = index < 0 ? -1 - index : -1;
-  return leaf >= 0 && size_t(leaf) < g_world.leafWater.size() && g_world.leafWater[size_t(leaf)] >= 0;
-}
-} // namespace
-
-bool waterSurfaceNear(const float p[3], float range, float &height) {
-  if (!g_active || g_world.leafWater.empty())
-    return false;
-  // Steps of 4 units from p, down first (a splash's sprites rise above the water), until
-  // the inside of the water changes; then halve the step to a sixteenth of a unit.
-  const bool inside = inWaterLeaf(p);
-  for (float direction : {-1.f, 1.f}) {
-    if (inside && direction < 0)
-      continue; // in the water: its surface is above
-    float a = p[2], b = p[2];
-    bool found = false;
-    for (float travelled = 4; travelled <= range; travelled += 4) {
-      const float q[3] = {p[0], p[1], p[2] + direction * travelled};
-      if (inWaterLeaf(q) != inside) {
-        b = q[2];
-        found = true;
-        break;
-      }
-      a = q[2];
-    }
-    if (!found)
-      continue;
-    for (int i = 0; i < 6; ++i) {
-      const float m = (a + b) * .5f, q[3] = {p[0], p[1], m};
-      (inWaterLeaf(q) == inside ? a : b) = m;
-    }
-    height = (a + b) * .5f;
-    return true;
-  }
-  return false;
-}
-
 int areaAt(const float p[3]) {
   int index = 0;
   for (int guard = 0; index >= 0 && guard < 4096; ++guard) {

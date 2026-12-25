@@ -155,45 +155,5 @@ int main() {
     t.update(4, 6, {});
     require(t.groupAt(near) == 0, "The group stayed past its time");
   }
-  {
-    // Splashes: the rising sprites (not the rings), one splash a cluster, a cooldown, the
-    // host's own plumes keeping their sprites from starting another.
-    require(splashMaterial("effects/splash2") && splashMaterial("Materials/Effects/Splash4.vmt"),
-            "A splash sprite was not a splash");
-    require(!splashMaterial("effects/splashwake1") && !splashMaterial("effects/splashring1"),
-            "A splash's ring on the surface was taken");
-    require(!splashMaterial("effects/fire_cloud1"), "Fire was a splash");
-    SplashTracker t;
-    const float a[3] = {10, 20, 40}, b[3] = {14, 24, 60}, far[3] = {600, 20, 40};
-    t.noteSprite(a, 16, 30);
-    t.noteSprite(b, 20, 30);
-    t.noteSprite(far, 8, 30);
-    auto out = t.update(.016);
-    require(out.size() == 2, "Two clusters did not make two splashes");
-    require(out[0].position[2] == 30 && out[0].energy > .2f && out[0].energy <= 6,
-            "A splash was not on the water's surface, or its energy was out of range");
-    t.noteSprite(a, 16, 30);
-    require(t.update(.1).empty(), "A splash's later sprites started another");
-    t.update(1);
-    t.noteSprite(a, 16, 30);
-    require(t.update(.016).size() == 1, "The cooldown outlasted its time");
-    t.update(1);
-    // A big splash's sprites spread wide: one splash, and none from its outer sprites after.
-    const float centre[3] = {-900, 0, 60}, side[3] = {-830, 0, 50}, outer[3] = {-780, 40, 40};
-    t.noteSprite(centre, 40, 30);
-    t.noteSprite(side, 40, 30);
-    require(t.update(.016).size() == 1, "A wide splash's sprites made more than one splash");
-    t.noteSprite(outer, 20, 30);
-    require(t.update(.05).empty(), "A wide splash's outer sprites started another");
-    t.update(1);
-    Splash plume;
-    plume.position[0] = 300, plume.position[2] = 30;
-    plume.kind = 1;
-    t.noteSpawned(plume);
-    const float nearPlume[3] = {310, 0, 50};
-    t.noteSprite(nearPlume, 30, 30);
-    require(t.update(.016).empty(), "An explosion's plume had a second splash from its sprites");
-    require(t.spawned() == 4, "The splashes were not counted");
-  }
   std::puts("physics effects ok");
 }
