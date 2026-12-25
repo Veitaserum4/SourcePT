@@ -96,6 +96,19 @@ int main() {
     require(u.update(3, .016, {}).empty(), "Sprites in separate frames confirmed");
   }
   {
+    // Grenades in quick succession on one spot: each new light with its
+    // sprites is one, a second light of the same explosion is not.
+    ExplosionTracker t;
+    t.update(1, .016, {light(1, 0, 300)});
+    sprite(t, 0);
+    require(t.update(2, .016, {light(1, 0, 300)}).size() == 1, "The first of several grenades was missed");
+    sprite(t, 0);
+    require(t.update(3, .016, {light(2, 0, 300)}).empty(), "An explosion's second light was another explosion");
+    t.update(4, .3, {});
+    sprite(t, 0);
+    require(t.update(5, .016, {light(3, 0, 300)}).size() == 1, "A grenade soon after another was missed");
+  }
+  {
     // The cooldown ends: a second grenade at the same spot later.
     ExplosionTracker t;
     t.update(1, .016, {light(1, 0, 300)});
@@ -178,7 +191,7 @@ int main() {
     FireTracker t;
     const float smoke[3] = {300, 30, 250}, elsewhere[3] = {900, 0, 30}, warm[3] = {1, .6f, .2f}, blue[3] = {.2f, .4f, 1};
     require(!t.noteFlames(campfire(300)), "A new fire's sprites were dropped at once");
-    auto flames = t.update(.1, camera);
+    auto flames = t.update(.05, camera);
     require(!flames.empty() && flames.size() <= 12, "A fire was not a few flames");
     float strongest = 0, height = 0;
     for (const auto &f : flames) {
@@ -264,6 +277,14 @@ int main() {
       still.noteFlames({{{float(step % 2), 0, 20}, 24, .6f}, {{10, 0, 20}, 24, .6f}});
       for (const auto &f : still.update(.03, Camera{}))
         require(f.velocity[0] == 0, "A flickering fire was taken as moving");
+    }
+    // Sprites the engine only fades in light the runtime's fire at once.
+    FireTracker lit;
+    for (int step = 0; step < 8; ++step) {
+      const bool replaced = lit.noteFlames({{{0, 0, 20}, 10, .04f}, {{10, 0, 20}, 10, .03f}});
+      require(replaced == (step >= 6), "A new fire's sprites were not kept until it burnt");
+      const auto out = lit.update(.04, Camera{});
+      require(!out.empty() && out[0].density > .5f, "A new fire was as faint as its sprites");
     }
   }
   std::puts("physics effects ok");

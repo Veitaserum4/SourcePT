@@ -15,7 +15,8 @@
 //   - explosion materials drawn in confirmFrames frames in a row, near each
 //     other, with no candidate, confirm at their centre;
 //   - nothing new is confirmed within cooldownDistance of an explosion for
-//     cooldownSeconds (its sprites go on for many frames, a second dlight).
+//     cooldownSeconds (its sprites go on for many frames), but by a new
+//     dlight, after repeatSeconds (one explosion may make two at once).
 // While physics effects are on, the explosion materials are not drawn and
 // the dlights that light an explosion (replacedLight) are left to the
 // runtime, which lights its fire itself.
@@ -77,6 +78,7 @@ struct Settings {
   float materialReach = 192;      // units: materials within this of each other are one explosion
   float cooldownDistance = 160;   // units
   double cooldownSeconds = 1.5;
+  double repeatSeconds = .25;     // but a new dlight with its material after this is another explosion
   double groupSeconds = 8;        // an explosion's smoke is taken over this long (groupAt)
   float defaultRadius = 150;      // units: a material-only explosion's radius
 };
@@ -147,7 +149,7 @@ private:
     float extent = 0;
   };
   void log(uint64_t frame, std::string what);
-  bool cooling(const float position[3]) const;
+  bool cooling(const float position[3], bool light = false) const;
 
   Settings m_settings;
   mutable std::mutex m_mutex;
@@ -170,7 +172,8 @@ private:
 // sprites are gathered into fires, a fire's into a few flames (the sprites
 // with nothing burning below them count, those above little), and the fires
 // near enough are the runtime's, up to maxFires. A fire's sprites go on being
-// drawn until its simulation has had warmupSeconds to show flames.
+// drawn until its simulation has had warmupSeconds at full strength (longer
+// at less) to show flames.
 //
 // Out of the camera's view the engine draws no sprites, so a fire there is
 // kept as it was last seen (its light still reaches what is in view), for
@@ -191,7 +194,12 @@ struct FireSettings {
   // is as much older than the frame.
   float slowest = 40;         // units/s
   float leadSeconds = .2f;
-  double warmupSeconds = .4, graceSeconds = .25, holdSeconds = 20;
+  // The engine fades a new fire's sprites in: at their strength it would
+  // hardly catch. For its first kindleSeconds its strongest flame has at
+  // least this, the others in proportion.
+  float kindleStrength = .8f;
+  double kindleSeconds = .5;
+  double warmupSeconds = .18, graceSeconds = .25, holdSeconds = 20;
 };
 struct Camera {
   float eye[3] = {}, forward[3] = {};
@@ -231,6 +239,7 @@ private:
     std::vector<FlameSource> flames;
     uint32_t sprites = 0;
     double unseen = 0, burning = 0; // seconds since last drawn; since taken over
+    double fed = 0;                 // of those, as many at full strength
     bool taken = false, shown = false, held = false;
     float centre(int axis) const { return (low[axis] + high[axis]) * .5f; }
   };

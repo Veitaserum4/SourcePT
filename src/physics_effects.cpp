@@ -160,9 +160,11 @@ void ExplosionTracker::noteMaterial(const float position[3], float extent) {
     m_notes.push_back({{position[0], position[1], position[2]}, std::isfinite(extent) ? extent : 0.f});
 }
 
-bool ExplosionTracker::cooling(const float position[3]) const {
+bool ExplosionTracker::cooling(const float position[3], bool light) const {
+  // (`until` is cooldownSeconds after the explosion.)
+  const double left = light ? m_settings.cooldownSeconds - m_settings.repeatSeconds : 0;
   for (const auto &r : m_recent)
-    if (r.until > m_time && distanceSquared(r.position, position) < m_settings.cooldownDistance * m_settings.cooldownDistance)
+    if (r.until - left > m_time && distanceSquared(r.position, position) < m_settings.cooldownDistance * m_settings.cooldownDistance)
       return true;
   return false;
 }
@@ -223,7 +225,7 @@ std::vector<Explosion> ExplosionTracker::update(uint64_t frame, double seconds, 
         break;
       }
     if (matched) {
-      if (!cooling(it->light.position))
+      if (!cooling(it->light.position, true))
         confirm(it->light.position, std::clamp(it->light.radius * .5f, 64.f, 600.f), it->light.hash, "dlight and material");
       // Its materials belong to it.
       const float reach = std::max(it->light.radius, s.materialReach);
@@ -362,7 +364,7 @@ void addFlames(std::vector<FlameSource> &out, const std::vector<SpriteSource> &s
       f.radius = float(sum.radius / sum.weight) * (body ? s.bodyScale : s.flameScale);
       f.density = float(sum.strength) * (body ? s.bodyStrength : 1.f);
       f.group = group;
-      if (f.density > .05f)
+      if (f.density > .01f)
         out.push_back(f);
     }
     break;
@@ -522,7 +524,7 @@ std::vector<FlameSource> FireTracker::update(double seconds, const Camera &camer
   uint32_t taken = 0;
   for (auto &f : m_fires) {
     if (f.taken && (f.flames.empty() || distance(f) > s.farthest * 1.25f))
-      f.taken = f.shown = false, f.burning = 0;
+      f.taken = f.shown = false, f.burning = f.fed = 0;
     taken += f.taken;
   }
   while (taken < s.maxFires) {
@@ -539,8 +541,19 @@ std::vector<FlameSource> FireTracker::update(double seconds, const Camera &camer
   for (auto &f : m_fires)
     if (f.taken) {
       f.burning += seconds;
-      f.shown = f.burning >= s.warmupSeconds;
-      out.insert(out.end(), f.flames.begin(), f.flames.end());
+      float strongest = 0;
+      for (const auto &flame : f.flames)
+        strongest = std::max(strongest, flame.density);
+      if (f.burning <= s.kindleSeconds && strongest > 0 && strongest < s.kindleStrength) {
+        for (auto &flame : f.flames)
+          flame.density *= s.kindleStrength / strongest;
+        strongest = s.kindleStrength;
+      }
+      f.fed += seconds * std::min(strongest, 1.f);
+      f.shown = f.shown || f.fed >= s.warmupSeconds;
+      for (const auto &flame : f.flames)
+        if (flame.density > .05f)
+          out.push_back(flame);
     }
   return out;
 }
