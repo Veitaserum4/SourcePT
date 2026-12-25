@@ -2,6 +2,8 @@
 // grenade, a muzzle flash, sprites alone, the cooldown, material names, and
 // sprites as volume sources and their groups.
 #include "physics_effects.h"
+#include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 
@@ -154,6 +156,115 @@ int main() {
     require(t.groupAt(near) == out[0].group, "The group went with the cooldown");
     t.update(4, 6, {});
     require(t.groupAt(near) == 0, "The group stayed past its time");
+  }
+  {
+    // Fires that go on burning: a campfire's sprites (small ones at the
+    // ground, larger ones risen), its smoke, light, view and end.
+    require(flameMaterial("particle\\fire_burning_character\\fire_env_fire.vmt") && flameMaterial("particle/fire_particle_4/fire_particle_4"),
+            "A fire's flames were not flames");
+    require(!flameMaterial("effects/fire_cloud1") && !flameMaterial("particle/smoke1/smoke1"), "Not flames, taken as flames");
+    require(fireSmokeMaterial("particle/vistasmokev1/vistasmokev1_nearcull"), "A fire's smoke was not its smoke");
+    auto campfire = [](float x) {
+      std::vector<SpriteSource> v;
+      for (int i = 0; i < 12; ++i)
+        v.push_back({{x + float(i % 4) * 6 - 9, float(i / 4) * 6 - 6, 20}, 24, .6f});
+      for (int i = 0; i < 5; ++i)
+        v.push_back({{x, 0, 60 + float(i) * 12}, 40, .6f});
+      return v;
+    };
+    Camera camera; // at the origin, looking along +x, 90 degrees wide
+    camera.forward[0] = 1;
+    camera.cosHalfAngle = .7f;
+    FireTracker t;
+    const float smoke[3] = {300, 30, 250}, elsewhere[3] = {900, 0, 30}, warm[3] = {1, .6f, .2f}, blue[3] = {.2f, .4f, 1};
+    require(!t.noteFlames(campfire(300)), "A new fire's sprites were dropped at once");
+    auto flames = t.update(.1, camera);
+    require(!flames.empty() && flames.size() <= 12, "A fire was not a few flames");
+    float strongest = 0, height = 0;
+    for (const auto &f : flames) {
+      require(f.group == flames[0].group && f.group != 0, "One fire was in several groups");
+      if (f.density > strongest)
+        strongest = f.density, height = f.position[2];
+      require(f.position[2] < 40 || f.density < .3f, "A risen sprite burnt as the base does");
+    }
+    require(strongest > .9f && height < 40, "The base did not burn");
+    require(!t.ownsSmoke(smoke) && !t.ownsLight(smoke, warm), "A fire took its smoke before it was shown");
+    for (int i = 0; i < 5; ++i) {
+      t.noteFlames(campfire(300));
+      require(t.update(.1, camera).at(0).group == flames[0].group, "A fire changed its group");
+    }
+    require(t.noteFlames(campfire(300)), "A shown fire's sprites were still drawn");
+    require(t.ownsSmoke(smoke) && !t.ownsSmoke(elsewhere), "The smoke taken was not the fire's");
+    const float at[3] = {300, 0, 40};
+    require(t.ownsLight(at, warm) && !t.ownsLight(at, blue) && !t.ownsLight(elsewhere, warm), "The light taken was not the fire's");
+    t.update(.1, camera);
+    // Behind the camera: kept as it was; in view and not drawn: gone.
+    Camera away = camera;
+    away.forward[0] = -1;
+    require(!t.update(5, away).empty(), "A fire out of view went out");
+    require(t.update(.01, camera).empty() && t.status().empty(), "A fire no longer drawn went on");
+    // Out of view it does not burn for ever.
+    t.noteFlames(campfire(300));
+    t.update(.1, camera);
+    require(t.update(60, away).empty(), "A fire out of view burnt for ever");
+  }
+  {
+    // Budgets: the nearest fires, two apart are two, tiny and far ones none.
+    FireSettings s;
+    s.maxFires = 2;
+    FireTracker t(s);
+    for (float x : {300.f, 900.f, 600.f, 1700.f})
+      t.noteFlames({{{x, 0, 20}, 24, .6f}});
+    auto flames = t.update(.016, Camera{});
+    require(flames.size() == 2 && flames[0].group != flames[1].group, "The fire budget was not kept");
+    for (const auto &f : flames)
+      require(f.position[0] < 700, "A farther fire was taken before a nearer one");
+    FireTracker tiny;
+    tiny.noteFlames({{{100, 0, 0}, 2, 1}});
+    require(tiny.update(.016, Camera{}).empty(), "A match was simulated");
+    // A burning crate: its flames stay on its faces, up its whole height.
+    require(bodyFlameMaterial("particle/fire_burning_character/fire_burning_character") &&
+                !bodyFlameMaterial("particle/fire_burning_character/fire_env_fire"),
+            "A burning model's flames were told wrong");
+    FireTracker crate;
+    std::vector<SpriteSource> faces;
+    for (int i = 0; i < 200; ++i) {
+      const float along = float(i % 10) * 4 - 18, z = float((i / 10) % 5) * 9;
+      const float side = i % 2 ? 20.f : -20.f;
+      faces.push_back({{(i / 100) ? along : side, (i / 100) ? side : along, z}, 10, .5f, true});
+    }
+    crate.noteFlames(faces);
+    float top = 0;
+    const auto worn = crate.update(.016, Camera{});
+    require(worn.size() >= 8 && worn.size() <= 28, "A burning crate's flames were not its own number");
+    for (const auto &f : worn) {
+      require(std::max(std::fabs(f.position[0]), std::fabs(f.position[1])) > 13, "A crate burnt inside");
+      require(f.density > .5f, "A crate's flame was taken as risen");
+      top = std::max(top, f.position[2]);
+    }
+    require(top > 25, "A crate did not burn at its top");
+    // A burning character's two hundred sprites, walking.
+    FireTracker walker;
+    uint64_t group = 0;
+    for (int step = 0; step < 40; ++step) {
+      std::vector<SpriteSource> body;
+      for (int i = 0; i < 200; ++i)
+        body.push_back({{float(step) * 6 + float(i % 7) * 3, float(i % 5) * 4, float(i % 23) * 3}, 12, .5f});
+      walker.noteFlames(body);
+      const auto out = walker.update(.03, Camera{});
+      require(!out.empty() && out.size() <= 12, "A burning character was not a few flames");
+      require(!group || group == out[0].group, "A walking fire became another");
+      group = out[0].group;
+      // Six units in .03 s: 200 a second, once it is known to walk.
+      require(step < 20 || (std::fabs(out[0].velocity[0] - 200) < 20 && std::fabs(out[0].velocity[1]) < 5),
+              "A walking fire's velocity was not its own");
+    }
+    FireTracker still;
+    for (int step = 0; step < 20; ++step) {
+      still.noteFlames({{{float(step % 2), 0, 20}, 24, .6f}, {{10, 0, 20}, 24, .6f}});
+      for (const auto &f : still.update(.03, Camera{}))
+        require(f.velocity[0] == 0, "A flickering fire was taken as moving");
+    }
   }
   std::puts("physics effects ok");
 }

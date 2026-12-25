@@ -39,6 +39,16 @@ bool smokeMaterial(const char *name);
 // effects/fire_embers* (or OPENREMIX_PROXY_FLOW_EMBERS's): an explosion's
 // burning bits, taken over as fire around one likewise.
 bool emberMaterial(const char *name);
+// particle/fire_burning_character/*, particle/fire_particle_*, flamelets, ...
+// (or OPENREMIX_PROXY_FLOW_FLAMES's): the flames of a fire that goes on
+// burning (env_fire, a burning prop or character), see FireTracker.
+bool flameMaterial(const char *name);
+// Those of them that a burning model wears (burning_character): each stays
+// where it is on the model, none has risen from another.
+bool bodyFlameMaterial(const char *name);
+// particle/smoke1/, particle/smoke2/, particle/vistasmokev1/ (or
+// OPENREMIX_PROXY_FLOW_FIRE_SMOKE's): the smoke such a fire draws.
+bool fireSmokeMaterial(const char *name);
 // The same, against a given comma-separated prefix list.
 bool matchesPrefixes(const char *name, const std::string &prefixes);
 
@@ -49,6 +59,7 @@ struct SpriteSource {
   float position[3] = {};
   float radius = 0;
   float density = 0;
+  bool body = false; // a flame held to a burning model's surface (bodyFlameMaterial)
 };
 // A particle draw's expanded vertices as sprites: four vertices a sprite
 // when the draw is made of whole quads, else the draw as one. toWorld: the
@@ -149,6 +160,85 @@ private:
   std::vector<Decision> m_decisions;
   double m_time = 0;
   uint32_t m_confirmed = 0;
+  uint64_t m_nextGroup = 1;
+};
+
+// Fires that go on burning, as the runtime's (remixapi_VolumeSourceEXT
+// FLAME). The engine draws one as tens of flame sprites (a burning character:
+// two hundred), born at the base and carried up; the runtime wants the base
+// alone, its simulation makes the flames. So each Present the frame's flame
+// sprites are gathered into fires, a fire's into a few flames (the sprites
+// with nothing burning below them count, those above little), and the fires
+// near enough are the runtime's, up to maxFires. A fire's sprites go on being
+// drawn until its simulation has had warmupSeconds to show flames.
+//
+// Out of the camera's view the engine draws no sprites, so a fire there is
+// kept as it was last seen (its light still reaches what is in view), for
+// holdSeconds.
+struct FireSettings {
+  float reach = 72;           // units: sprites within this of a fire (beside its bounds) are its own
+  float smokeReach = 96, smokeHeight = 400; // units beside and above a fire its smoke may be
+  float smallest = 6;         // units: fires of smaller sprites stay sprites (the simulation's cells are coarser)
+  float farthest = 1600;      // units from the camera; a fire taken over stays to 1.25 times this
+  uint32_t maxFires = 8, maxFlames = 12; // fires at once, sources of each
+  uint32_t maxBodyFlames = 28;           // and of each burning model
+  float flameScale = .4f;     // a source's radius over its sprites' half size
+  float bodyScale = .7f;      // likewise on a burning model (its limbs are inside)
+  float bodyStrength = .6f;   // and its density (many small flames join above it)
+  float drop = .4f;           // and how far below their centre it is
+  // A fire moves (a running character) when it is faster than this; its
+  // flames are then this far ahead of its sprites: the simulation's picture
+  // is as much older than the frame.
+  float slowest = 40;         // units/s
+  float leadSeconds = .2f;
+  double warmupSeconds = .4, graceSeconds = .25, holdSeconds = 20;
+};
+struct Camera {
+  float eye[3] = {}, forward[3] = {};
+  float cosHalfAngle = -1; // of a cone around the whole view (-1: everything is in view)
+};
+struct FlameSource {
+  float position[3] = {};
+  float velocity[3] = {}; // units/s: its fire's (0 for one that stays)
+  float radius = 0, density = 0;
+  uint64_t group = 0;
+};
+class FireTracker {
+public:
+  explicit FireTracker(const FireSettings &settings = {}) : m_settings(settings) {}
+  // A flame draw's sprites (world). True: the runtime shows this fire, the
+  // draw is not needed.
+  bool noteFlames(const std::vector<SpriteSource> &sprites);
+  // Whether smoke drawn at `position` is that of a fire the runtime shows.
+  bool ownsSmoke(const float position[3]) const;
+  // Whether a dlight at `position` lights a fire the runtime shows (warm, at the fire).
+  bool ownsLight(const float position[3], const float color[3]) const;
+  // Each Present, after the frame's draws: this frame's sources.
+  std::vector<FlameSource> update(double seconds, const Camera &camera);
+  struct Status {
+    float position[3] = {};
+    uint32_t sprites = 0, flames = 0;
+    bool taken = false, shown = false, held = false;
+  };
+  std::vector<Status> status() const;
+  void clear();
+
+private:
+  struct Fire {
+    uint64_t group = 0;
+    float low[3] = {}, high[3] = {}; // its sprites' centres, when last seen
+    float mean[3] = {}, velocity[3] = {}; // of its sprites' centres; smoothed
+    std::vector<FlameSource> flames;
+    uint32_t sprites = 0;
+    double unseen = 0, burning = 0; // seconds since last drawn; since taken over
+    bool taken = false, shown = false, held = false;
+    float centre(int axis) const { return (low[axis] + high[axis]) * .5f; }
+  };
+  float beside(const Fire &fire, const float position[3]) const; // distance to its bounds
+  FireSettings m_settings;
+  mutable std::mutex m_mutex;
+  std::vector<SpriteSource> m_sprites; // this frame's
+  std::vector<Fire> m_fires;
   uint64_t m_nextGroup = 1;
 };
 

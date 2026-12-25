@@ -10,6 +10,9 @@ namespace {
 const char *const kDefaultPrefixes = "sprites/zerogxplode,sprites/fexplo,effects/fire_cloud,effects/explosion";
 const char *const kDefaultSmoke = "particle/smokesprites,particle/particle_smokegrenade,particle/particle_noisesphere";
 const char *const kDefaultEmbers = "effects/fire_embers";
+const char *const kDefaultFlames = "particle/fire_burning_character/,particle/fire_particle_,particle/tinyfiresprites/,"
+                                   "particles/flamelet,particles/fire1,sprites/flamelet,sprites/flames1/,sprites/fire1,sprites/fire2";
+const char *const kDefaultFireSmoke = "particle/smoke1/,particle/smoke2/,particle/vistasmokev1/";
 
 float distanceSquared(const float a[3], const float b[3]) {
   const float d[3] = {a[0] - b[0], a[1] - b[1], a[2] - b[2]};
@@ -62,6 +65,26 @@ bool smokeMaterial(const char *name) {
   static const std::string prefixes = [] {
     const char *v = std::getenv("OPENREMIX_PROXY_FLOW_SMOKE");
     return std::string(v && *v ? v : kDefaultSmoke);
+  }();
+  return matchesPrefixes(name, prefixes);
+}
+
+bool flameMaterial(const char *name) {
+  static const std::string prefixes = [] {
+    const char *v = std::getenv("OPENREMIX_PROXY_FLOW_FLAMES");
+    return std::string(v && *v ? v : kDefaultFlames);
+  }();
+  return matchesPrefixes(name, prefixes);
+}
+
+bool bodyFlameMaterial(const char *name) {
+  return matchesPrefixes(name, "particle/fire_burning_character/fire_burning_character");
+}
+
+bool fireSmokeMaterial(const char *name) {
+  static const std::string prefixes = [] {
+    const char *v = std::getenv("OPENREMIX_PROXY_FLOW_FIRE_SMOKE");
+    return std::string(v && *v ? v : kDefaultFireSmoke);
   }();
   return matchesPrefixes(name, prefixes);
 }
@@ -280,6 +303,260 @@ bool ExplosionTracker::replacedLight(uint64_t hash) const {
 std::vector<Decision> ExplosionTracker::decisions() const {
   std::lock_guard<std::mutex> lock(m_mutex);
   return m_decisions;
+}
+
+namespace {
+// A fire's sprites as at most `most` flames: merged on a grid that coarsens
+// until they fit. A sprite above another of the fire is one the engine let
+// rise: the simulation's flames do that themselves, so it counts for little.
+// A burning model's sprites are all on its surface: each counts, on a finer
+// grid (merged across the model they would burn inside it).
+void addFlames(std::vector<FlameSource> &out, const std::vector<SpriteSource> &sprites, const FireSettings &s,
+               uint64_t group, bool body) {
+  std::vector<float> weight(sprites.size(), 1);
+  for (size_t i = 0; i < sprites.size() && !body; ++i)
+    for (size_t j = 0; j < sprites.size(); ++j) {
+      const float dx = sprites[i].position[0] - sprites[j].position[0], dy = sprites[i].position[1] - sprites[j].position[1];
+      const float reach = std::max(sprites[i].radius, sprites[j].radius);
+      if (sprites[i].position[2] - sprites[j].position[2] > .75f * reach && dx * dx + dy * dy < reach * reach) {
+        weight[i] = .15f;
+        break;
+      }
+    }
+  for (float cell = body ? 10.f : 16.f; cell < 4096; cell *= body ? 1.2f : 1.5f) {
+    struct Sum {
+      int32_t at[3];
+      double weight = 0, position[3] = {}, radius = 0, strength = 0;
+    };
+    std::vector<Sum> sums;
+    bool fits = true;
+    for (size_t i = 0; i < sprites.size() && fits; ++i) {
+      const auto &p = sprites[i];
+      int32_t at[3];
+      for (int a = 0; a < 3; ++a)
+        at[a] = int32_t(std::floor(p.position[a] / cell));
+      auto it = std::find_if(sums.begin(), sums.end(), [&](const Sum &sum) { return std::equal(at, at + 3, sum.at); });
+      if (it == sums.end()) {
+        if (sums.size() >= std::max(body ? s.maxBodyFlames : s.maxFlames, 1u)) {
+          fits = false;
+          break;
+        }
+        sums.push_back({{at[0], at[1], at[2]}});
+        it = sums.end() - 1;
+      }
+      const double w = weight[i] * std::max(p.density, .01f);
+      it->weight += w;
+      for (int a = 0; a < 3; ++a)
+        it->position[a] += w * p.position[a];
+      it->radius += w * p.radius;
+      it->strength = std::max(it->strength, double(weight[i]) * std::min(p.density * 2, 1.f));
+    }
+    if (!fits)
+      continue;
+    for (const auto &sum : sums) {
+      FlameSource f;
+      for (int a = 0; a < 3; ++a)
+        f.position[a] = float(sum.position[a] / sum.weight);
+      // (A flame sprite's fire stands on its lower half.)
+      f.position[2] -= float(sum.radius / sum.weight) * (body ? 0.f : s.drop);
+      f.radius = float(sum.radius / sum.weight) * (body ? s.bodyScale : s.flameScale);
+      f.density = float(sum.strength) * (body ? s.bodyStrength : 1.f);
+      f.group = group;
+      if (f.density > .05f)
+        out.push_back(f);
+    }
+    break;
+  }
+}
+std::vector<FlameSource> flamesOf(const std::vector<SpriteSource> &sprites, const FireSettings &s, uint64_t group) {
+  std::vector<SpriteSource> kinds[2];
+  for (const auto &p : sprites)
+    kinds[p.body].push_back(p);
+  std::vector<FlameSource> out;
+  addFlames(out, kinds[0], s, group, false);
+  addFlames(out, kinds[1], s, group, true);
+  return out;
+}
+} // namespace
+
+float FireTracker::beside(const Fire &fire, const float position[3]) const {
+  float d2 = 0;
+  for (int a = 0; a < 3; ++a) {
+    const float d = std::max({fire.low[a] - position[a], position[a] - fire.high[a], 0.f});
+    d2 += d * d;
+  }
+  return std::sqrt(d2);
+}
+
+bool FireTracker::noteFlames(const std::vector<SpriteSource> &sprites) {
+  std::lock_guard<std::mutex> lock(m_mutex);
+  if (sprites.empty())
+    return false;
+  float mean[3] = {};
+  for (const auto &p : sprites)
+    for (int a = 0; a < 3; ++a)
+      mean[a] += p.position[a] / float(sprites.size());
+  for (const auto &p : sprites)
+    if (m_sprites.size() < 4096)
+      m_sprites.push_back(p);
+  for (const auto &f : m_fires)
+    if (f.shown && beside(f, mean) < m_settings.reach)
+      return true;
+  return false;
+}
+
+bool FireTracker::ownsSmoke(const float p[3]) const {
+  std::lock_guard<std::mutex> lock(m_mutex);
+  for (const auto &f : m_fires) {
+    if (!f.shown)
+      continue;
+    const float base[3] = {p[0], p[1], std::clamp(p[2], f.low[2], f.high[2])};
+    if (beside(f, base) < m_settings.smokeReach && p[2] > f.low[2] - m_settings.smokeReach &&
+        p[2] < f.high[2] + m_settings.smokeHeight)
+      return true;
+  }
+  return false;
+}
+
+bool FireTracker::ownsLight(const float position[3], const float color[3]) const {
+  if (!(color[0] > 0) || color[1] > color[0] * 1.05f || color[2] > color[0] * .8f)
+    return false;
+  std::lock_guard<std::mutex> lock(m_mutex);
+  for (const auto &f : m_fires)
+    if (f.shown && beside(f, position) < m_settings.reach)
+      return true;
+  return false;
+}
+
+std::vector<FlameSource> FireTracker::update(double seconds, const Camera &camera) {
+  std::lock_guard<std::mutex> lock(m_mutex);
+  seconds = std::max(seconds, 0.0);
+  const auto &s = m_settings;
+  auto distance = [&](const Fire &f) { return beside(f, camera.eye); };
+  // The sprites to their fires: a known one's within reach, else a new one's.
+  std::vector<std::vector<SpriteSource>> of(m_fires.size());
+  const size_t known = m_fires.size();
+  std::vector<Fire> grown = m_fires; // new fires' bounds grow as their sprites are met
+  for (const auto &p : m_sprites) {
+    size_t best = grown.size();
+    float nearest = s.reach;
+    for (size_t i = 0; i < grown.size(); ++i) {
+      const float d = beside(grown[i], p.position);
+      if (d < nearest)
+        nearest = d, best = i;
+    }
+    if (best == grown.size()) {
+      if (grown.size() >= 64)
+        continue;
+      Fire f;
+      f.group = m_nextGroup++;
+      std::copy(p.position, p.position + 3, f.low);
+      std::copy(p.position, p.position + 3, f.high);
+      grown.push_back(f);
+      of.emplace_back();
+    }
+    of[best].push_back(p);
+    if (best >= known)
+      for (int a = 0; a < 3; ++a) {
+        grown[best].low[a] = std::min(grown[best].low[a], p.position[a]);
+        grown[best].high[a] = std::max(grown[best].high[a], p.position[a]);
+      }
+  }
+  m_sprites.clear();
+  m_fires.swap(grown);
+  for (size_t i = 0; i < m_fires.size(); ++i) {
+    auto &f = m_fires[i];
+    f.sprites = uint32_t(of[i].size());
+    f.held = false;
+    if (of[i].empty()) {
+      f.unseen += seconds;
+      continue;
+    }
+    float mean[3] = {};
+    for (const auto &p : of[i])
+      for (int a = 0; a < 3; ++a)
+        mean[a] += p.position[a] / float(of[i].size());
+    if (i >= known || f.unseen > 0)
+      std::fill(f.velocity, f.velocity + 3, 0.f);
+    else if (seconds > 0) {
+      // Sprites come and go: their mean jitters, so its speed is smoothed.
+      const float share = float(1 - std::exp(-seconds / .12));
+      for (int a = 0; a < 3; ++a)
+        f.velocity[a] += ((mean[a] - f.mean[a]) / float(seconds) - f.velocity[a]) * share;
+    }
+    std::copy(mean, mean + 3, f.mean);
+    f.unseen = 0;
+    for (int a = 0; a < 3; ++a) {
+      f.low[a] = f.high[a] = of[i][0].position[a];
+      for (const auto &p : of[i]) {
+        f.low[a] = std::min(f.low[a], p.position[a]);
+        f.high[a] = std::max(f.high[a], p.position[a]);
+      }
+    }
+    float largest = 0;
+    for (const auto &p : of[i])
+      largest = std::max(largest, p.radius);
+    f.flames = largest < s.smallest ? std::vector<FlameSource>{} : flamesOf(of[i], s, f.group);
+    const float speed = std::sqrt(f.velocity[0] * f.velocity[0] + f.velocity[1] * f.velocity[1] + f.velocity[2] * f.velocity[2]);
+    if (speed > s.slowest)
+      for (auto &flame : f.flames)
+        for (int a = 0; a < 3; ++a) {
+          flame.velocity[a] = f.velocity[a];
+          flame.position[a] += f.velocity[a] * s.leadSeconds;
+        }
+  }
+  // A fire not drawn: gone, or only out of view.
+  m_fires.erase(std::remove_if(m_fires.begin(), m_fires.end(), [&](Fire &f) {
+    if (f.unseen <= 0)
+      return false;
+    float to[3], length = 0, along = 0;
+    for (int a = 0; a < 3; ++a) {
+      to[a] = f.centre(a) - camera.eye[a];
+      length += to[a] * to[a];
+      along += to[a] * camera.forward[a];
+    }
+    f.held = along < std::sqrt(length) * camera.cosHalfAngle;
+    return f.unseen > (f.held ? s.holdSeconds : s.graceSeconds);
+  }), m_fires.end());
+  // Which the runtime has: those it has while they are near, then the nearest.
+  uint32_t taken = 0;
+  for (auto &f : m_fires) {
+    if (f.taken && (f.flames.empty() || distance(f) > s.farthest * 1.25f))
+      f.taken = f.shown = false, f.burning = 0;
+    taken += f.taken;
+  }
+  while (taken < s.maxFires) {
+    Fire *next = nullptr;
+    for (auto &f : m_fires)
+      if (!f.taken && !f.flames.empty() && f.unseen <= 0 && distance(f) < (next ? distance(*next) : s.farthest))
+        next = &f;
+    if (!next)
+      break;
+    next->taken = true;
+    ++taken;
+  }
+  std::vector<FlameSource> out;
+  for (auto &f : m_fires)
+    if (f.taken) {
+      f.burning += seconds;
+      f.shown = f.burning >= s.warmupSeconds;
+      out.insert(out.end(), f.flames.begin(), f.flames.end());
+    }
+  return out;
+}
+
+std::vector<FireTracker::Status> FireTracker::status() const {
+  std::lock_guard<std::mutex> lock(m_mutex);
+  std::vector<Status> out;
+  for (const auto &f : m_fires)
+    out.push_back({{f.centre(0), f.centre(1), f.centre(2)}, f.sprites, uint32_t(f.flames.size()), f.taken, f.shown, f.held});
+  return out;
+}
+
+void FireTracker::clear() {
+  std::lock_guard<std::mutex> lock(m_mutex);
+  m_sprites.clear();
+  m_fires.clear();
 }
 
 } // namespace proxy::physics_effects

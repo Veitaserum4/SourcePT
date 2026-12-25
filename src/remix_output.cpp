@@ -6087,6 +6087,11 @@ physics_effects::ExplosionTracker g_explosions;
 // Whether the runtime simulates explosions now (asked each Present).
 std::atomic<bool> g_flowActive{false};
 bool flowReplacing() { return g_flowActive.load(std::memory_order_relaxed); }
+// Fires that go on burning, likewise (FLAME_SOURCES); OPENREMIX_PROXY_FLOW_FIRES=0:
+// the engine's sprites.
+physics_effects::FireTracker g_fires;
+std::atomic<bool> g_flowFires{false};
+bool flowFires() { return g_flowFires.load(std::memory_order_relaxed); }
 // This frame's replaced sprites as volume sources, sent at Present.
 std::mutex g_volumeSourceLock;
 // Blended materials drawn while an explosion is live, and what became of
@@ -6610,6 +6615,36 @@ bool submitParticles(const Draw &d, ParticleKind kind, uint64_t viewKey, const f
                                fire, group);
           }
           noteExplosionMaterial(0);
+          outcome = kParticleReplaced;
+          break;
+        }
+      }
+    }
+    // A steady fire's flames, and its smoke, likewise (FireTracker).
+    if (flowFires()) {
+      const char *name = engine_materials::currentName();
+      const bool flames = physics_effects::flameMaterial(name);
+      if (flames || physics_effects::fireSmokeMaterial(name)) {
+        bool owned;
+        if (flames) {
+          const bool usesAlpha = !d.blend || d.srcBlend == D3DBLEND_SRCALPHA || premultiplied;
+          auto sprites = physics_effects::spriteSources(expanded.data(), count, cameraToWorld, float(result.gain), true,
+                                                        usesAlpha);
+          const bool body = physics_effects::bodyFlameMaterial(name);
+          for (auto &sprite : sprites)
+            sprite.body = body;
+          owned = g_fires.noteFlames(sprites);
+        } else {
+          float centre[3], world[3];
+          for (int k = 0; k < 3; ++k)
+            centre[k] = (result.low[k] + result.high[k]) * .5f;
+          for (int r = 0; r < 3; ++r)
+            world[r] = cameraToWorld ? cameraToWorld[r][0] * centre[0] + cameraToWorld[r][1] * centre[1] +
+                                           cameraToWorld[r][2] * centre[2] + cameraToWorld[r][3]
+                                     : centre[r];
+          owned = g_fires.ownsSmoke(world);
+        }
+        if (owned) {
           outcome = kParticleReplaced;
           break;
         }
@@ -10432,10 +10467,12 @@ void onPresent();
 // confirms become the runtime's (CreateExplosionEXT). The request file
 // shaderapi_proxy_physics.request writes the tracker's last decisions to
 // physics.txt.
-void servicePhysicsEffects(const engine_lights::Snapshot *lights) {
+// `view`, `projection`: the frame's main camera (null: none).
+void servicePhysicsEffects(const engine_lights::Snapshot *lights, const float *view, const float *projection) {
   const auto &physics = physicsExports();
   if (!physics.create) {
     g_flowActive.store(false, std::memory_order_relaxed);
+    g_flowFires.store(false, std::memory_order_relaxed);
     return;
   }
   remixapi_PhysicsCapabilitiesEXT caps = {};
@@ -10443,6 +10480,41 @@ void servicePhysicsEffects(const engine_lights::Snapshot *lights) {
   const bool active = physics.capabilities(&caps) == REMIXAPI_ERROR_CODE_SUCCESS &&
                       (caps.flags & REMIXAPI_PHYSICS_FLOW_VOLUMES_EXT);
   g_flowActive.store(active, std::memory_order_relaxed);
+  static const bool firesAllowed = [] {
+    char v[8] = {};
+    return !GetEnvironmentVariableA("OPENREMIX_PROXY_FLOW_FIRES", v, sizeof(v)) || v[0] != '0';
+  }();
+  const bool fires = active && firesAllowed && physics.emit && (caps.flags & REMIXAPI_PHYSICS_FLAME_SOURCES_EXT);
+  if (!fires && flowFires())
+    g_fires.clear();
+  g_flowFires.store(fires, std::memory_order_relaxed);
+  if (fires && view && projection) {
+    // The view's third column is its forward axis (depth grows along it, or
+    // against it in a right-handed view); the cone reaches its corners.
+    physics_effects::Camera camera;
+    const float side = projection[11] < 0 ? -1.f : 1.f;
+    for (int i = 0; i < 3; ++i) {
+      camera.eye[i] = -(view[12] * view[i * 4] + view[13] * view[i * 4 + 1] + view[14] * view[i * 4 + 2]);
+      camera.forward[i] = side * view[i * 4 + 2];
+    }
+    const float x = projection[0] != 0 ? 1 / projection[0] : 1, y = projection[5] != 0 ? 1 / projection[5] : 1;
+    camera.cosHalfAngle = 1 / std::sqrt(1 + x * x + y * y);
+    const auto flames = g_fires.update(g_frameIntervalMs / 1000, camera);
+    std::vector<remixapi_VolumeSourceEXT> sources;
+    for (const auto &f : flames) {
+      remixapi_VolumeSourceEXT v = {};
+      v.sType = REMIXAPI_STRUCT_TYPE_VOLUME_SOURCE_EXT;
+      v.flags = REMIXAPI_VOLUME_SOURCE_FLAME_EXT;
+      v.position = {f.position[0], f.position[1], f.position[2]};
+      v.velocity = {f.velocity[0], f.velocity[1], f.velocity[2]};
+      v.radius = f.radius;
+      v.density = f.density;
+      v.group = f.group;
+      sources.push_back(v);
+    }
+    if (!sources.empty())
+      physics.emit(sources.data(), uint32_t(sources.size()));
+  }
   std::vector<physics_effects::DLightSample> samples;
   if (lights)
     for (const auto &d : lights->dlights) {
@@ -10490,6 +10562,10 @@ void servicePhysicsEffects(const engine_lights::Snapshot *lights) {
       fprintf(out, "  dlight %016llX at (%.0f %.0f %.0f) radius %.0f colour %.2f %.2f %.2f%s\n",
               static_cast<unsigned long long>(d.hash), d.position[0], d.position[1], d.position[2], d.radius,
               d.color[0], d.color[1], d.color[2], g_explosions.replacedLight(d.hash) ? " (the runtime's)" : "");
+    fprintf(out, "fires: %s\n", fires ? "the runtime's" : "the engine's sprites");
+    for (const auto &f : g_fires.status())
+      fprintf(out, "  fire at (%.0f %.0f %.0f): %u sprites, %u flames%s%s%s\n", f.position[0], f.position[1], f.position[2],
+              f.sprites, f.flames, f.taken ? ", simulated" : "", f.shown ? ", replacing its sprites" : "", f.held ? ", out of view" : "");
     for (const auto &decision : g_explosions.decisions())
       fprintf(out, "frame %llu: %s\n", static_cast<unsigned long long>(decision.frame), decision.what.c_str());
     {
@@ -11449,7 +11525,7 @@ void onPresent() {
     std::lock_guard<std::mutex> lock(g_lightLock);
     // The engine's own light state (engine_lights), as sampled for this frame.
     const auto engineLights = engine_lights::current();
-    servicePhysicsEffects(engineLights.get());
+    servicePhysicsEffects(engineLights.get(), main ? main->view : nullptr, main ? main->projection : nullptr);
     uint32_t styled = 0, styledOff = 0, duplicates = 0, projectedCopies = 0;
     g_lightDefinitions.clear();
     g_frameEdits.clear();
@@ -11550,8 +11626,9 @@ void onPresent() {
     if (engineLights)
       for (const auto *list : {&engineLights->dlights, &engineLights->projected})
         for (const auto &e : *list) {
-          // An explosion's dlight: the runtime lights its fire.
-          if (list == &engineLights->dlights && flowReplacing() && g_explosions.replacedLight(e.hash)) {
+          // An explosion's or a fire's dlight: the runtime lights its fire.
+          if (list == &engineLights->dlights && flowReplacing() &&
+              (g_explosions.replacedLight(e.hash) || (flowFires() && g_fires.ownsLight(e.position, e.color)))) {
             ++g_stats.flowLightsReplaced;
             continue;
           }
