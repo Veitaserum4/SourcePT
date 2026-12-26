@@ -287,5 +287,20 @@ int main() {
       require(!out.empty() && out[0].density > .5f, "A new fire was as faint as its sprites");
     }
   }
+  {
+    require(splashMaterial("effects/splashwake1") && !splashMaterial("effects/splash2"), "Rings on water told wrongly");
+    SplashTracker t;
+    std::vector<SpriteSource> rings = {{{0, 0, 5}, 8, 1}, {{4, 2, 5}, 8, 1}, {{200, 0, 5}, 8, 1}};
+    t.note(rings);
+    require(t.update(.01).size() == 2, "Two strikes were not two splashes");
+    for (int i = 0; i < 40; ++i) {
+      t.note(rings);
+      require(t.update(.01).empty(), "A strike's lasting rings struck again");
+    }
+    rings.push_back({{195, 3, 5}, 8, 1});
+    t.note(rings);
+    const auto again = t.update(.01);
+    require(again.size() == 1 && again[0].position[0] == 200, "Another strike at the same place was missed");
+  }
   std::puts("physics effects ok");
 }

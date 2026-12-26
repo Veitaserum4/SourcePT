@@ -71,6 +71,35 @@ struct SpriteSource {
 std::vector<SpriteSource> spriteSources(const particles::Vertex *vertices, uint32_t count,
                                         const float (*toWorld)[4], float gain, bool fire, bool useAlpha);
 
+// effects/splashwake* (or OPENREMIX_PROXY_WATER_SPLASHES's): the ring the
+// engine draws on the water where something strikes it. Not the drops', which
+// fly off it (effects/splash1-4).
+bool splashMaterial(const char *name);
+// The rings' sprites as strikes: each new place once, and again when more
+// rings are drawn there than the frame before.
+class SplashTracker {
+public:
+  struct Splash {
+    float position[3] = {}; // the ring's, or its lowest sprite's
+    float radius = 0;       // units, of the hole
+  };
+  void note(const std::vector<SpriteSource> &sprites);
+  // Each Present, after the frame's draws: the new ones.
+  std::vector<Splash> update(double seconds);
+  static constexpr float kReach = 40;                       // units
+  static constexpr double kRepeatSeconds = .08, kKeep = .25; // s, at least between strikes; a place without rings is kept
+
+private:
+  struct Place {
+    float position[3] = {};
+    double unseen = 0, since = 0;
+    uint32_t rings = 0, before = 0; // drawn there this frame, and the last
+  };
+  std::mutex m_mutex;
+  std::vector<SpriteSource> m_sprites;
+  std::vector<Place> m_places;
+};
+
 struct Settings {
   float candidateRadius = 120;   // units: a dlight at least this wide may be an explosion
   float warmth = .8f;             // blue over red at most

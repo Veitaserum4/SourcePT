@@ -53,6 +53,59 @@ bool explosionMaterial(const char *name) {
   return matchesPrefixes(name, prefixes);
 }
 
+bool splashMaterial(const char *name) {
+  static const std::string prefixes = [] {
+    const char *v = std::getenv("OPENREMIX_PROXY_WATER_SPLASHES");
+    return std::string(v && *v ? v : "effects/splashwake");
+  }();
+  return matchesPrefixes(name, prefixes);
+}
+
+void SplashTracker::note(const std::vector<SpriteSource> &sprites) {
+  std::lock_guard<std::mutex> lock(m_mutex);
+  for (const auto &s : sprites)
+    if (m_sprites.size() < 2048)
+      m_sprites.push_back(s);
+}
+
+std::vector<SplashTracker::Splash> SplashTracker::update(double seconds) {
+  std::lock_guard<std::mutex> lock(m_mutex);
+  for (auto &p : m_places)
+    p.unseen += seconds, p.since += seconds, p.before = p.rings, p.rings = 0;
+  std::vector<Splash> out;
+  const auto strike = [&](const Place &p, float radius) {
+    Splash splash;
+    std::copy(p.position, p.position + 3, splash.position);
+    splash.radius = std::clamp(radius * .5f, 6.f, 16.f);
+    out.push_back(splash);
+  };
+  for (const auto &s : m_sprites) {
+    const auto near = std::find_if(m_places.begin(), m_places.end(), [&](const Place &p) {
+      const float dx = p.position[0] - s.position[0], dy = p.position[1] - s.position[1];
+      return dx * dx + dy * dy < kReach * kReach;
+    });
+    if (near != m_places.end()) {
+      near->unseen = 0;
+      if (++near->rings > near->before && near->since > kRepeatSeconds) {
+        near->since = 0;
+        strike(*near, s.radius);
+      }
+      continue;
+    }
+    if (m_places.size() >= 256)
+      break;
+    Place p;
+    std::copy(s.position, s.position + 3, p.position);
+    p.rings = 1;
+    m_places.push_back(p);
+    strike(p, s.radius);
+  }
+  m_sprites.clear();
+  m_places.erase(std::remove_if(m_places.begin(), m_places.end(), [](const Place &p) { return p.unseen > kKeep; }),
+                 m_places.end());
+  return out;
+}
+
 bool emberMaterial(const char *name) {
   static const std::string prefixes = [] {
     const char *v = std::getenv("OPENREMIX_PROXY_FLOW_EMBERS");

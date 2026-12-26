@@ -6090,6 +6090,13 @@ bool flowReplacing() { return g_flowActive.load(std::memory_order_relaxed); }
 // Fires that go on burning, likewise (FLAME_SOURCES); OPENREMIX_PROXY_FLOW_FIRES=0:
 // the engine's sprites.
 physics_effects::FireTracker g_fires;
+physics_effects::SplashTracker g_splashes;
+uint64_t g_splashesSent = 0; // Present's thread
+std::atomic<bool> g_waterSplashes{false}; // the runtime takes them (WATER_SPLASHES)
+#ifndef REMIXAPI_PHYSICS_WATER_SPLASHES_EXT // an older runtime's headers
+#define REMIXAPI_PHYSICS_WATER_SPLASHES_EXT 0x8u
+#define REMIXAPI_VOLUME_SOURCE_SPLASH_EXT 0x8u
+#endif
 std::atomic<bool> g_flowFires{false};
 bool flowFires() { return g_flowFires.load(std::memory_order_relaxed); }
 // This frame's replaced sprites as volume sources, sent at Present.
@@ -6620,6 +6627,11 @@ bool submitParticles(const Draw &d, ParticleKind kind, uint64_t viewKey, const f
         }
       }
     }
+    // The ring where something struck water: waves in the runtime's water. The
+    // sprites are drawn all the same.
+    if (g_waterSplashes.load(std::memory_order_relaxed) &&
+        physics_effects::splashMaterial(engine_materials::currentName()))
+      g_splashes.note(physics_effects::spriteSources(expanded.data(), count, cameraToWorld, float(result.gain), false, true));
     // A steady fire's flames, and its smoke, likewise (FireTracker).
     if (flowFires()) {
       const char *name = engine_materials::currentName();
@@ -10480,6 +10492,22 @@ void servicePhysicsEffects(const engine_lights::Snapshot *lights, const float *v
   const bool active = physics.capabilities(&caps) == REMIXAPI_ERROR_CODE_SUCCESS &&
                       (caps.flags & REMIXAPI_PHYSICS_FLOW_VOLUMES_EXT);
   g_flowActive.store(active, std::memory_order_relaxed);
+  const bool splashes = physics.emit && (caps.flags & REMIXAPI_PHYSICS_WATER_SPLASHES_EXT);
+  g_waterSplashes.store(splashes, std::memory_order_relaxed);
+  if (splashes) {
+    std::vector<remixapi_VolumeSourceEXT> struck;
+    for (const auto &s : g_splashes.update(g_frameIntervalMs / 1000)) {
+      remixapi_VolumeSourceEXT v = {};
+      v.sType = REMIXAPI_STRUCT_TYPE_VOLUME_SOURCE_EXT;
+      v.flags = REMIXAPI_VOLUME_SOURCE_SPLASH_EXT;
+      v.position = {s.position[0], s.position[1], s.position[2]};
+      v.radius = s.radius;
+      v.density = 1;
+      struck.push_back(v);
+    }
+    if (!struck.empty() && physics.emit(struck.data(), uint32_t(struck.size())) == REMIXAPI_ERROR_CODE_SUCCESS)
+      g_splashesSent += struck.size();
+  }
   static const bool firesAllowed = [] {
     char v[8] = {};
     return !GetEnvironmentVariableA("OPENREMIX_PROXY_FLOW_FIRES", v, sizeof(v)) || v[0] != '0';
@@ -10562,6 +10590,8 @@ void servicePhysicsEffects(const engine_lights::Snapshot *lights, const float *v
       fprintf(out, "  dlight %016llX at (%.0f %.0f %.0f) radius %.0f colour %.2f %.2f %.2f%s\n",
               static_cast<unsigned long long>(d.hash), d.position[0], d.position[1], d.position[2], d.radius,
               d.color[0], d.color[1], d.color[2], g_explosions.replacedLight(d.hash) ? " (the runtime's)" : "");
+    fprintf(out, "water splashes: %s, %llu sent\n", splashes ? "the runtime's" : "not taken",
+            static_cast<unsigned long long>(g_splashesSent));
     fprintf(out, "fires: %s\n", fires ? "the runtime's" : "the engine's sprites");
     for (const auto &f : g_fires.status())
       fprintf(out, "  fire at (%.0f %.0f %.0f): %u sprites, %u flames%s%s%s\n", f.position[0], f.position[1], f.position[2],
