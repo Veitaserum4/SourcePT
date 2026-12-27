@@ -22,6 +22,7 @@
 // runtime, which lights its fire itself.
 #include "particles.h"
 
+#include <array>
 #include <cstdint>
 #include <map>
 #include <unordered_map>
@@ -136,12 +137,16 @@ public:
   std::vector<Hit> update(double seconds, const float eye[3], const float forward[3], bool &cleared);
   // The runtime could not place a hit: its stain is the engine's to draw.
   void refuse(uint64_t key);
+  // Where the map itself has blood: stains there are its maker's, metres wide
+  // some of them, and stay the engine's. (Kept by clear().)
+  void setMapStains(std::vector<std::array<float, 3>> places);
   void clear();
   size_t size() const;
   // Blood sprites were seen about here a moment ago.
   bool wounded(const float position[3], float reach) const;
   static constexpr double kWound = .5, kWait = .07; // s: a wound's sprites count; a stain waits for them
   static constexpr double kGone = .12;              // s: a stain in plain view and not drawn is gone
+  static constexpr float kNear = 1200;              // units from the eye: stains there before are the runtime's
   static constexpr float kReach = 500;              // units, from the wound to the stain
 
 private:
@@ -149,6 +154,7 @@ private:
     Hit hit;
     double age = 0;
     bool sent = false, refused = false;
+    bool far_ = false;       // too far to be the runtime's yet: the engine's to draw
     bool drawn = true;       // this frame
     float from[3] = {};      // the eye it was last drawn for
     double missing = 0;      // seconds it was not, though it lies in view as it did then
@@ -159,6 +165,7 @@ private:
   };
   mutable std::mutex m_mutex;
   std::map<uint64_t, Stain> m_stains;
+  std::vector<std::array<float, 3>> m_mapStains;
   std::vector<Wound> m_wounds;
 };
 

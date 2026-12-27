@@ -1411,7 +1411,11 @@ int leafAt(const Bsp &bsp, const float p[3]) {
   return index < 0 ? -1 - index : -1;
 }
 
+std::string materialPath(std::string name);
+std::vector<MapDecal> g_mapDecals;
+
 void parseMapCameras(const Bsp &bsp) {
+  g_mapDecals.clear();
   const auto [text, length] = bsp.lump<char>(kEntities);
   if (!text)
     return;
@@ -1432,6 +1436,12 @@ void parseMapCameras(const Bsp &bsp) {
                                          &g_world.playerOrigin[1], &g_world.playerOrigin[2]) == 3;
       std::sscanf(kv.values["angles"].c_str(), "%f %f %f", &g_world.playerAngles[0],
                   &g_world.playerAngles[1], &g_world.playerAngles[2]);
+    }
+    if (classname == "infodecal") {
+      MapDecal decal;
+      decal.material = materialPath(kv.values["texture"]);
+      if (std::sscanf(kv.values["origin"].c_str(), "%f %f %f", &decal.origin[0], &decal.origin[1], &decal.origin[2]) == 3)
+        g_mapDecals.push_back(decal);
     }
     if (classname != "sky_camera" || g_world.skyCamera)
       continue;
@@ -5642,6 +5652,7 @@ const std::string &loadTimings() { return g_loadTimings; }
 bool active() { return g_active; }
 
 const std::string &mapName() { return g_world.map; }
+const std::vector<MapDecal> &mapDecals() { return g_mapDecals; }
 
 bool isDetailSpriteMaterial(const char *materialName) {
   return materialName && *materialName && g_detailMaterial == materialName;

@@ -183,11 +183,15 @@ bool BloodTracker::note(const float (&position)[3][3], const float (&uv)[3][2],
     hit.seed = uint32_t(picture - pictures.begin()); // (which picture, until it is sent)
     Stain stain;
     stain.hit = hit;
+    // (An infodecal may stand a few units off its surface.)
+    stain.refused = std::any_of(m_mapStains.begin(), m_mapStains.end(), [&](const auto &place) {
+      return distanceSquared(place.data(), hit.position) < 10.f * 10.f;
+    });
     m_stains.emplace(key, stain);
-    return true;
+    return !stain.refused;
   }
   found->second.drawn = true;
-  return !found->second.refused;
+  return !found->second.refused && !found->second.far_;
 }
 
 void BloodTracker::noteSprites(const std::vector<SpriteSource> &sprites) {
@@ -243,7 +247,10 @@ std::vector<BloodTracker::Hit> BloodTracker::update(double seconds, const float 
         it = m_stains.erase(it);
         continue;
       }
-      it->second.sent = it->second.refused = false;
+      it->second.sent = false;
+      it->second.refused = std::any_of(m_mapStains.begin(), m_mapStains.end(), [&](const auto &place) {
+        return distanceSquared(place.data(), it->second.hit.position) < 10.f * 10.f;
+      });
       ++it;
     }
   for (auto &[key, stain] : m_stains)
@@ -268,6 +275,9 @@ std::vector<BloodTracker::Hit> BloodTracker::update(double seconds, const float 
     }
     if (!from && stain.age < kWait)
       continue; // the wound's sprites may come a frame later
+    stain.far_ = !from && distanceSquared(stain.hit.position, eye) > kNear * kNear;
+    if (stain.far_)
+      continue;
     stain.sent = true;
     Hit hit = stain.hit;
     hit.settled = !from;
@@ -299,6 +309,10 @@ void BloodTracker::refuse(uint64_t key) {
   std::lock_guard<std::mutex> lock(m_mutex);
   if (const auto found = m_stains.find(key); found != m_stains.end())
     found->second.refused = true;
+}
+void BloodTracker::setMapStains(std::vector<std::array<float, 3>> places) {
+  std::lock_guard<std::mutex> lock(m_mutex);
+  m_mapStains = std::move(places);
 }
 void BloodTracker::clear() {
   std::lock_guard<std::mutex> lock(m_mutex);

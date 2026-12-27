@@ -6260,6 +6260,7 @@ void dropCovers(const PhysicsExports &physics, bool all) {
     g_coversWanted.clear();
 }
 std::map<uint64_t, remixapi_SplatterHandleEXT> g_bloodPending; // Present's thread: by the tracker's key
+std::map<uint64_t, remixapi_SplatterHandleEXT> g_bloodPlaced;  // likewise, those that lie there
 uint64_t g_bloodHits = 0, g_bloodRefused = 0;
 std::atomic<size_t> g_bloodPagePictures{0};
 // The blood among the pictures a decal material draws: its rectangles of a
@@ -11374,8 +11375,14 @@ void serviceBlood(const PhysicsExports &physics, bool offered, bool canvases, co
   const bool another = map != bsp::mapName();
   if (before != replaced || another) {
     map = bsp::mapName();
+    std::vector<std::array<float, 3>> places;
+    for (const auto &decal : bsp::mapDecals())
+      if (physics_effects::bloodDecalMaterial(decal.material.c_str()))
+        places.push_back({decal.origin[0], decal.origin[1], decal.origin[2]});
+    g_blood.setMapStains(std::move(places));
     g_blood.clear();
     g_bloodPending.clear();
+    g_bloodPlaced.clear();
     if (physics.clearSplatters)
       physics.clearSplatters();
     std::lock_guard<std::mutex> lock(g_bodyBlood.mutex);
@@ -11412,11 +11419,22 @@ void serviceBlood(const PhysicsExports &physics, bool offered, bool canvases, co
       if (state == REMIXAPI_SPLATTER_FAILED_EXT) {
         g_blood.refuse(it->first);
         ++g_bloodRefused;
-      }
+      } else if (state == REMIXAPI_SPLATTER_PLACED_EXT)
+        g_bloodPlaced[it->first] = it->second;
       it = g_bloodPending.erase(it);
     } else
       ++it;
   }
+  // One that made way for others is the engine's again.
+  if (g_frame % 16 == 0)
+    for (auto it = g_bloodPlaced.begin(); it != g_bloodPlaced.end();) {
+      uint32_t state = REMIXAPI_SPLATTER_PLACED_EXT;
+      if (physics.splatterState(it->second, &state) == REMIXAPI_ERROR_CODE_SUCCESS && state == REMIXAPI_SPLATTER_GONE_EXT) {
+        g_blood.refuse(it->first);
+        it = g_bloodPlaced.erase(it);
+      } else
+        ++it;
+    }
   float eye[3], forward[3];
   const float side = projection[11] < 0 ? -1.f : 1.f;
   for (int i = 0; i < 3; ++i) {
@@ -11427,6 +11445,7 @@ void serviceBlood(const PhysicsExports &physics, bool offered, bool canvases, co
   const auto hits = g_blood.update(g_frameIntervalMs / 1000, eye, forward, cleared);
   if (cleared) {
     g_bloodPending.clear();
+    g_bloodPlaced.clear();
     std::lock_guard<std::mutex> lock(g_bodyBlood.mutex);
     physics.clearSplatters();
     g_bodyBlood.clear();

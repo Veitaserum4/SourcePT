@@ -110,6 +110,12 @@ bool playerStart(float origin[3], float angles[3]);
 bool active();
 // The loaded map's name (lower case, no folder or extension); empty without one.
 const std::string &mapName();
+// The decals the map places (infodecal): where, and their material.
+struct MapDecal {
+  float origin[3] = {};
+  std::string material;
+};
+const std::vector<MapDecal> &mapDecals();
 
 // The BSP world draws the map's overlays: engine overlay draws are dropped.
 bool overlaysActive();

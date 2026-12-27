@@ -444,6 +444,15 @@ int main() {
         settled += h.settled;
     }
     require(settled == 1, "An old stain was not told as one");
+    // The map's own blood, and old blood far away, stay the engine's.
+    BloodTracker of;
+    of.setMapStains({{100, 50, 4}});
+    require(!paint(of, 100, false), "A map's own stain was taken from it");
+    for (int i = 0; i < 20; ++i) {
+      paint(of, 100, false);
+      const bool far_ = paint(of, 3000, false);
+      require(of.update(.016, eye, forward, cleared).empty() && (i < 8 || !far_), "Blood of the map's, or far away, was thrown");
+    }
     t.refuse(hits[0].key);
     require(!paint(t, 100, false) && paint(t, 300, false), "A stain the runtime refused stayed hidden");
     t.update(.016, eye, forward, cleared);
