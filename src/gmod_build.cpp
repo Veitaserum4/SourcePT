@@ -605,7 +605,38 @@ const char *materialSystem(Materials &s, const void *bindFunction) {
   return nullptr;
 }
 
+// ---- shaderapidx9_orig.dll: CTransitionTable ----
+
+const char *transitionSearch(Transitions &t) {
+  const Module &m = t.module;
+  // mov ebp,[rsi+0x2a0] (the lists' count); test ebp,ebp; jle none; mov
+  // r15,[rsi+0x2c0] (the operations); mov rdx,[rsi+0x290] (the lists); mov
+  // r8d,r13d (the new list's offset); add r8,r15; mov [rsp+0x60],r8
+  const uintptr_t search = onlyInCode(m, "8B AE A0 02 00 00 85 ED 0F 8E ? ? ? ? 4C 8B BE C0 02 00 00 48 8B 96 90 02 00 00 "
+                                         "45 8B C5 4D 03 C7 4C 89 44 24 60");
+  if (!search)
+    return "CTransitionTable's search for a repeated list not found";
+  // none: mov ecx,[r14]; and ecx,0xff000000; movzx edi,di (the new list's
+  // length); mov eax,r13d; mov rdx,r14; and eax,0xffffff; or eax,ecx; lea
+  // rcx,[rsi+0x290]
+  const uintptr_t none = relative(m, search + 10);
+  if (!pe::bytesAt(m, none, "41 8B 0E 81 E1 00 00 00 FF 0F B7 FF 41 8B C5 49 8B D6 25 FF FF FF 00 0B C1 48 8D 8E 90 02 00 00"))
+    return "CTransitionTable does not keep a new list as read";
+  // result: mov ecx,[r14]; and ecx,0xff000000; movzx edi,di; cmp
+  // ebx,0xffffff; je none+0xc; and ebx,0xffffff; or ebx,ecx; mov [r14],ebx;
+  // mov eax,[rsi+0x2d0] (the operations' count)
+  const uintptr_t result = only(m, none, none + 0x100, "41 8B 0E 81 E1 00 00 00 FF 0F B7 FF 81 FB FF FF FF 00 74 ? "
+                                                       "81 E3 FF FF FF 00 0B D9 41 89 1E 8B 86 D0 02 00 00");
+  if (!result || result + 20 + uintptr_t(intptr_t(int8_t(*m.at<uint8_t>(result + 19)))) != none + 12)
+    return "CTransitionTable does not reuse a repeated list as read";
+  t.search = search;
+  t.result = result;
+  return nullptr;
+}
+
 std::mutex g_lock;
+Transitions g_transitions;
+bool g_transitionsFound = false;
 Engine g_engine;
 Client g_client;
 Materials g_materials;
@@ -677,7 +708,17 @@ const Materials &materials(const void *bindFunction) {
   return s;
 }
 
+const Transitions &transitions(HMODULE shaderApi) {
+  std::lock_guard<std::mutex> lock(g_lock);
+  if (!g_transitionsFound && g_transitions.module.open(shaderApi)) {
+    g_transitionsFound = true;
+    g_transitions.failure = transitionSearch(g_transitions);
+  }
+  return g_transitions;
+}
+
 namespace {
+constexpr size_t kMostGroups = 20;
 struct Group {
   const char *name;      // as the warning names it
   const char *failure;   // null: found
@@ -687,8 +728,10 @@ struct Group {
 // "not looked for" is not a failure of the build.
 bool failed(const char *failure) { return failure && std::strcmp(failure, "not looked for") != 0; }
 
-size_t groups(const Engine *e, const Client *c, const Materials *s, Group *out) {
+size_t groups(const Engine *e, const Client *c, const Materials *s, const Transitions *t, Group *out) {
   size_t n = 0;
+  if (t)
+    out[n++] = {"state transitions", t->failure, "shaderapi", t->search};
   if (e && !e->failure) {
     out[n++] = {"world lists", e->worldListsFailure, "engine", e->buildWorldLists};
     out[n++] = {"brush entities", e->brushDrawFailure, "engine", e->drawBrushModel};
@@ -714,15 +757,16 @@ size_t groups(const Engine *e, const Client *c, const Materials *s, Group *out) 
 }
 } // namespace
 
-int report(const Engine &e, const Client *c, const Materials *s, void (*line)(const char *text)) {
+int report(const Engine &e, const Client *c, const Materials *s, const Transitions *t,
+           void (*line)(const char *text)) {
   char text[512];
   int failures = 0;
   auto item = [&](const char *name, const char *module, uintptr_t rva) {
     std::snprintf(text, sizeof(text), "   %s %s+0x%llX", name, module, static_cast<unsigned long long>(rva));
     line(text);
   };
-  Group list[16];
-  const size_t n = groups(&e, c, s, list);
+  Group list[kMostGroups];
+  const size_t n = groups(&e, c, s, t, list);
   for (size_t i = 0; i < n; ++i) {
     std::snprintf(text, sizeof(text), "%s: %s", list[i].name, list[i].failure ? list[i].failure : "found");
     line(text);
@@ -786,15 +830,19 @@ int report(const Engine &e, const Client *c, const Materials *s, void (*line)(co
     item("CMaterialSubRect vtable", "materialsystem", s->subRectVtable);
     item("CMaterialSubRect::GetName", "materialsystem", s->subRectName);
   }
+  if (t && !t->failure) {
+    item("CTransitionTable search", "shaderapi", t->search);
+    item("CTransitionTable result", "shaderapi", t->result);
+  }
   return failures;
 }
 
 const char *failedSummary() {
   static std::string summary; // rebuilt under the lock; read by one thread (the frame's)
   std::lock_guard<std::mutex> lock(g_lock);
-  Group list[16];
+  Group list[kMostGroups];
   const size_t n = groups(g_engineFound ? &g_engine : nullptr, g_clientFound ? &g_client : nullptr,
-                          g_materialsFound ? &g_materials : nullptr, list);
+                          g_materialsFound ? &g_materials : nullptr, g_transitionsFound ? &g_transitions : nullptr, list);
   std::string text;
   for (size_t i = 0; i < n; ++i)
     if (failed(list[i].failure)) {

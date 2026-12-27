@@ -30,9 +30,9 @@
 // Filmmaker (x86): projected textures in all, the lightstyles and dlights in
 // the x64 ones only. L4D2 has its own flashlights
 // (l4d2_lights) and Half-Life 2 RTX none: gmod_only_stubs there.
-#if !defined(PROXY_GAME_GMOD) && !defined(PROXY_GAME_PORTAL2) && !defined(PROXY_GAME_SFM) && \
+#if !defined(PROXY_GAME_GMOD) && !defined(PROXY_PORTAL2_BRANCH) && !defined(PROXY_GAME_SFM) && \
     !defined(PROXY_GAME_SOURCE_ENGINE)
-#error "engine_lights is built for GMod, the source-built engine, Portal 2 and Source Filmmaker only"
+#error "engine_lights is built for GMod, the source-built engine, Portal 2, INFRA and Source Filmmaker only"
 #endif
 #if defined(PROXY_GAME_GMOD) || defined(PROXY_GAME_SOURCE_ENGINE)
 #define LIGHTS_X64 1 // engine_hooks.cpp's engines: lightstyles and dlights too
@@ -115,7 +115,7 @@ static_assert(offsetof(FlashlightState, color) == 0x38 && offsetof(FlashlightSta
 float brightnessScale(const FlashlightState &) { return 1; }
 bool projectsLight(const FlashlightState &) { return true; }
 
-#else // PROXY_GAME_PORTAL2
+#else // PROXY_GAME_PORTAL2, PROXY_GAME_INFRA (the same slots and code), PROXY_GAME_SFM
 
 // Portal 2 (engine.dll and client.dll of Sep 2026): the projected textures
 // only. Lightstyles and dlights stay off (bsp_world then leaves the styled
@@ -624,7 +624,7 @@ bool install() {
     g_projectedStatus = "ok (hooked)";
     g_projected = true;
   }
-#else // PROXY_GAME_PORTAL2, PROXY_GAME_SFM
+#else // PROXY_GAME_PORTAL2, PROXY_GAME_INFRA, PROXY_GAME_SFM
   g_stylesStatus = g_dlightsStatus = "off (not read in this engine)";
   if (!g_engineModule.open("engine.dll")) {
     g_projectedStatus = "engine.dll not readable";

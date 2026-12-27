@@ -133,6 +133,19 @@ jobs:
             subprojects/SDL3-3.4.14/include
             samples/remix-native
 
+      # The bridge host's VR (bridge/src/host/xr.cpp) builds against the
+      # OpenXR headers OpenRemix pins as a submodule, which the sparse
+      # checkout above leaves out: that commit, where the submodule sits.
+      - name: Check out the OpenXR headers OpenRemix pins
+        run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE/openremix"
+          sha=$(git -C openremix rev-parse HEAD:third_party/openxr/OpenXR-SDK)
+          dir=openremix/third_party/openxr/OpenXR-SDK
+          git init -q "$dir"
+          git -C "$dir" fetch -q --depth 1 https://github.com/KhronosGroup/OpenXR-SDK.git "$sha"
+          git -C "$dir" checkout -q FETCH_HEAD
+          test -f "$dir/include/openxr/openxr.h"
+
       - name: Build
         working-directory: proxy
         run: |

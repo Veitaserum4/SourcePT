@@ -8,6 +8,7 @@
 #include "d3d_hooks.h"
 #include "game.h"
 #include "api_lights.h"
+#include "gmod_turbo.h"
 #include "gmod_lua.h"
 #include "engine_lights.h"
 #include "engine_materials.h"
@@ -33,6 +34,8 @@
 #include "slots_shaderapi_sdk2013mp.h"
 #elif defined(PROXY_GAME_PORTAL2)
 #include "slots_shaderapi_portal2.h"
+#elif defined(PROXY_GAME_INFRA)
+#include "slots_shaderapi_infra.h"
 #elif defined(PROXY_GAME_SFM)
 #include "slots_shaderapi_sfm.h"
 #endif
@@ -191,6 +194,9 @@ bool loadOriginal() {
     return false;
   }
   g_origCreateInterface = reinterpret_cast<CreateInterfaceFn>(GetProcAddress(g_orig, "CreateInterface"));
+#ifdef PROXY_GAME_GMOD
+  proxy::gmod_turbo::installTransitions(g_orig);
+#endif
   if (!proxy::d3d::install(g_orig))
     log("proxy: neither a d3d9!Direct3DCreate9 nor a GetProcAddress import found; D3D hooks inactive");
   log("proxy: loaded original at %p", static_cast<void *>(g_orig));
@@ -1061,6 +1067,7 @@ DWORD WINAPI statisticsThread(void *) {
       proxy::api_lights::dumpStatistics(f);
 #ifdef PROXY_GAME_GMOD
       proxy::gmod_lua::dumpStatistics(f);
+      proxy::gmod_turbo::dumpStatistics(f);
 #endif
 #ifdef PROXY_X86_ENGINE
       proxy::x86::dumpEngineStatistics(f);
@@ -1127,6 +1134,26 @@ static void preferCachedDxvkBuffers() {
   SetEnvironmentVariableA("DXVK_CONFIG", value.c_str());
 }
 
+// The game's window in real pixels. Windows gives a program that does not
+// declare DPI awareness (infra.exe) a scaled-down view of a scaled display,
+// while the runtime in the bridge host sees the real one: on a display at
+// 150% it drew 2880x1620 for a window whose surface is 1920x1080, and only
+// the picture's top left corner was shown. This runs before the engine makes
+// its window. Nothing changes for a program that is aware already. Not Source
+// Filmmaker: its editor's own interface relies on being scaled.
+static void useRealPixels() {
+#if !defined(_WIN64) && !defined(PROXY_GAME_SFM)
+  if (IsProcessDPIAware())
+    return;
+  using SetContextFn = BOOL(WINAPI *)(HANDLE);
+  const auto set = reinterpret_cast<SetContextFn>(
+      reinterpret_cast<void *>(GetProcAddress(GetModuleHandleW(L"user32.dll"), "SetProcessDpiAwarenessContext")));
+  // -4: per monitor, version 2 (Windows 10 1703), as SDL sets for the runtime.
+  const bool done = (set && set(reinterpret_cast<HANDLE>(-4))) || SetProcessDPIAware();
+  proxy::diag::stage("the game does not declare DPI awareness: %s", done ? "set for it" : "could not be set");
+#endif
+}
+
 BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason, LPVOID) {
   if (reason == DLL_PROCESS_ATTACH) {
     g_self = instance;
@@ -1134,13 +1161,9 @@ BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason, LPVOID) {
     proxy::diag::install(instance);
     proxy::diag::stage("proxy loaded");
     preferCachedDxvkBuffers();
+    useRealPixels();
   } else if (reason == DLL_PROCESS_DETACH) {
     proxy::diag::uninstall();
   }
-#ifdef PROXY_GAME_SDK2013SP_X32
-  else if (reason == DLL_PROCESS_DETACH) {
-    proxy::diag::uninstall();
-  }
-#endif
   return TRUE;
 }

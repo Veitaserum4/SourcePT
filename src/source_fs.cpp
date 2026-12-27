@@ -39,22 +39,27 @@ std::wstring widen(const std::string &s) {
   return out;
 }
 
+// `length` bytes at `offset`, or false.
+bool readRange(const std::wstring &path, uint64_t offset, uint8_t *to, size_t length) {
+  FILE *f = _wfopen(path.c_str(), L"rb");
+  if (!f)
+    return false;
+  const bool ok = _fseeki64(f, int64_t(offset), SEEK_SET) == 0 && fread(to, 1, length, f) == length;
+  fclose(f);
+  return ok;
+}
+
 bool readFile(const std::wstring &path, std::vector<uint8_t> &out, uint64_t offset, uint64_t length) {
   FILE *f = _wfopen(path.c_str(), L"rb");
   if (!f)
     return false;
   _fseeki64(f, 0, SEEK_END);
   const uint64_t total = uint64_t(_ftelli64(f));
-  if (offset > total) {
-    fclose(f);
-    return false;
-  }
-  length = std::min(length, total - offset);
-  out.resize(size_t(length));
-  _fseeki64(f, int64_t(offset), SEEK_SET);
-  const bool ok = fread(out.data(), 1, out.size(), f) == out.size();
   fclose(f);
-  return ok;
+  if (offset > total)
+    return false;
+  out.resize(size_t(std::min(length, total - offset)));
+  return readRange(path, offset, out.data(), out.size());
 }
 
 // One pak01_dir.vpk (version 1 or 2) and its numbered archives.
@@ -117,6 +122,19 @@ struct Vpk {
     return true;
   }
 
+  // Where an entry's data (after its preload bytes) lies.
+  void locate(const Entry &e, std::wstring &file, uint64_t &base) const {
+    base = e.offset;
+    if (e.archive == 0x7fff) {
+      file = directory + L"dir.vpk";
+      base += dataStart;
+    } else {
+      wchar_t index[8];
+      swprintf(index, 8, L"%03u", unsigned(e.archive));
+      file = directory + index + L".vpk";
+    }
+  }
+
   bool read(const Entry &e, std::vector<uint8_t> &out, uint64_t offset, uint64_t length) const {
     const uint64_t total = uint64_t(e.preloadBytes) + e.length;
     if (offset > total)
@@ -135,19 +153,12 @@ struct Vpk {
     if (written < length) {
       const uint64_t inArchive = offset + written - e.preloadBytes;
       std::wstring file;
-      uint64_t base = e.offset;
-      if (e.archive == 0x7fff) {
-        file = directory + L"dir.vpk";
-        base += dataStart;
-      } else {
-        wchar_t index[8];
-        swprintf(index, 8, L"%03u", unsigned(e.archive));
-        file = directory + index + L".vpk";
-      }
-      std::vector<uint8_t> rest;
-      if (!readFile(file, rest, base + inArchive, length - written) || rest.size() != length - written)
+      uint64_t base;
+      locate(e, file, base);
+      // Straight into place: a second copy of a large file does not fit in a
+      // 32-bit game.
+      if (!readRange(file, base + inArchive, out.data() + written, size_t(length - written)))
         return false;
-      std::memcpy(out.data() + written, rest.data(), rest.size());
     }
     return true;
   }
@@ -158,21 +169,37 @@ struct SearchPath {
   std::unique_ptr<Vpk> vpk;
 };
 
-// Stored (uncompressed) zip entries: name -> (data offset, size).
+// A zip's entries, read from the map file as they are asked for.
 struct Pak {
-  std::vector<uint8_t> data;
-  // An entry: where its data starts, its stored size, its size, and whether
-  // it is LZMA compressed (zip method 14; decoded when first read).
+  std::shared_ptr<const File> file;
+  uint64_t base = 0, length = 0; // the zip in it
+  // An entry: its local header, its stored size, its size, and whether it is
+  // LZMA compressed (zip method 14; decoded when first read).
   struct Entry {
-    uint32_t start = 0, stored = 0, size = 0;
+    uint32_t local = 0, stored = 0, size = 0;
     bool lzma = false;
   };
   std::unordered_map<std::string, Entry> entries;
   std::unordered_map<std::string, std::vector<uint8_t>> decoded;
-  // An entry's bytes (nullptr: one that does not decode).
+  // Where an entry's data starts (after its local header, whose name and
+  // extra field have their own lengths). False: not one.
+  bool start(const Entry &e, uint64_t &out) const {
+    uint8_t header[30];
+    if (uint64_t(e.local) + 30 > length || !file->read(base + e.local, header, sizeof(header)) ||
+        std::memcmp(header, "PK\3\4", 4) != 0)
+      return false;
+    out = uint64_t(e.local) + 30 + (header[26] | header[27] << 8) + (header[28] | header[29] << 8);
+    return out + e.stored <= length;
+  }
+  bool read(const Entry &e, std::vector<uint8_t> &out, uint64_t offset, uint64_t count) const {
+    uint64_t at;
+    return start(e, at) && file->read(base + at + offset, size_t(count), out);
+  }
+  // A compressed entry's bytes (nullptr: one that does not decode).
   const std::vector<uint8_t> *bytes(const std::string &key, const Entry &e) {
     auto [it, added] = decoded.try_emplace(key);
-    if (added && !lzma::decodeZip(data.data() + e.start, e.stored, e.size, it->second))
+    std::vector<uint8_t> stored;
+    if (added && (!read(e, stored, 0, e.stored) || !lzma::decodeZip(stored.data(), e.stored, e.size, it->second)))
       it->second.clear();
     return it->second.size() == e.size ? &it->second : nullptr;
   }
@@ -536,6 +563,13 @@ void index() {
     addLoose(g_root + L"\\" + dir);
     addVpk(g_root + L"\\" + std::wstring(dir) + L"\\pak01_dir.vpk");
   }
+#elif defined(PROXY_GAME_INFRA)
+  // infra/gameinfo.txt has the mod alone, as Portal 2's; loose, then its
+  // packages, then platform. The maps are in the packages.
+  addLoose(g_root + L"\\infra");
+  for (const wchar_t *vpk : {L"pak01", L"pak02"})
+    addVpk(g_root + L"\\infra\\" + vpk + L"_dir.vpk");
+  addLoose(g_root + L"\\platform");
 #elif defined(PROXY_GAME_HL2RTX)
   // hl2rtx/gameinfo.txt SearchPaths (game paths, in order): hl2rtx/custom/*,
   // the mod, Half-Life 2's packages, Mapbase's (mapbase_hl2/*, its shared
@@ -571,23 +605,118 @@ void init(const std::wstring &gameRoot) {
   g_root = gameRoot;
 }
 
-void setPakfile(std::vector<uint8_t> zip) {
+File::~File() {
+  if (m_handle)
+    CloseHandle(m_handle);
+}
+
+bool File::read(uint64_t offset, void *to, size_t length) const {
+  if (offset > m_size || length > m_size - offset)
+    return false;
+  if (!m_handle) {
+    if (length)
+      std::memcpy(to, m_bytes.data() + offset, length);
+    return true;
+  }
+  auto *at = static_cast<uint8_t *>(to);
+  for (offset += m_base; length;) {
+    // The position is the call's own, not the handle's.
+    OVERLAPPED place = {};
+    place.Offset = DWORD(offset);
+    place.OffsetHigh = DWORD(offset >> 32);
+    DWORD got = 0;
+    if (!ReadFile(m_handle, at, DWORD(std::min<size_t>(length, 16u << 20)), &got, &place) || !got)
+      return false;
+    at += got, offset += got, length -= got;
+  }
+  return true;
+}
+
+bool File::read(uint64_t offset, size_t length, std::vector<uint8_t> &out) const {
+  if (offset > m_size || length > m_size - offset)
+    return false;
+  out.resize(length);
+  return read(offset, out.data(), length);
+}
+
+std::shared_ptr<const File> File::range(const std::wstring &path, uint64_t base, uint64_t length) {
+  const HANDLE handle = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                    nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+  if (handle == INVALID_HANDLE_VALUE)
+    return nullptr;
+  std::shared_ptr<File> file(new File);
+  file->m_handle = handle;
+  LARGE_INTEGER total;
+  if (!GetFileSizeEx(handle, &total) || base > uint64_t(total.QuadPart))
+    return nullptr;
+  file->m_base = base;
+  file->m_size = std::min(length, uint64_t(total.QuadPart) - base);
+  return file;
+}
+
+std::shared_ptr<const File> File::openLoose(const std::wstring &path) { return range(path, 0, ~0ull); }
+
+std::shared_ptr<const File> File::of(std::vector<uint8_t> bytes) {
+  std::shared_ptr<File> file(new File);
+  file->m_size = bytes.size();
+  file->m_bytes = std::move(bytes);
+  return file;
+}
+
+std::shared_ptr<const File> File::open(const std::string &path) {
+  {
+    std::lock_guard<std::mutex> lock(g_lock);
+    index();
+    const std::string key = normalize(path);
+    if (!g_pak.entries.count(key))
+      for (const auto &p : g_paths) {
+        if (!p.directory.empty())
+          if (auto file = openLoose(p.directory + widen(key)))
+            return file;
+        if (!p.vpk)
+          continue;
+        const auto it = p.vpk->entries.find(key);
+        if (it == p.vpk->entries.end())
+          continue;
+        if (it->second.preloadBytes)
+          break; // in two places: whole, below
+        std::wstring archive;
+        uint64_t base;
+        p.vpk->locate(it->second, archive, base);
+        auto file = range(archive, base, it->second.length);
+        return file && file->size() == it->second.length ? file : nullptr;
+      }
+  }
+  std::vector<uint8_t> bytes;
+  return fs::read(path, bytes) ? of(std::move(bytes)) : nullptr;
+}
+
+void setPakfile(std::shared_ptr<const File> map, uint64_t offset, uint64_t length) {
   std::lock_guard<std::mutex> lock(g_lock);
   g_pak = {};
-  g_pak.data = std::move(zip);
-  const auto &d = g_pak.data;
+  if (!map || length < 22 || offset > map->size() || length > map->size() - offset)
+    return;
+  // End of central directory: the last "PK\5\6" (a comment of up to 64 KiB
+  // may follow it).
+  std::vector<uint8_t> d;
   auto u16 = [&](size_t at) { uint16_t v; std::memcpy(&v, d.data() + at, 2); return uint32_t(v); };
   auto u32 = [&](size_t at) { uint32_t v; std::memcpy(&v, d.data() + at, 4); return v; };
-  if (d.size() < 22)
+  const uint64_t tail = std::min<uint64_t>(length, 22 + 65535);
+  if (!map->read(offset + length - tail, size_t(tail), d))
     return;
-  // End of central directory: the last "PK\5\6" (a comment may follow it).
   size_t eocd = d.size() - 22;
   while (eocd > 0 && u32(eocd) != 0x06054b50)
     --eocd;
   if (u32(eocd) != 0x06054b50)
     return;
-  const uint32_t count = u16(eocd + 10);
-  size_t at = u32(eocd + 16);
+  const uint32_t count = u16(eocd + 10), start = u32(eocd + 16);
+  const uint64_t end = length - tail + eocd;
+  if (start > end || !map->read(offset + start, size_t(end - start), d))
+    return;
+  g_pak.file = std::move(map);
+  g_pak.base = offset;
+  g_pak.length = length;
+  size_t at = 0;
   for (uint32_t i = 0; i < count && at + 46 <= d.size() && u32(at) == 0x02014b50; ++i) {
     const uint32_t method = u16(at + 10), stored = u32(at + 20), size = u32(at + 24), nameLength = u16(at + 28),
                    extra = u16(at + 30), comment = u16(at + 32), local = u32(at + 42);
@@ -595,11 +724,8 @@ void setPakfile(std::vector<uint8_t> zip) {
       break;
     std::string name(reinterpret_cast<const char *>(d.data() + at + 46), nameLength);
     // Stored (0), or LZMA (14: newer maps compress their pakfile).
-    if ((method == 0 || method == 14) && local + 30 <= d.size() && u32(local) == 0x04034b50) {
-      const uint32_t start = local + 30 + u16(local + 26) + u16(local + 28);
-      if (uint64_t(start) + stored <= d.size())
-        g_pak.entries[normalize(name)] = {start, stored, method == 0 ? stored : size, method == 14};
-    }
+    if ((method == 0 || method == 14) && uint64_t(local) + 30 + stored <= length)
+      g_pak.entries[normalize(name)] = {local, stored, method == 0 ? stored : size, method == 14};
     at += 46 + nameLength + extra + comment;
   }
 }
@@ -644,8 +770,7 @@ bool read(const std::string &path, std::vector<uint8_t> &out, uint64_t offset, u
       out.assign(bytes->begin() + ptrdiff_t(offset), bytes->begin() + ptrdiff_t(offset + length));
       return true;
     }
-    out.assign(g_pak.data.begin() + e.start + offset, g_pak.data.begin() + e.start + offset + length);
-    return true;
+    return g_pak.read(e, out, offset, length);
   }
   for (const auto &p : g_paths) {
     if (!p.directory.empty() && readFile(p.directory + widen(key), out, offset, length))

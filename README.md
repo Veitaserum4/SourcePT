@@ -15,6 +15,7 @@ Path tracing for Source games, powered by [OpenRemix](https://github.com/OpenRen
 * Portal 2
 
 ### Tested Games
+* INFRA
 * Left 4 Dead 2
 * SFM
 * Half-Life 2 RTX

@@ -18,13 +18,15 @@
 // portal2 engine branch, L4D2's close relative), PROXY_GAME_FOF, Fistful of
 // Frags (x86), or PROXY_GAME_SFM, Source Filmmaker (x86, sfm.exe: a 2014 build
 // of the same engine branch as Portal 2), or PROXY_GAME_SOURCE_ENGINE, an
-// engine built from source (x64). What differs between them is named
+// engine built from source (x64), or PROXY_GAME_INFRA, INFRA (x86, Portal 2's
+// engine branch). What differs between them is named
 // here; the rest of the proxy reads these instead of literals.
 #if defined(PROXY_GAME_GMOD) + defined(PROXY_GAME_SDK2013MP_X64) + defined(PROXY_GAME_L4D2) + defined(PROXY_GAME_HL2RTX) + \
         defined(PROXY_GAME_SDK2013SP_X32) + defined(PROXY_GAME_SDK2013MP_X32) + defined(PROXY_GAME_PORTAL2) +      \
-        defined(PROXY_GAME_FOF) + defined(PROXY_GAME_SFM) + defined(PROXY_GAME_SOURCE_ENGINE) !=                    \
+        defined(PROXY_GAME_FOF) + defined(PROXY_GAME_SFM) + defined(PROXY_GAME_SOURCE_ENGINE) +                     \
+        defined(PROXY_GAME_INFRA) !=                                                                                \
     1
-#error "define one of PROXY_GAME_GMOD, PROXY_GAME_SDK2013MP_X64, PROXY_GAME_L4D2, PROXY_GAME_HL2RTX, PROXY_GAME_SDK2013SP_X32, PROXY_GAME_SDK2013MP_X32, PROXY_GAME_PORTAL2, PROXY_GAME_FOF, PROXY_GAME_SFM, PROXY_GAME_SOURCE_ENGINE (meson option game)"
+#error "define one of PROXY_GAME_GMOD, PROXY_GAME_SDK2013MP_X64, PROXY_GAME_L4D2, PROXY_GAME_HL2RTX, PROXY_GAME_SDK2013SP_X32, PROXY_GAME_SDK2013MP_X32, PROXY_GAME_PORTAL2, PROXY_GAME_FOF, PROXY_GAME_SFM, PROXY_GAME_SOURCE_ENGINE, PROXY_GAME_INFRA (meson option game)"
 #endif
 #if defined(PROXY_GAME_GMOD) && !defined(_WIN64)
 #error "the Garry's Mod proxy is a 64-bit DLL"
@@ -50,6 +52,9 @@
 #if defined(PROXY_GAME_PORTAL2) && defined(_WIN64)
 #error "the Portal 2 proxy is a 32-bit DLL"
 #endif
+#if defined(PROXY_GAME_INFRA) && defined(_WIN64)
+#error "the INFRA proxy is a 32-bit DLL"
+#endif
 #if defined(PROXY_GAME_FOF) && defined(_WIN64)
 #error "the Fistful of Frags proxy is a 32-bit DLL"
 #endif
@@ -64,16 +69,23 @@
 #define PROXY_GAME_SDK2013 1
 #endif
 
+// Portal 2's engine as it shipped: Portal 2 and INFRA. One set of calling
+// conventions, fields, patterns and shaders; what only Portal 2 has (portals,
+// gels, films) stays with PROXY_GAME_PORTAL2.
+#if defined(PROXY_GAME_PORTAL2) || defined(PROXY_GAME_INFRA)
+#define PROXY_PORTAL2_BRANCH 1
+#endif
+
 // The x86 engine side (x86_engine.h): Left 4 Dead 2's engine hooks, which
-// Portal 2 and Source Filmmaker share with their own patterns.
-#if defined(PROXY_GAME_L4D2) || defined(PROXY_GAME_PORTAL2) || defined(PROXY_GAME_SFM)
+// Portal 2, INFRA and Source Filmmaker share with their own patterns.
+#if defined(PROXY_GAME_L4D2) || defined(PROXY_PORTAL2_BRANCH) || defined(PROXY_GAME_SFM)
 #define PROXY_X86_ENGINE 1
 #endif
 
-// Portal 2's engine branch (Portal 2, Source Filmmaker): IAppSystem has eight
+// Portal 2's engine branch (Portal 2, INFRA, Source Filmmaker): IAppSystem has eight
 // slots, tier0 exports "CommandLine", and the cursor goes through the input
 // stack (bridge_ui.cpp).
-#if defined(PROXY_GAME_PORTAL2) || defined(PROXY_GAME_SFM)
+#if defined(PROXY_PORTAL2_BRANCH) || defined(PROXY_GAME_SFM)
 #define PROXY_INPUT_STACK 1
 #endif
 
@@ -387,6 +399,52 @@ constexpr char kRuntimeLabel[] = "remix_bridge.dll";
 constexpr wchar_t kRuntimeModule[] = L"remix_bridge.dll";
 constexpr char kRuntimeName[] = "remix_bridge.dll";
 
+#elif defined(PROXY_GAME_INFRA)
+
+constexpr bool kGMod = false;
+// The engine blends static props whose materials alpha test (remix_output).
+constexpr bool kBlendedStaticProps = false;
+
+// INFRA (Steam app 251110, infra.exe; its modules of 2017): Portal 2's engine
+// branch, licensed and built by the developer. Portal 2's interface versions,
+// shaders and code; a few interfaces have a slot or two less.
+constexpr char kShaderApiInterface[] = "ShaderApi029";
+constexpr char kHardwareConfigInterface[] = "MaterialSystemHardwareConfig013";
+// The tracker is wrapped but not hooked (as in L4D2).
+constexpr bool kHookVBAllocTracker = false;
+constexpr bool kFixedFunction = false;
+
+// IShaderAPIDX8 (ShaderApi029, 279 slots): see slots_shaderapi_infra.h.
+// Portal 2's order without its CopyRenderTargetToTextureEx (165): the same
+// slots up to there, one less after. Each slot below read in its code.
+// SetLights (an array, count clamped to 4), Bind (m_pMaterial at +0x2c24).
+constexpr unsigned kSlotSetLight = 92;
+constexpr bool kSetLightsArray = true;
+constexpr unsigned kSlotBind = 80;
+// SetPIXMarker: an empty stub (ret 8); IMatRenderContext slot 136 jumps to
+// [g_pShaderAPI vtable+0x2e4].
+constexpr unsigned kSlotSetPIXMarker = 185;
+constexpr unsigned kSlotGetMatrix = 42;
+constexpr unsigned kSlotGetCurrentNumBones = 9;
+constexpr unsigned kSlotGetSceneFogMode = 2, kSlotGetSceneFogColor = 3, kSlotGetFogDistances = 182;
+constexpr bool kSceneFogSlots = true;
+
+// Portal 2's shaders (stdshader_dx9 names the same ones, and a parallax
+// lightmap shader and FXAA besides).
+constexpr unsigned kRegFlexScale = 13;
+constexpr char kShaderPrefix[] = "";
+
+// The cursor (bridge_ui): the input stack, as in Portal 2 (the same slots,
+// the same code).
+constexpr char kInputStackInterface[] = "InputStackSystemVersion001";
+constexpr unsigned kSlotPushInputContext = 8, kSlotEnableInputContext = 10, kSlotIsTopmostEnabledContext = 15;
+
+// The runtime: the bridge, as in L4D2.
+constexpr wchar_t kRuntimePath[] = L"\\remix_bridge.dll";
+constexpr char kRuntimeLabel[] = "remix_bridge.dll";
+constexpr wchar_t kRuntimeModule[] = L"remix_bridge.dll";
+constexpr char kRuntimeName[] = "remix_bridge.dll";
+
 #elif defined(PROXY_GAME_HL2RTX)
 
 constexpr bool kGMod = false;
@@ -681,14 +739,14 @@ constexpr unsigned kSlotAppendParm = 5, kSlotFindParm = 10;
 // fof_engine.cpp) reads the projected textures and leaves the engine's passes
 // alone, which without this lit every decal in the beam at full brightness.
 // Portal 2: never, r_flashlightrender is forced 0 (x86_engine.cpp), so none of
-// its additive draws is taken for one. The source-built engine has it forced 0
-// too (source_engine.cpp), but still draws the decals in the beam that way.
+// its additive draws is taken for one. INFRA and the source-built engine have it
+// forced 0 too (source_engine.cpp), but still draw the decals in the beam that way.
 // L4D2, Half-Life 2 RTX, Source SDK
 // 2013 Multiplayer x64 have no projected textures (engine_lights::current()
 // is null). Source Filmmaker: its lights are projected textures, read by
 // engine_lights (no cvar is forced there: the engine draws its passes).
 #if defined(PROXY_GAME_GMOD) || defined(PROXY_GAME_SDK2013SP_X32) || defined(PROXY_GAME_SDK2013MP_X32) || \
-    defined(PROXY_GAME_FOF) || defined(PROXY_GAME_SFM) || defined(PROXY_GAME_SOURCE_ENGINE)
+    defined(PROXY_GAME_FOF) || defined(PROXY_GAME_SFM) || defined(PROXY_GAME_SOURCE_ENGINE) || defined(PROXY_GAME_INFRA)
 constexpr bool kEngineFlashlightPasses = true;
 #else
 constexpr bool kEngineFlashlightPasses = false;

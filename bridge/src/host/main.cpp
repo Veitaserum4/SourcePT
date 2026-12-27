@@ -387,6 +387,34 @@ void Host::reply(uint64_t seq, int32_t result, const void *payload, uint32_t siz
     SetEvent(m_done);
 }
 
+// What a refused instance was: the runtime's code alone does not tell.
+static void logInstance(const remixapi_InstanceInfo &info) {
+  char extensions[160] = {};
+  int used = 0;
+  uint64_t identity = 0;
+  uint32_t bones = 0, instances = 0;
+  struct Base {
+    remixapi_StructType sType;
+    void *pNext;
+  };
+  for (auto *e = static_cast<const Base *>(info.pNext); e; e = static_cast<const Base *>(e->pNext)) {
+    if (used >= 0 && used < int(sizeof(extensions)) - 12)
+      used += snprintf(extensions + used, sizeof(extensions) - used, " %d", int(e->sType));
+    if (e->sType == REMIXAPI_STRUCT_TYPE_INSTANCE_IDENTITY_EXT)
+      identity = reinterpret_cast<const remixapi_InstanceIdentityEXT *>(e)->instanceId;
+    else if (e->sType == REMIXAPI_STRUCT_TYPE_INSTANCE_INFO_BONE_TRANSFORMS_EXT)
+      bones = reinterpret_cast<const remixapi_InstanceInfoBoneTransformsEXT *>(e)->boneTransforms_count;
+    else if (e->sType == REMIXAPI_STRUCT_TYPE_INSTANCE_INFO_GPU_INSTANCING_EXT)
+      instances = reinterpret_cast<const remixapi_InstanceInfoGpuInstancingEXT *>(e)->instanceTransforms_count;
+  }
+  const auto &m = info.transform.matrix;
+  g_log.write("host: refused instance: mesh %p identity %llx categories %x bones %u instances %u extensions%s | "
+              "%g %g %g %g / %g %g %g %g / %g %g %g %g",
+              static_cast<const void *>(info.mesh), static_cast<unsigned long long>(identity),
+              unsigned(info.categoryFlags), bones, instances, extensions, m[0][0], m[0][1], m[0][2], m[0][3], m[1][0],
+              m[1][1], m[1][2], m[1][3], m[2][0], m[2][1], m[2][2], m[2][3]);
+}
+
 void Host::asyncResult(Op op, remixapi_ErrorCode code) {
   if (code == REMIXAPI_ERROR_CODE_SUCCESS)
     return;
@@ -509,6 +537,8 @@ void Host::execute(const Record *rec, uint32_t size) {
     auto *info = arg<remixapi_InstanceInfo>(A((ArgsInfo *)nullptr).info, S_InstanceInfo);
     if (info && info->mesh)
       r = api.DrawInstance(info);
+    if (r != REMIXAPI_ERROR_CODE_SUCCESS && m_failures < 64)
+      logInstance(*info);
     break;
   }
   case Op::CreateLight: {

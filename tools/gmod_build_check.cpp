@@ -68,7 +68,7 @@ int main(int argc, char **argv) {
     std::printf("%s\n", engine.failure);
   if (!client)
     std::printf("client.dll not readable\n");
-  const int failures = gmod_build::report(engine, client, &materials, &line) + (engine.failure ? 1 : 0) + (client ? 0 : 1);
+  const int failures = gmod_build::report(engine, client, &materials, &gmod_build::transitions(api), &line) + (engine.failure ? 1 : 0) + (client ? 0 : 1);
   std::printf("%d not found\n", failures);
   return failures;
 }

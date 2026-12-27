@@ -143,6 +143,9 @@
 //     (call [eax+0x288]) for the thread's call queue.
 //   MaterialVarFlags_t: L4D2's ($model at bit 11; bit 9 $pseudotranslucent).
 //
+// INFRA (x86, 2017): Portal 2's slots, fields and code; m_pMaterial at
+// +0x2c24, and the getters ask CMaterialSystem slot 160 (call [eax+0x280]).
+//
 // Source Filmmaker (x86, materialsystem.dll and shaderapidx9_orig.dll of Nov
 // 2014): L4D2's code and fields, found and checked as there, with these
 // changes:
@@ -182,7 +185,7 @@ constexpr unsigned kSlotGetName = 0, kSlotParamCount = 40, kSlotParams = 41, kSl
 #else
 constexpr unsigned kSlotGetName = 0, kSlotParamCount = 40, kSlotParams = 41, kSlotShaderName = 49;
 #endif
-#ifdef PROXY_GAME_PORTAL2
+#ifdef PROXY_PORTAL2_BRANCH
 constexpr unsigned kVarGetName = 2, kVarGetString = 7, kVarIsDefined = 18, kVarGetInt = 27, kVarGetFloat = 28,
                    kVarGetVec = 30;
 #else
@@ -201,7 +204,7 @@ constexpr size_t kSubRectPageOffset = 0x8, kSubRectNameOffset = 0x14;
 constexpr size_t kMaterialCount = 0x2a, kMaterialParams = 0x50, kMaterialName = 0x20, kMaterialShader = 0x18;
 constexpr size_t kVarType = 0x24, kVarTexture = 0x30;
 #else
-#if defined(PROXY_GAME_L4D2) || defined(PROXY_GAME_PORTAL2) || defined(PROXY_GAME_SFM)
+#if defined(PROXY_GAME_L4D2) || defined(PROXY_PORTAL2_BRANCH) || defined(PROXY_GAME_SFM)
 constexpr size_t kSubRectPageOffset = 0x4, kSubRectNameOffset = 0x10;
 #else
 constexpr size_t kSubRectPageOffset = 0x4, kSubRectNameOffset = 0xc;
@@ -766,18 +769,26 @@ constexpr Code kCode = {
     // mov eax,[ecx+4] (the page)
     "8B 41 04 C3",
 };
-#elif defined(PROXY_GAME_PORTAL2)
-// Portal 2: L4D2's code; the getters ask slot 162 (call [eax+0x288]).
+#elif defined(PROXY_PORTAL2_BRANCH)
+// Portal 2: L4D2's code; the getters ask slot 162 (call [eax+0x288]), INFRA's
+// slot 160 (call [eax+0x280]). m_pMaterial: +0x2c00, INFRA +0x2c24.
+#ifdef PROXY_GAME_INFRA
+#define QUEUE_SLOT "80 02 00 00"
+#define BOUND_MATERIAL "24 2C 00 00"
+#else
+#define QUEUE_SLOT "88 02 00 00"
+#define BOUND_MATERIAL "00 2C 00 00"
+#endif
 #define VAR_GETTER(tail)                                                                                              \
-  "56 8B F1 8B 0D ? ? ? ? 8B 01 8B 90 88 02 00 00 FF D2 85 C0 74 2E F6 46 1C 80 75 28 8A 46 1D 3C FF 74 21 8B 0D ? ? " \
-  "? ? 0F B6 C0 8D 34 80 8B 01 8B 90 88 02 00 00 8D 34 F5 ? ? ? ? FF D2 85 C0 75 D2 " tail
+  "56 8B F1 8B 0D ? ? ? ? 8B 01 8B 90 " QUEUE_SLOT " FF D2 85 C0 74 2E F6 46 1C 80 75 28 8A 46 1D 3C FF 74 21 8B 0D ? ? " \
+  "? ? 0F B6 C0 8D 34 80 8B 01 8B 90 " QUEUE_SLOT " 8D 34 F5 ? ? ? ? FF D2 85 C0 75 D2 " tail
 constexpr Code kCode = {
-    // L4D2's Bind with m_pMaterial at [edi+0x2c00]: ... InMaterialPage
+    // L4D2's Bind with m_pMaterial at [edi+m_pMaterial]: ... InMaterialPage
     // (slot 7) on both; ...; GetMaterialPage (slot 10) on both; ...; mov
-    // [edi+0x2c00],esi; ...; ret 4
-    "55 8B EC 56 8B 75 08 57 8B F9 8B 8F 00 2C 00 00 85 C9 74 ? 85 F6 74 ? 8B 01 8B 50 1C FF D2 84 C0 74 ? 8B 06 "
-    "8B 50 1C 8B CE FF D2 84 C0 74 ? 8B 8F 00 2C 00 00 8B 01 8B 50 28 53 FF D2 8B D8 8B 06 8B 50 28 8B CE FF D2 "
-    "3B D8 0F 95 C0 5B 84 C0 74 ? 89 B7 00 2C 00 00 5F 5E 5D C2 04 00",
+    // [edi+m_pMaterial],esi; ...; ret 4
+    "55 8B EC 56 8B 75 08 57 8B F9 8B 8F " BOUND_MATERIAL " 85 C9 74 ? 85 F6 74 ? 8B 01 8B 50 1C FF D2 84 C0 74 ? 8B 06 "
+    "8B 50 1C 8B CE FF D2 84 C0 74 ? 8B 8F " BOUND_MATERIAL " 8B 01 8B 50 28 53 FF D2 8B D8 8B 06 8B 50 28 8B CE FF D2 "
+    "3B D8 0F 95 C0 5B 84 C0 74 ? 89 B7 " BOUND_MATERIAL " 5F 5E 5D C2 04 00",
     nullptr, 0,
     // add ecx,0x18 (the name symbol); jmp CUtlSymbol::String
     "83 C1 18 E9",
@@ -798,8 +809,8 @@ constexpr Code kCode = {
     VAR_GETTER("8D 46 0C 5E C3"),
     // The twin as above (in ebx); movzx eax, byte [ebx+0x1c]; and eax,0xf;
     // cmp eax,8; ja; jmp [eax*4+table] (by type)
-    "55 8B EC 83 EC 08 53 8B D9 8B 0D ? ? ? ? 8B 01 8B 90 88 02 00 00 56 57 FF D2 85 C0 74 2F 90 F6 43 1C 80 75 28 8A "
-    "43 1D 3C FF 74 21 8B 0D ? ? ? ? 0F B6 C0 8D 1C 80 8B 01 8B 90 88 02 00 00 8D 1C DD ? ? ? ? FF D2 85 C0 75 D2 0F "
+    "55 8B EC 83 EC 08 53 8B D9 8B 0D ? ? ? ? 8B 01 8B 90 " QUEUE_SLOT " 56 57 FF D2 85 C0 74 2F 90 F6 43 1C 80 75 28 8A "
+    "43 1D 3C FF 74 21 8B 0D ? ? ? ? 0F B6 C0 8D 1C 80 8B 01 8B 90 " QUEUE_SLOT " 8D 1C DD ? ? ? ? FF D2 85 C0 75 D2 0F "
     "B6 43 1C 83 E0 0F 83 F8 08 0F 87 ? ? ? ? FF 24 85",
     // mov eax,[ebx+4]; ...; ret
     "8B 43 04 5F 5E 5B 8B E5 5D C3",

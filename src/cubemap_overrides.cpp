@@ -1,6 +1,7 @@
 #include "cubemap_overrides.h"
 #include <windows.h>
 #include <bcrypt.h>
+#include <algorithm>
 #include <cstdio>
 #include <cstring>
 #include <stdexcept>
@@ -9,6 +10,12 @@ namespace proxy::cubemaps {
   static_assert(sizeof(remixapi_ReflectionVolumeEXT) == 96);
   static_assert(sizeof(remixapi_ReflectionSamplingEXT) == 28);
   Fingerprint fingerprint(const std::vector<uint8_t> & bytes) {
+    return fingerprint(bytes.size(), [&](uint64_t offset, uint8_t *to, size_t length) {
+      std::memcpy(to, bytes.data() + offset, length);
+      return true;
+    });
+  }
+  Fingerprint fingerprint(uint64_t size, const std::function<bool(uint64_t, uint8_t *, size_t)> & read) {
     struct Hash {
       BCRYPT_ALG_HANDLE algorithm{};
       BCRYPT_HASH_HANDLE hash{};
@@ -20,8 +27,13 @@ namespace proxy::cubemaps {
     auto check = [](NTSTATUS status) { if (status < 0) throw std::runtime_error("BSP SHA-256 failed"); };
     check(BCryptOpenAlgorithmProvider(&state.algorithm, BCRYPT_SHA256_ALGORITHM, nullptr, 0));
     check(BCryptCreateHash(state.algorithm, &state.hash, nullptr, 0, nullptr, 0, 0));
-    if (bytes.size() > UINT32_MAX) throw std::runtime_error("BSP too large for fingerprint");
-    check(BCryptHashData(state.hash, const_cast<PUCHAR>(bytes.data()), ULONG(bytes.size()), 0));
+    std::vector<uint8_t> part(size_t(std::min<uint64_t>(size, 1u << 20)));
+    for (uint64_t done = 0; done < size;) {
+      const size_t length = size_t(std::min<uint64_t>(size - done, part.size()));
+      if (!read(done, part.data(), length)) throw std::runtime_error("Cannot read the BSP for its fingerprint");
+      check(BCryptHashData(state.hash, part.data(), ULONG(length), 0));
+      done += length;
+    }
     Fingerprint result{};
     check(BCryptFinishHash(state.hash, result.data(), ULONG(result.size()), 0));
     return result;
@@ -49,10 +61,13 @@ namespace proxy::cubemaps {
     return result; // Native API validates IDs, finite rigid frames, bounds and origins atomically.
   }
   void Watcher::configure(const std::vector<uint8_t> & map, uint64_t sceneId, std::filesystem::path file) {
+    configure([hash = fingerprint(map)] { return hash; }, sceneId, std::move(file));
+  }
+  void Watcher::configure(std::function<Fingerprint()> map, uint64_t sceneId, std::filesystem::path file) {
     m_file.clear();
     m_scene = 0;
     m_error.clear();
-    m_map = fingerprint(map);
+    m_fingerprint = std::move(map);
     m_scene = sceneId;
     m_file = std::move(file);
     m_seen.clear();
@@ -91,6 +106,10 @@ namespace proxy::cubemaps {
       if (!ReadFile(input.handle, bytes.data(), DWORD(bytes.size()), &read, nullptr) || read != bytes.size())
         throw std::runtime_error("Incomplete cubemap sidecar read");
       if (bytes == m_seen) return;
+      if (m_fingerprint) {
+        m_map = m_fingerprint();
+        m_fingerprint = nullptr;
+      }
       auto document = decode(bytes, m_map);
       const auto &volumes = document.volumes;
       const remixapi_ReflectionVolumesInfoEXT request{sizeof(request), REMIXAPI_REFLECTION_VOLUMES_VERSION_EXT,

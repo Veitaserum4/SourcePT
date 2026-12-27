@@ -44,7 +44,7 @@ common_sources = [
   'src/host_passes.cpp', 'src/vb_origins.cpp', 'src/bake_sky.cpp', 'src/bake_sky_cache.cpp',
   'src/source_lights.cpp', 'src/styled_lights.cpp', 'src/frame_profile.cpp', 'src/light_editor.cpp',
   'src/shader_tables.cpp', 'src/fixed_function.cpp', 'src/api_lights.cpp', 'src/physics_effects.cpp',
-  'deps/lzma/LzmaDec.c', host_shaders,
+  'deps/lzma/LzmaDec.c', 'deps/lz4/lz4.c', host_shaders,
 ]
 cpp_compiler = meson.get_compiler('cpp')
 is_gcc_syntax = cpp_compiler.get_argument_syntax() == 'gcc'
@@ -62,6 +62,11 @@ x86_sources = ['src/gmod_only_stubs.cpp', 'src/pe_module.cpp', 'src/bridge_ui.cp
 if cpu == 'x86' and is_gcc_syntax
   link_args += '-Wl,--enable-stdcall-fixup'
 endif
+# src/entry.cpp
+entry_args = []
+if is_gcc_syntax
+  entry_args = cpu == 'x86' ? ['-Wl,-e,_ProxyEntry@12'] : ['-Wl,-e,ProxyEntry']
+endif
 
 # The variants: the architecture, the define src/game.h reads, what the
 # variant adds to the common sources, and its exports.
@@ -70,7 +75,8 @@ variants = {
     'cpu': 'x86_64', 'what': 'Garry\'s Mod', 'args': ['-DPROXY_GAME_GMOD'],
     'sources': ['src/engine_hooks.cpp', 'src/remix_ui.cpp', 'src/engine_patches.cpp', 'src/engine_lights.cpp',
                 'src/engine_shadows.cpp', 'src/engine_nocull.cpp', 'src/engine_mirrors.cpp',
-                'src/workshop_content.cpp', 'src/gmod_build.cpp', 'src/pe_module.cpp', 'src/gmod_lua.cpp'],
+                'src/workshop_content.cpp', 'src/gmod_build.cpp', 'src/pe_module.cpp', 'src/gmod_lua.cpp',
+                'src/gmod_turbo.cpp'],
     'def': 'shaderapidx9.def',
   },
   # Source SDK 2013 Multiplayer x64 (Source SDK Base 2013 Multiplayer, Team
@@ -105,6 +111,12 @@ variants = {
     'cpu': 'x86', 'what': 'Portal 2', 'args': x86_args + ['-DPROXY_GAME_PORTAL2'],
     'sources': x86_sources + ['src/x86_engine.cpp', 'src/x86_cull.cpp', 'src/engine_lights.cpp',
                               'src/portal2_portals.cpp'],
+    'def': 'shaderapidx9_portal2.def',
+  },
+  # INFRA: Portal 2's engine branch and engine side, without the portals.
+  'infra': {
+    'cpu': 'x86', 'what': 'INFRA', 'args': x86_args + ['-DPROXY_GAME_INFRA'],
+    'sources': x86_sources + ['src/x86_engine.cpp', 'src/x86_cull.cpp', 'src/engine_lights.cpp'],
     'def': 'shaderapidx9_portal2.def',
   },
   # Half-Life 2 RTX: no engine side yet (src/hl2rtx_engine.cpp).
@@ -160,7 +172,7 @@ if game == 'sdk2013sp-x32' or (game == 'all' and cpu == 'x86')
     link_args: link_args,
   )
 endif
-proxy_inc = include_directories(remix_inc, sdl_inc, 'deps/xxhash')
+proxy_inc = include_directories(remix_inc, sdl_inc, 'deps/xxhash', 'deps/lz4')
 
 if game != 'all'
   variant = variants[game]
@@ -169,13 +181,13 @@ if game != 'all'
       variant['what'], variant['cpu'] == 'x86_64' ? '64-bit' : '32-bit', cross_files[variant['cpu']]))
   endif
   cpp_args = common_args + variant['args']
-  shared_library('shaderapidx9', common_sources + variant['sources'],
+  shared_library('shaderapidx9', common_sources + variant['sources'] + ['src/entry.cpp'],
     include_directories: proxy_inc,
     dependencies: [dxso_dep, bcrypt_dep],
     cpp_args: cpp_args,
     name_prefix: '',
     vs_module_defs: variant['def'],
-    link_args: link_args,
+    link_args: link_args + entry_args,
   )
 else
   # Every variant of this architecture in one DLL. Each is compiled as it is
@@ -209,13 +221,13 @@ else
   endforeach
   variants_h = configure_file(output: 'proxy_variants.h',
     configuration: {'PROXY_VARIANT_LIST': variant_list})
-  shared_library('shaderapidx9', 'src/dispatch.cpp', variants_h,
+  shared_library('shaderapidx9', 'src/dispatch.cpp', 'src/entry.cpp', variants_h,
     link_whole: variant_libraries,
     dependencies: [dxso_dep, bcrypt_dep],
     cpp_args: common_args,
     name_prefix: '',
     vs_module_defs: cpu == 'x86_64' ? 'shaderapidx9_all_x64.def' : 'shaderapidx9_all_x86.def',
-    link_args: link_args,
+    link_args: link_args + entry_args,
   )
   # The development fixtures below are Garry's Mod's.
   cpp_args = common_args + variants['gmod']['args']

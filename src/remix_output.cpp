@@ -550,6 +550,24 @@ std::unordered_map<const void *, std::shared_ptr<RemixTexture>> g_textures;
 // D3D textures with identical contents share one record: the dxvk hash names
 // the runtime texture and material, and mods key material replacements by it.
 std::unordered_map<uint64_t, std::weak_ptr<RemixTexture>> g_texturesByHash;
+#if !defined(PROXY_GAME_SDK2013SP_X32)
+// Virtual D3DPOOL_MANAGED textures whose level 0 has been hashed in place,
+// deferred from g_api.CreateTexture until actually bound/referenced by a draw
+// or BSP/PBR material. Guarded by g_textureLock.
+struct LazyTexture {
+  const void *texture = nullptr;
+  uint32_t width = 0, height = 0, levels = 0;
+  D3DFORMAT format = D3DFMT_UNKNOWN;
+  uint64_t contentHash = 0, legacyHash = 0, opaqueHash = 0;
+  uint32_t version = 1;
+  bool realizedSingle = false;
+};
+std::unordered_map<const void *, LazyTexture> g_lazyTextures;
+std::unordered_map<uint64_t, const void *> g_lazyByHash;
+std::atomic<uint32_t> g_lazyRealized{0};
+std::shared_ptr<RemixTexture> resolveTexture(const void *texture);
+std::shared_ptr<RemixTexture> resolveTextureByHash(uint64_t hash);
+#endif
 std::wstring g_moduleDir; // directory of the game executable
 
 // CPU copies of small textures (level 0, tightly packed native format) for UI
@@ -568,6 +586,10 @@ struct CpuTexture {
   // Texels changed since registration (x0, y0, x1, y1; empty: x1 <= x0):
   // forwarded as a region update (Chromium repaints dirty rectangles).
   uint32_t dirty[4] = {};
+  // The texture `data` can be read from again (onTextureReadable), else null:
+  // `data` is empty while nothing needs it (cpuPixels).
+  IDirect3DTexture9 *source = nullptr;
+  uint32_t uploads = 0; // whole ones: a texture written again and again keeps its copy
   void touch(uint32_t x0, uint32_t y0, uint32_t x1, uint32_t y1) {
     x1 = std::min(x1, width);
     y1 = std::min(y1, height);
@@ -623,6 +645,36 @@ bool levelLayout(D3DFORMAT format, uint32_t width, uint32_t height, uint32_t &ro
   default:
     return false;
   }
+}
+
+// The copy's pixels, read back if they were dropped (empty: the read failed).
+// Caller holds g_textureLock.
+std::atomic<uint32_t> g_cpuReadbacks{0};
+std::vector<uint8_t> &cpuPixels(CpuTexture &cpu) {
+  uint32_t rowBytes, rows;
+  if (!cpu.data.empty() || !cpu.source || !levelLayout(cpu.format, cpu.width, cpu.height, rowBytes, rows))
+    return cpu.data;
+  D3DLOCKED_RECT locked = {};
+  if (FAILED(cpu.source->LockRect(0, &locked, nullptr, D3DLOCK_READONLY)))
+    return cpu.data;
+  if (locked.pBits) {
+    cpu.data.resize(size_t(rowBytes) * rows);
+    for (uint32_t y = 0; y < rows; ++y)
+      std::memcpy(cpu.data.data() + size_t(y) * rowBytes, static_cast<const uint8_t *>(locked.pBits) + size_t(y) * locked.Pitch,
+                  rowBytes);
+    if (cpu.format == D3DFMT_X8R8G8B8) // as onTextureUpload stores it
+      for (size_t i = 3; i < cpu.data.size(); i += 4)
+        cpu.data[i] = 0xff;
+  }
+  cpu.source->UnlockRect(0);
+  ++g_cpuReadbacks;
+  return cpu.data;
+}
+
+// Done with pixels that can be read back.
+void dropCpuPixels(CpuTexture &cpu) {
+  if (cpu.source)
+    std::vector<uint8_t>().swap(cpu.data);
 }
 
 // CPU copies feed UI textures (RegisterUITexture). GMod's Chromium panels
@@ -839,6 +891,10 @@ void createPendingTexture(const void *texture, PendingTexture &p) {
   mips.generate = true;
   std::vector<uint8_t> chain;
   if (p.levels > 1 && p.complete()) {
+    size_t total = 0;
+    for (const auto &bytes : p.level)
+      total += bytes.size();
+    chain.reserve(total);
     for (const auto &bytes : p.level)
       chain.insert(chain.end(), bytes.begin(), bytes.end());
     info.mipLevels = p.levels;
@@ -997,7 +1053,10 @@ uint64_t textureHash(const void *texture) {
 void noteReplacementKey(uint64_t key, char kind) {
 #else
   auto it = g_textures.find(texture);
-  return it == g_textures.end() ? 0 : it->second->hash;
+  if (it != g_textures.end())
+    return it->second->hash;
+  auto lit = g_lazyTextures.find(texture);
+  return lit == g_lazyTextures.end() ? 0 : (lit->second.contentHash ? lit->second.contentHash : 1);
 }
 
 // Dev aid (OPENREMIX_PROXY_DUMP_KEYS=1): every mesh replacement key drawn is
@@ -1036,7 +1095,14 @@ uint64_t legacyTextureHash(const void *texture) {
     return 0;
   std::lock_guard<std::recursive_mutex> lock(g_textureLock);
   auto it = g_textures.find(texture);
-  return it == g_textures.end() ? 0 : it->second->legacyHash;
+  if (it != g_textures.end())
+    return it->second->legacyHash;
+#if !defined(PROXY_GAME_SDK2013SP_X32)
+  auto lit = g_lazyTextures.find(texture);
+  if (lit != g_lazyTextures.end())
+    return lit->second.legacyHash;
+#endif
+  return 0;
 }
 
 uint64_t meshKeyTextureHash(const void *texture) {
@@ -1337,8 +1403,8 @@ remixapi_MaterialHandle materialFor(const void *texture, float skyBrightness = 0
   return t ? ensureMaterial(*t, skyBrightness, nearest) : nullptr;
 #else
   refreshPartialTexture(texture);
-  auto it = g_textures.find(texture);
-  return it == g_textures.end() ? nullptr : ensureMaterial(*it->second, skyBrightness, nearest);
+  auto t = resolveTexture(texture);
+  return t ? ensureMaterial(*t, skyBrightness, nearest) : nullptr;
 #endif
 }
 
@@ -1460,10 +1526,7 @@ uint64_t uploadedTextureHash(uint64_t hash) {
   }
   return 0;
 #else
-  auto found = g_texturesByHash.find(hash);
-  if (found == g_texturesByHash.end())
-    return 0;
-  const auto texture = found->second.lock();
+  auto texture = resolveTextureByHash(hash);
   return texture ? texture->hash : 0;
 #endif
 }
@@ -1479,9 +1542,9 @@ NamedTexture &namedTexture(const std::string &name, uint32_t frame = 0) {
   return it->second;
 }
 
-#if defined(PROXY_GAME_PORTAL2)
+#if defined(PROXY_PORTAL2_BRANCH)
 // Textures the proxy reads from the game's files: the maps of a PBR
-// conversion the engine does not upload. Portal 2 runs without bump mapping
+// conversion the engine does not upload. Portal 2 (and INFRA) runs without bump mapping
 // (x86_engine: mat_fastnobump, gpu_level 0) and loads no normal map, so no
 // surface of the map had one, and a material waiting for one stayed
 // untextured (bsp_world submit). By name; a null record: the file gave no
@@ -1590,10 +1653,10 @@ remixapi_MaterialHandle clampedMaterialFor(const void *texture, bool nearest = f
     return nullptr;
   RemixTexture &t = *found;
 #else
-  auto it = g_textures.find(texture);
-  if (it == g_textures.end())
+  auto found = resolveTexture(texture);
+  if (!found)
     return nullptr;
-  RemixTexture &t = *it->second;
+  RemixTexture &t = *found;
 #endif
   remixapi_MaterialHandle &slot = nearest ? t.pointClampMaterial : t.clampMaterial;
   if (!slot) {
@@ -1696,8 +1759,7 @@ remixapi_MaterialHandle materialForName(const std::string &name, bool nearest = 
   if (!hash)
     return nullptr;
   std::lock_guard<std::recursive_mutex> lock(g_textureLock);
-  const auto found = g_texturesByHash.find(hash);
-  const auto texture = found != g_texturesByHash.end() ? found->second.lock() : nullptr;
+  const auto texture = resolveTextureByHash(hash);
   return texture ? ensureMaterial(*texture, 0, nearest) : nullptr;
 #endif
 }
@@ -1800,7 +1862,7 @@ PbrMaps pbrMapsFor(const RemixTexture &t, const engine_materials::Shading &s, bo
     if (name == s.base)
       return t.hash;
     uint64_t hash = maskTextureHash(name, false);
-#if defined(PROXY_GAME_PORTAL2)
+#if defined(PROXY_PORTAL2_BRANCH)
     if (!hash)
       hash = fileTextureHash(name);
 #endif
@@ -2112,16 +2174,16 @@ remixapi_MaterialHandle materialFor(const void *texture, const engine_materials:
   const PbrMaps maps = pbrMapsFor(*t, s, false);
 #else
   refreshPartialTexture(texture);
-  auto it = g_textures.find(texture);
-  if (it == g_textures.end())
+  auto t = resolveTexture(texture);
+  if (!t)
     return nullptr;
 #if defined(PROXY_GAME_PORTAL2)
   // (A gel layer's shading is its own, not that of a base texture's material.)
-  PbrMaps maps = pbrMapsFor(*it->second, s, g_gelDraw);
+  PbrMaps maps = pbrMapsFor(*t, s, g_gelDraw);
   if (g_gelDraw)
     maps.normal = g_gelNormal;
 #else
-  const PbrMaps maps = pbrMapsFor(*it->second, s, false);
+  const PbrMaps maps = pbrMapsFor(*t, s, false);
 #endif
 #endif
   if (masked && !maskHash) {
@@ -2129,7 +2191,6 @@ remixapi_MaterialHandle materialFor(const void *texture, const engine_materials:
     Shading lit = s;
     lit.mode = Shading::Lit;
     if (!maps.use)
-#if defined(PROXY_GAME_SDK2013SP_X32)
       return ensureMaterial(*t, 0, nearest);
     if (EmissiveMaterial *variant = ensureEmissive(*t, lit, 0, false, nullptr, maps, nearest)) {
       countPbr(maps);
@@ -2147,25 +2208,6 @@ remixapi_MaterialHandle materialFor(const void *texture, const engine_materials:
     return ensureMaterial(*t, 0, nearest);
   }
   if (EmissiveMaterial *variant = ensureEmissive(*t, s, maskHash, lights, nullptr, maps, nearest)) {
-#else
-      return ensureMaterial(*it->second, 0, nearest);
-    if (EmissiveMaterial *variant = ensureEmissive(*it->second, lit, 0, false, nullptr, maps, nearest)) {
-      countPbr(maps);
-      return variant->handle;
-    }
-    return ensureMaterial(*it->second, 0, nearest);
-  }
-  if (s.mode == Shading::Lit) {
-    if (!maps.use && !tinted)
-      return ensureMaterial(*it->second, 0, nearest);
-    if (EmissiveMaterial *variant = ensureEmissive(*it->second, s, 0, false, nullptr, maps, nearest)) {
-      countPbr(maps);
-      return variant->handle;
-    }
-    return ensureMaterial(*it->second, 0, nearest);
-  }
-  if (EmissiveMaterial *variant = ensureEmissive(*it->second, s, maskHash, lights, nullptr, maps, nearest)) {
-#endif
     countPbr(maps);
     switch (s.mode) {
     case Shading::Unlit: ++g_stats.unlitDraws; break;
@@ -2176,11 +2218,7 @@ remixapi_MaterialHandle materialFor(const void *texture, const engine_materials:
     g_stats.emissiveLightDraws += lights;
     return variant->handle;
   }
-#if defined(PROXY_GAME_SDK2013SP_X32)
   return ensureMaterial(*t, 0, nearest);
-#else
-  return ensureMaterial(*it->second, 0, nearest);
-#endif
 }
 
 // Variants nothing drew for a while (a tint that changed) go; pinned ones
@@ -2250,10 +2288,14 @@ bsp::MaterialRef materialForHash(uint64_t hash, const engine_materials::Shading 
   if (emission)
     emission = &withPbrOptions(*emission, changed);
   std::lock_guard<std::recursive_mutex> lock(g_textureLock);
+#if defined(PROXY_GAME_SDK2013SP_X32)
   auto it = g_texturesByHash.find(hash);
   if (it == g_texturesByHash.end())
     return {};
   auto texture = it->second.lock();
+#else
+  auto texture = resolveTextureByHash(hash);
+#endif
   if (!texture)
     return {};
   bsp::MaterialRef ref;
@@ -3252,8 +3294,31 @@ std::atomic<uint64_t> g_uiRegistrations{0}, g_uiRegionUpdates{0}, g_uiRegistered
 remixapi_UITextureHandle uiTextureFor(const void *texture) {
   std::lock_guard<std::recursive_mutex> lock(g_textureLock);
   auto it = g_cpuTextures.find(texture);
-  if (it == g_cpuTextures.end())
+  if (it == g_cpuTextures.end()) {
+#if !defined(PROXY_GAME_SDK2013SP_X32)
+    auto lit = g_lazyTextures.find(texture);
+    if (lit == g_lazyTextures.end() || !keepCpuCopy(lit->second.format, lit->second.width, lit->second.height))
+      return 0;
+    auto cpu = std::make_shared<CpuTexture>();
+    cpu->width = lit->second.width;
+    cpu->height = lit->second.height;
+    cpu->format = lit->second.format;
+    cpu->version = lit->second.version;
+    if (lit->second.format == D3DFMT_DXT3) {
+      uint32_t vw = 0, vh = 0, vfmt = 0;
+      if (!d3d::readVirtualTextureLevel0(texture, vw, vh, vfmt, cpu->data) || cpu->data.empty())
+        return 0;
+      formats::transcodeBC2toBC3(cpu->data.data(), cpu->data.size());
+      cpu->format = D3DFMT_DXT5;
+    } else {
+      // Read back directly from VirtualManagedTexture::LockRect on demand, then drop.
+      cpu->source = const_cast<IDirect3DTexture9 *>(static_cast<const IDirect3DTexture9 *>(texture));
+    }
+    it = g_cpuTextures.emplace(texture, std::move(cpu)).first;
+#else
     return 0;
+#endif
+  }
   auto &t = *it->second;
 #if defined(PROXY_GAME_SDK2013SP_X32)
   const auto id = static_cast<remixapi_UITextureHandle>(reinterpret_cast<uintptr_t>(texture));
@@ -3301,6 +3366,12 @@ remixapi_UITextureHandle uiTextureFor(const void *texture) {
       return 0;
 #else
   if (t.registeredVersion != t.version) {
+    if (cpuPixels(t).empty())
+      return 0;
+    struct Drop {
+      CpuTexture &t;
+      ~Drop() { dropCpuPixels(t); }
+    } drop{t};
 #endif
     Timer timer(g_usUiRegister);
     ++g_uiRegistrations;
@@ -5237,6 +5308,8 @@ bool loadMap(const char *name) {
   resetSky(name);
 #ifdef PROXY_GAME_PORTAL2
   portal2::reset(g_api);
+#endif
+#ifdef PROXY_PORTAL2_BRANCH
   forgetFileTextures();
 #endif
 #ifdef PROXY_GAME_SFM
@@ -5246,7 +5319,16 @@ bool loadMap(const char *name) {
   bsp::LoadOptions options;
   options.lightStylesAvailable = engine_lights::stylesActive();
   const ULONGLONG began = GetTickCount64();
-  const bool loaded = bsp::load(g_api, name ? name : "", options);
+  bool loaded = false;
+  try {
+    loaded = bsp::load(g_api, name ? name : "", options);
+  } catch (const std::exception &failure) {
+    // Out of address space (a 32-bit game), most likely: the engine draws this
+    // map's world itself.
+    diag::stage("BSP world of %s: given up: %s", name ? name : "", failure.what());
+    fs::setPakfile(nullptr);
+    bsp::load(g_api, "", options);
+  }
   if (name && *name)
     diag::stage("BSP world of %s: %s in %llu ms: %s", name, loaded ? "loaded" : "not loaded",
                 static_cast<unsigned long long>(GetTickCount64() - began), bsp::loadTimings().c_str());
@@ -6242,10 +6324,33 @@ bool particleShader(const char *shader) {
          nameStarts(shader, "particlesphere");
 }
 
+bool isGlassMaterialName(const char *material) {
+  if (!material || !*material)
+    return false;
+  std::string lower;
+  lower.reserve(std::strlen(material));
+  for (const char *p = material; *p; ++p)
+    lower.push_back(*p == '\\' ? '/' : char(std::tolower(static_cast<unsigned char>(*p))));
+  return lower.find("glass") != std::string::npos || lower.find("window") != std::string::npos;
+}
+
+bool isGlassMaterial(const char *material, const engine_materials::Bound &bound) {
+  if (bound.known) {
+    if (nameStarts(bound.shader, "shatteredglass") || nameStarts(bound.shader, "refract") ||
+        nameStarts(bound.shader, "lightmappedreflective"))
+      return true;
+    if (particleShader(bound.shader))
+      return false;
+  }
+  return isGlassMaterialName(material);
+}
+
 // `multiplies`: blended dst x src (x 2) and not a decal by any sign.
 ParticleKind particleKind(const Draw &d, const engine_materials::Bound &bound, bool skinned, bool dynamic,
                           bool multiplies) {
   if (!particlesEnabled() || skinned)
+    return kNotParticle;
+  if (isGlassMaterial(engine_materials::currentName(), bound))
     return kNotParticle;
   if (!dynamic) // particles are rebuilt every frame
     return kNotParticle;
@@ -7827,8 +7932,8 @@ std::shared_ptr<RemixTexture> stageRecord(const Draw &d, int stage) {
   auto t = findOrRealizeTexture(texture);
   return t && t->texture ? t : nullptr;
 #else
-  auto it = g_textures.find(texture);
-  return it == g_textures.end() || !it->second->texture ? nullptr : it->second;
+  auto t = resolveTexture(texture);
+  return t && t->texture ? t : nullptr;
 #endif
 }
 
@@ -8509,8 +8614,9 @@ void onDraw(const Draw &d) {
   // draw takes as a surface, not an additive layer (see `glass` below).
   if (d.blend && d.blendOp == D3DBLENDOP_ADD && d.dstBlend == D3DBLEND_ONE) {
     const engine_materials::Bound &b = engine_materials::bound();
-    if (b.known && b.additive && b.translucent && !b.decal &&
-        (b.lightmapped || nameStarts(b.shader, "vertexlitgeneric")) &&
+    const bool glassMat = isGlassMaterial(engine_materials::currentName(), b);
+    if (b.known && !b.decal &&
+        ((b.additive && b.translucent && (b.lightmapped || nameStarts(b.shader, "vertexlitgeneric"))) || glassMat) &&
         bsp::refractMaterial(engine_materials::currentName())) {
       Draw sheet = d;
       sheet.blend = sheet.alphaTest = false;
@@ -8533,6 +8639,15 @@ void onDraw(const Draw &d) {
         g_overlayDraw = 0;
       }
       return;
+    }
+    // Any remaining additive glass material: trace as an alpha-blended
+    // transparent surface instead of a raster-only additive particle/glow.
+    if (glassMat && !b.decal) {
+      Draw transparent = d;
+      transparent.dstBlend = D3DBLEND_INVSRCALPHA;
+      if (transparent.separateAlpha && transparent.dstBlendAlpha == D3DBLEND_ONE)
+        transparent.dstBlendAlpha = D3DBLEND_INVSRCALPHA;
+      return onDraw(transparent);
     }
   }
   if (additivePaint && d.blend && d.blendOp == D3DBLENDOP_ADD && d.srcBlend == D3DBLEND_SRCALPHA &&
@@ -8749,7 +8864,10 @@ void onDraw(const Draw &d) {
   [[maybe_unused]] bool refractSprite = false;
   if (refractShader) {
     const auto *position = findElement(d.elements, D3DDECLUSAGE_POSITION, 0);
-    refractSprite = d.indices.dynamic || (position && position->Stream < 4 && d.streams[position->Stream].dynamic);
+    // Only dynamic-vertex sprites (heat haze) are refract sprites; world/entity
+    // glass brushes have static vertices with dynamic index buffers.
+    refractSprite = !isGlassMaterialName(engine_materials::currentName()) &&
+                    position && position->Stream < 4 && d.streams[position->Stream].dynamic;
   }
   if (custom || hostpass::wants(d)) {
     float projection[16];
@@ -9181,7 +9299,7 @@ void onDraw(const Draw &d) {
     char v[8] = {};
     return GetEnvironmentVariableA("OPENREMIX_PROXY_REFRACT_SPRITES", v, sizeof(v)) && v[0] == '1';
   }();
-  if (dynamicDraw && refractShader && !keepRefractSprites) {
+  if (ps.dynamic && refractShader && !isGlassMaterialName(engine_materials::currentName()) && !keepRefractSprites) {
     ++g_stats.refractOverlaysDropped;
     return;
   }
@@ -10061,7 +10179,8 @@ void onDraw(const Draw &d) {
   const remixapi_MaterialHandle glass = !mirror && bound.known &&
                                                 (nameStarts(bound.shader, "refract") ||
                                                  (!d.blend && bound.additive &&
-                                                  (bound.lightmapped || nameStarts(bound.shader, "vertexlitgeneric"))))
+                                                  (bound.lightmapped || nameStarts(bound.shader, "vertexlitgeneric") ||
+                                                   isGlassMaterialName(engine_materials::currentName()))))
                                             ? bsp::refractMaterial(engine_materials::currentName())
                                             : nullptr;
   if (glass) {
@@ -11421,6 +11540,28 @@ void onTick() {
   sfm_hold::tick = false;
 }
 #endif
+
+void updateBackendForScene(bool has3d) {
+  static bool sceneDisabled = false;
+  static uint32_t framesWithout3d = 0;
+  if (has3d) {
+    framesWithout3d = 0;
+    if (sceneDisabled) {
+      g_api.SetConfigVariable("rtx.native.scene.enabled", "1");
+      g_api.SetConfigVariable("rtx.native.sky.enabled", "1");
+      sceneDisabled = false;
+      diag::stage("scene: 3D scene active, enabled scene and NUMOS sky");
+    }
+    return;
+  }
+  ++framesWithout3d;
+  if (!sceneDisabled && framesWithout3d >= 2) {
+    g_api.SetConfigVariable("rtx.native.scene.enabled", "0");
+    g_api.SetConfigVariable("rtx.native.sky.enabled", "0");
+    sceneDisabled = true;
+    diag::stage("scene: no 3D scene, disabled scene and NUMOS sky");
+  }
+}
 
 void onPresent() {
   sampleGpuPasses();
@@ -12974,6 +13115,7 @@ void onPresent() {
   logWindowState(presents);
   logRendererState(presents, g_instances.size());
   sendSceneFog();
+  updateBackendForScene(main != nullptr);
   hostpass::submit(g_dumpFlat);
   remixapi_ErrorCode presentResult;
   {
@@ -13074,6 +13216,8 @@ void storeCpuCopy(const void *texture, uint32_t width, uint32_t height, D3DFORMA
   cpu->height = height;
   cpu->format = format;
   cpu->data = std::move(pixels);
+  cpu->source = nullptr;
+  ++cpu->uploads;
   cpu->touch(0, 0, width, height);
   ++cpu->version;
 }
@@ -13177,6 +13321,10 @@ void createPendingTexture(const void *texture, PendingTexture &p) {
   mips.generate = true;
   std::vector<uint8_t> chain;
   if (p.levels > 1 && p.complete()) {
+    size_t total = 0;
+    for (const auto &bytes : p.level)
+      total += bytes.size();
+    chain.reserve(total);
     for (const auto &bytes : p.level)
       chain.insert(chain.end(), bytes.begin(), bytes.end());
     info.mipLevels = p.levels;
@@ -13215,7 +13363,229 @@ void flushPendingTextures() {
       ++it;
   }
 }
+
+void eraseLazyHashes(const LazyTexture &lazy) {
+  if (lazy.contentHash) {
+    auto it = g_lazyByHash.find(lazy.contentHash);
+    if (it != g_lazyByHash.end() && it->second == lazy.texture)
+      g_lazyByHash.erase(it);
+  }
+  if (lazy.opaqueHash) {
+    auto it = g_lazyByHash.find(lazy.opaqueHash);
+    if (it != g_lazyByHash.end() && it->second == lazy.texture)
+      g_lazyByHash.erase(it);
+  }
+}
+
+// Realizes a deferred virtual D3DPOOL_MANAGED texture into OpenRemix on first
+// actual use. Caller holds g_textureLock.
+std::shared_ptr<RemixTexture> realizeLazyTexture(LazyTexture &lazy) {
+  if (!g_ready)
+    return nullptr;
+  for (uint64_t hash : {lazy.contentHash, lazy.opaqueHash}) {
+    auto shared = hash ? g_texturesByHash.find(hash) : g_texturesByHash.end();
+    if (shared == g_texturesByHash.end())
+      continue;
+    if (auto existing = shared->second.lock()) {
+      ++g_textureUploadKnown;
+      g_textures[lazy.texture] = existing;
+      lazy.realizedSingle = false;
+      d3d::onVirtualTextureUploaded(lazy.texture);
+      return existing;
+    }
+  }
+  remixapi_Format remixFormat;
+  uint32_t rowBytes, rows;
+  if (!textureLayout(lazy.format, lazy.width, lazy.height, remixFormat, rowBytes, rows))
+    return nullptr;
+  std::vector<uint8_t> chain;
+  uint32_t mipLevels = 1;
+  bool complete = false;
+  if (!d3d::readVirtualTextureChain(lazy.texture, chain, mipLevels, complete) || chain.empty())
+    return nullptr;
+  if (lazy.format == D3DFMT_DXT3)
+    formats::transcodeBC2toBC3(chain.data(), chain.size());
+  auto t = std::make_shared<RemixTexture>();
+  t->hash = lazy.contentHash ? lazy.contentHash : 1;
+  t->legacyHash = lazy.legacyHash;
+  t->opaqueHash = lazy.opaqueHash;
+  remixapi_TextureInfo info = {};
+  info.sType = REMIXAPI_STRUCT_TYPE_TEXTURE_INFO;
+  info.hash = t->hash;
+  info.width = lazy.width;
+  info.height = lazy.height;
+  info.depth = 1;
+  info.format = remixFormat;
+  info.data = chain.data();
+  info.dataSize = chain.size();
+  remixapi_TextureInfoGenerateMipsEXT mips = {};
+  mips.sType = REMIXAPI_STRUCT_TYPE_TEXTURE_GENERATE_MIPS_EXT;
+  mips.generate = true;
+  if (lazy.levels > 1 && complete) {
+    info.mipLevels = mipLevels;
+    ++g_textureChains;
+    lazy.realizedSingle = false;
+  } else {
+    info.mipLevels = 1;
+    if (lazy.levels > 1) {
+      info.pNext = &mips;
+      ++g_textureChainsBuilt;
+      lazy.realizedSingle = true;
+    } else {
+      ++g_textureSingle;
+      lazy.realizedSingle = false;
+    }
+  }
+  const bool created = g_api.CreateTexture(&info, &t->texture) == REMIXAPI_ERROR_CODE_SUCCESS;
+  ++g_stats.textures;
+  if (!created)
+    return nullptr;
+  ++g_lazyRealized;
+  g_texturesByHash[lazy.contentHash] = t;
+  if (t->opaqueHash)
+    if (auto &alias = g_texturesByHash[t->opaqueHash]; alias.expired())
+      alias = t;
+  g_textures[lazy.texture] = t;
+  if (!lazy.realizedSingle)
+    d3d::onVirtualTextureUploaded(lazy.texture);
+  return t;
+}
+
+std::shared_ptr<RemixTexture> resolveTexture(const void *texture) {
+  if (!texture)
+    return nullptr;
+  auto it = g_textures.find(texture);
+  if (it != g_textures.end())
+    return it->second;
+  auto lit = g_lazyTextures.find(texture);
+  if (lit != g_lazyTextures.end())
+    return realizeLazyTexture(lit->second);
+  return nullptr;
+}
+
+std::shared_ptr<RemixTexture> resolveTextureByHash(uint64_t hash) {
+  if (!hash)
+    return nullptr;
+  auto found = g_texturesByHash.find(hash);
+  if (found != g_texturesByHash.end()) {
+    if (auto existing = found->second.lock())
+      return existing;
+  }
+  auto lit = g_lazyByHash.find(hash);
+  if (lit != g_lazyByHash.end())
+    return resolveTexture(lit->second);
+  return nullptr;
+}
 } // namespace
+
+void onVirtualTextureLevel0(const void *texture, uint32_t width, uint32_t height, D3DFORMAT format, uint32_t levels,
+                            uint8_t *data, size_t size) {
+  if (!g_ready || !texture || !data || !size || !width || !height)
+    return;
+  Timer uploadTimer(g_usTextureUpload);
+  ++g_textureUploads;
+  g_textureUploadBytes += size;
+  // Hash in place before making X8 opaque (same contract as onTextureUpload).
+  const uint64_t contentHash = dxvk::textureHash(data, size);
+  const uint64_t legacyHash = dxvk::legacyTextureHash(data, size);
+  noteReplacementKey(contentHash, 'T');
+  noteReplacementKey(legacyHash, 'L');
+  uint64_t opaqueHash = 0;
+  if (format == D3DFMT_X8R8G8B8) {
+    for (size_t i = 3; i < size; i += 4)
+      data[i] = 0xff;
+    opaqueHash = dxvk::textureHash(data, size);
+    if (opaqueHash == contentHash)
+      opaqueHash = 0;
+  }
+  std::lock_guard<std::recursive_mutex> lock(g_textureLock);
+  // If a partial upload previously created a g_cpuTextures record for this
+  // texture, drop it so UI reads the fresh whole level 0 from virtual storage.
+  if (auto cpu = g_cpuTextures.find(texture); cpu != g_cpuTextures.end()) {
+    if (cpu->second && cpu->second.use_count() == 1 && cpu->second->registeredVersion && g_ready)
+      g_api.FreeUITexture(reinterpret_cast<uintptr_t>(cpu->second.get()));
+    g_cpuTextures.erase(cpu);
+  }
+  g_partialStale.erase(texture);
+  auto existing = g_lazyTextures.find(texture);
+  uint32_t nextVersion = 1;
+  if (existing != g_lazyTextures.end()) {
+    if (existing->second.contentHash == contentHash && existing->second.width == width &&
+        existing->second.height == height && existing->second.format == format) {
+      ++g_textureUploadRepeats;
+      return;
+    }
+    nextVersion = existing->second.version + 1;
+    eraseLazyHashes(existing->second);
+    g_textures.erase(texture);
+  } else {
+    g_textures.erase(texture);
+  }
+  LazyTexture &lazy = g_lazyTextures[texture];
+  lazy.texture = texture;
+  lazy.width = width;
+  lazy.height = height;
+  lazy.levels = levels;
+  lazy.format = format;
+  lazy.contentHash = contentHash;
+  lazy.legacyHash = legacyHash;
+  lazy.opaqueHash = opaqueHash;
+  lazy.version = nextVersion;
+  lazy.realizedSingle = false;
+  if (contentHash)
+    g_lazyByHash[contentHash] = texture;
+  if (opaqueHash && !g_lazyByHash.count(opaqueHash))
+    g_lazyByHash[opaqueHash] = texture;
+}
+
+void onVirtualTextureLevel(const void *texture, uint32_t level) {
+  if (!g_ready || !texture || !level)
+    return;
+  ++g_textureLevels;
+  ++g_textureLevelsSeen;
+  std::lock_guard<std::recursive_mutex> lock(g_textureLock);
+  // If level 0 was already realized before finer levels arrived, drop the
+  // single-level record so the next draw realizes the complete chain.
+  auto lit = g_lazyTextures.find(texture);
+  if (lit != g_lazyTextures.end() && lit->second.realizedSingle) {
+    lit->second.realizedSingle = false;
+    g_textures.erase(texture);
+  }
+}
+
+void onVirtualTexturePartial(const void *texture, uint32_t width, uint32_t height, D3DFORMAT format, const RECT &rect,
+                             const uint8_t *fullData, size_t fullSize, const uint8_t *rectData, uint32_t pitch) {
+  if (!g_ready || !texture || !fullData || !fullSize)
+    return;
+  {
+    std::lock_guard<std::recursive_mutex> lock(g_textureLock);
+    auto cpuIt = g_cpuTextures.find(texture);
+    if (cpuIt == g_cpuTextures.end()) {
+      if (!keepCpuCopy(format, width, height))
+        return;
+      // Seed g_cpuTextures with the full virtual buffer (which already holds
+      // the newly written rect) and mark the whole rect dirty for UI/scene.
+      auto cpu = std::make_shared<CpuTexture>();
+      cpu->width = width;
+      cpu->height = height;
+      cpu->format = format;
+      cpu->data.assign(fullData, fullData + fullSize);
+      if (format == D3DFMT_DXT3)
+        formats::transcodeBC2toBC3(cpu->data.data(), cpu->data.size());
+      if (format == D3DFMT_X8R8G8B8)
+        for (size_t i = 3; i < cpu->data.size(); i += 4)
+          cpu->data[i] = 0xff;
+      cpu->uploads = 3;
+      cpu->touch(0, 0, width, height);
+      ++cpu->version;
+      g_cpuTextures[texture] = std::move(cpu);
+      if (g_textures.count(texture))
+        g_partialStale.insert(texture);
+      return;
+    }
+  }
+  onTexturePartialUpload(texture, width, height, format, rect, rectData, pitch);
+}
 
 #endif
 void onTextureUpload(const void *texture, uint32_t width, uint32_t height, D3DFORMAT format, const uint8_t *data,
@@ -13428,6 +13798,24 @@ void onTexturePartialUpload(const void *texture, uint32_t width, uint32_t height
     cpu->data.assign(size_t(rowBytes) * rows, 0);
 #endif
   }
+#if !defined(PROXY_GAME_SDK2013SP_X32)
+  if (cpu->source) {
+    // Written in part from now on: the copy stays. The texture is locked for
+    // this very write, so its pixels are read around the locked rectangle
+    // (a managed texture's lock is a window into its one system copy).
+    if (cpu->data.empty()) {
+      cpu->data.resize(size_t(rowBytes) * rows);
+      const uint8_t *top = data - size_t(y0) * pitch - size_t(x0) * unitBytes;
+      for (uint32_t y = 0; y < rows; ++y)
+        std::memcpy(cpu->data.data() + size_t(y) * rowBytes, top + size_t(y) * pitch, rowBytes);
+      // What this write changed is not known any more.
+      cpu->touch(0, 0, width, height);
+      ++cpu->version;
+    }
+    cpu->source = nullptr;
+    cpu->uploads = 3;
+  }
+#endif
   // GMod rewrites a Chromium page's whole rectangle on every repaint: only
   // the bytes that differ from the copy mark it dirty (the region forwarded
   // to the runtime), unchanged rows are not even copied.
@@ -14332,10 +14720,17 @@ bool twoTextureModulation(const Draw &d, DrawModulation &out, float texcoord[4])
       return false;
   {
     std::lock_guard<std::recursive_mutex> lock(g_textureLock);
+#if defined(PROXY_GAME_SDK2013SP_X32)
     const auto record = g_textures.find(d.texture1);
     if (record == g_textures.end() || !record->second || !record->second->hash)
       return false;
     out.texture = record->second->hash;
+#else
+    const auto record = resolveTexture(d.texture1);
+    if (!record || !record->hash)
+      return false;
+    out.texture = record->hash;
+#endif
   }
   texcoord[0] = rows[0], texcoord[1] = rows[5];
   texcoord[2] = rows[3] - std::floor(rows[3]), texcoord[3] = rows[7] - std::floor(rows[7]);
@@ -14433,10 +14828,17 @@ bool screenModulation(const Draw &d, DrawModulation &out) {
     return false;
   {
     std::lock_guard<std::recursive_mutex> lock(g_textureLock);
+#if defined(PROXY_GAME_SDK2013SP_X32)
     const auto record = g_textures.find(d.texture1);
     if (record == g_textures.end() || !record->second || !record->second->hash)
       return false;
     out.texture = record->second->hash;
+#else
+    const auto record = resolveTexture(d.texture1);
+    if (!record || !record->hash)
+      return false;
+    out.texture = record->hash;
+#endif
   }
   const bool scrolls = bsp::textureScroll(engine_materials::currentName(), "$texture2transform", out.scroll);
   for (int axis = 0; axis < 2; ++axis) {
@@ -14683,17 +15085,15 @@ void onTextureSubCopy(const void *source, const void *destination, const RECT *s
   g_textures.erase(destination);
 #else
   auto it = g_textures.find(source);
-  // A staging texture written from level 0 down but not to its last level is
-  // still held for the rest of its chain (Team Fortress 2 streams a texture's
-  // finer levels in on their own: LoadTextureFromVTF writes that range and
-  // copies it level by level, then releases the staging texture): created now
-  // from level 0, as it would be at the next Present, which it does not reach.
-  if (it == g_textures.end())
+  if (it == g_textures.end()) {
     if (auto pending = g_pendingTextures.find(source); pending != g_pendingTextures.end() && pending->second.levelZero) {
       createPendingTexture(source, pending->second);
       g_pendingTextures.erase(pending);
       it = g_textures.find(source);
+    } else if (auto resolved = resolveTexture(source)) {
+      it = g_textures.find(source);
     }
+  }
   if (it != g_textures.end())
     g_textures[destination] = it->second;
   // The destination holds the source's pixels: its next upload compares with those.
@@ -14702,8 +15102,29 @@ void onTextureSubCopy(const void *source, const void *destination, const RECT *s
   else
     g_lastUploads.erase(destination);
   auto cpu = g_cpuTextures.find(source);
-  if (cpu != g_cpuTextures.end())
+  if (cpu != g_cpuTextures.end()) {
+    if (cpu->second) { // shared from here on, and may outlive the source
+      cpuPixels(*cpu->second);
+      cpu->second->source = nullptr;
+    }
     g_cpuTextures[destination] = cpu->second;
+  }
+#endif
+}
+
+void onTextureReadable(const void *texture) {
+#if !defined(PROXY_GAME_SDK2013SP_X32)
+  std::lock_guard<std::recursive_mutex> lock(g_textureLock);
+  const auto it = g_cpuTextures.find(texture);
+  if (it == g_cpuTextures.end() || !it->second || it->second.use_count() > 1)
+    return;
+  CpuTexture &cpu = *it->second;
+  // DXT3 is kept as DXT5 (onTextureUpload): not what D3D has.
+  if (cpu.uploads > 2 || (cpu.format != D3DFMT_A8R8G8B8 && cpu.format != D3DFMT_X8R8G8B8 &&
+                          cpu.format != D3DFMT_DXT1 && cpu.format != D3DFMT_DXT5))
+    return;
+  cpu.source = const_cast<IDirect3DTexture9 *>(static_cast<const IDirect3DTexture9 *>(texture));
+  dropCpuPixels(cpu);
 #endif
 }
 
@@ -14716,6 +15137,12 @@ void onTextureReleased(const void *texture) {
   g_partialStale.erase(texture);
   g_lastUploads.erase(texture);
   g_pendingTextures.erase(texture);
+#if !defined(PROXY_GAME_SDK2013SP_X32)
+  if (auto lit = g_lazyTextures.find(texture); lit != g_lazyTextures.end()) {
+    eraseLazyHashes(lit->second);
+    g_lazyTextures.erase(lit);
+  }
+#endif
 #if defined(PROXY_GAME_PORTAL2)
   forgetVideoTexture(texture);
   if (const auto gel = g_gelPages.find(texture); gel != g_gelPages.end()) {
@@ -15488,6 +15915,7 @@ void dumpStatistics(FILE *out) {
     size_t bytes = 0;
     for (auto &[t, c] : g_cpuTextures)
       bytes += c->data.size();
+    fprintf(out, "   CPU texture copies read back since the last dump: %u\n", g_cpuReadbacks.exchange(0));
     fprintf(out, "   CPU texture copies: %.1f MiB; UI texture registrations per frame %.2f, region updates %.2f (%.2f MiB, %.2f ms, runtime %.2f ms)\n",
             bytes / 1048576.0, g_uiRegistrations.exchange(0) / f, g_uiRegionUpdates.exchange(0) / f,
             g_uiRegisteredBytes.exchange(0) / f / 1048576.0,
@@ -15498,6 +15926,13 @@ void dumpStatistics(FILE *out) {
             std::lock_guard<std::recursive_mutex> lock(g_textureLock);
             return g_textures.size();
           }());
+#if !defined(PROXY_GAME_SDK2013SP_X32)
+  fprintf(out, "   lazy textures: %zu deferred, %u realized on OpenRemix\n", [] {
+            std::lock_guard<std::recursive_mutex> lock(g_textureLock);
+            return g_lazyTextures.size();
+          }(),
+          g_lazyRealized.load(std::memory_order_relaxed));
+#endif
   {
     // Render-target contents (onTargetPixels) and what the runtime made of
     // them: with the tool gun out, images arrive every frame and nothing
@@ -15638,9 +16073,46 @@ bool texturePixels(const void *texture, uint32_t &width, uint32_t &height, uint3
                    std::vector<uint8_t> *pixels) {
   std::lock_guard<std::recursive_mutex> lock(g_textureLock);
   auto it = g_cpuTextures.find(texture);
-  if (it == g_cpuTextures.end())
+  if (it == g_cpuTextures.end()) {
+#if !defined(PROXY_GAME_SDK2013SP_X32)
+    auto lit = g_lazyTextures.find(texture);
+    if (lit == g_lazyTextures.end())
+      return false;
+    const auto &lazy = lit->second;
+    const bool wide = lazy.format == D3DFMT_A8R8G8B8 || lazy.format == D3DFMT_X8R8G8B8;
+    if (!wide && lazy.format != D3DFMT_DXT1 && lazy.format != D3DFMT_DXT3 && lazy.format != D3DFMT_DXT5)
+      return false;
+    width = lazy.width;
+    height = lazy.height;
+    version = lazy.version;
+    bgra = wide;
+    if (pixels) {
+      uint32_t vw = 0, vh = 0, vfmt = 0;
+      std::vector<uint8_t> raw;
+      if (!d3d::readVirtualTextureLevel0(texture, vw, vh, vfmt, raw) || raw.empty())
+        return false;
+      if (lazy.format == D3DFMT_DXT1)
+        *pixels = formats::decodeBC1(raw.data(), vw, vh);
+      else if (lazy.format == D3DFMT_DXT3) {
+        formats::transcodeBC2toBC3(raw.data(), raw.size());
+        *pixels = formats::decodeBC3(raw.data(), vw, vh);
+      } else if (lazy.format == D3DFMT_DXT5)
+        *pixels = formats::decodeBC3(raw.data(), vw, vh);
+      else {
+        *pixels = std::move(raw);
+        if (lazy.format == D3DFMT_X8R8G8B8)
+          for (size_t i = 3; i < pixels->size(); i += 4)
+            (*pixels)[i] = 0xff;
+      }
+      if (pixels->size() != size_t(width) * height * 4)
+        return false;
+    }
+    return true;
+#else
     return false;
-  const auto &t = *it->second;
+#endif
+  }
+  auto &t = *it->second;
   const bool wide = t.format == D3DFMT_A8R8G8B8 || t.format == D3DFMT_X8R8G8B8;
 #if defined(PROXY_GAME_SDK2013SP_X32)
   if (!wide && t.format != D3DFMT_DXT1 && t.format != D3DFMT_DXT5 && !isUnpackFormat(t.format))
@@ -15668,6 +16140,8 @@ bool texturePixels(const void *texture, uint32_t &width, uint32_t &height, uint3
   version = t.version;
   bgra = wide;
   if (pixels) {
+    if (cpuPixels(t).empty())
+      return false;
     if (t.format == D3DFMT_DXT1)
       *pixels = formats::decodeBC1(t.data.data(), t.width, t.height);
     else if (t.format == D3DFMT_DXT5)
@@ -15679,6 +16153,7 @@ bool texturePixels(const void *texture, uint32_t &width, uint32_t &height, uint3
         for (size_t i = 3; i < pixels->size(); i += 4)
           (*pixels)[i] = 0xff;
     }
+    dropCpuPixels(t);
     if (pixels->size() != size_t(width) * height * 4)
       return false;
   }

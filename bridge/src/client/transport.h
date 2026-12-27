@@ -36,6 +36,10 @@ public:
   // Returns false if the host died.
   bool waitReply(uint64_t seq, const proto::Reply *&reply, const uint8_t *&payload);
 
+  // Waits up to `milliseconds` for the last command, the runtime's shutdown;
+  // a host that is not done by then is ended (false).
+  bool finish(uint64_t seq, uint32_t milliseconds);
+
   // Blocks while `frames` Present commands are still queued in the host.
   void throttleFrames(uint64_t submittedFrames, uint32_t maxQueued);
 
@@ -49,7 +53,8 @@ public:
 private:
   uint8_t *reserve(uint32_t size);
   void commit(uint32_t size);
-  template <class Pred> bool waitFor(Pred pred);
+  // False: the host died, or `timeout` milliseconds passed.
+  template <class Pred> bool waitFor(Pred pred, DWORD timeout = INFINITE);
   void writeRaw(proto::Op op, const void *args, uint32_t argsSize, const void *payload, uint32_t payloadSize);
   uint64_t sendBlob(const void *data, size_t size);
 

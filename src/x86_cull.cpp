@@ -132,39 +132,46 @@ constexpr uintptr_t kWalkVisframeAt = 0x26, kWalkVisframeOperand = 0x28;
 constexpr uintptr_t kOriginOperands[3] = {4, 17, 31};
 // worldbrushdata_t as L4D2's.
 constexpr size_t kNumLeafs = 0x0C, kLeafs = 0x10, kNumNodes = 0x4C, kNodes = 0x50;
-#else // PROXY_GAME_PORTAL2
+#else // PROXY_GAME_PORTAL2, PROXY_GAME_INFRA
+// INFRA's code is Portal 2's at every site: only the addresses differ.
+#ifdef PROXY_GAME_INFRA
+constexpr char kGame[] = "INFRA";
+#define AT(portal2, infra) infra
+#else
 constexpr char kGame[] = "Portal 2";
+#define AT(portal2, infra) portal2
+#endif
 // engine.dll: R_RecursiveWorldNode returns nothing here (L4D2's returns a
 // count in eax): its culled exit is "pop edi; pop esi; pop ebx; mov esp,ebp;
 // pop ebp; ret", found from the node test's jump (as a pattern it is
 // everywhere).
 Site g_cullNode01{"R_RecursiveWorldNode node test",
-                  {"cullnode01", "7C ? 53 E8 ? ? ? ? 83 C4 04 84 C0 0F 85 ? ? ? ? 83 3B 00 0F 8D", 0xE7258}};
-Site g_cullNodeFn{"R_CullNode", {"R_CullNode", "55 8B EC 80 3D ? ? ? ? ? 8B 4D", 0x10F950}};
-Site g_cullReturn{"R_RecursiveWorldNode culled exit", {"cullnode_cull", nullptr, 0xE73A2}};
+                  {"cullnode01", "7C ? 53 E8 ? ? ? ? 83 C4 04 84 C0 0F 85 ? ? ? ? 83 3B 00 0F 8D", AT(0xE7258, 0xDB388)}};
+Site g_cullNodeFn{"R_CullNode", {"R_CullNode", "55 8B EC 80 3D ? ? ? ? ? 8B 4D", AT(0x10F950, 0x102F90)}};
+Site g_cullReturn{"R_RecursiveWorldNode culled exit", {"cullnode_cull", nullptr, AT(0xE73A2, 0xDB4D2)}};
 Site g_cullSkip{"R_RecursiveWorldNode visible path",
-                {"cullnode_skip", "? ? ? 0F 8D ? ? ? ? 8B 43 ? 8A 48 ? 80 F9 ? 77 ? 0F B6 D1", 0xE726B}};
-Site g_backface01{"surface back face test 1", {"cullnode_backface01", "74 ? 8B 0F F7 C1 00 00 02 00 75", 0xE7323}};
-Site g_backface02{"surface back face test 2", {"cullnode_backface02", "75 ? 8B D1 C1 EA", 0xE732D}};
-Site g_drawLeaf{"R_DrawLeaf back face test", {"drawleaf_backface", "0F 87 ? ? ? ? 8B D1 C1 EA 16 83 E2 03", 0xE6F23}};
+                {"cullnode_skip", "? ? ? 0F 8D ? ? ? ? 8B 43 ? 8A 48 ? 80 F9 ? 77 ? 0F B6 D1", AT(0xE726B, 0xDB39B)}};
+Site g_backface01{"surface back face test 1", {"cullnode_backface01", "74 ? 8B 0F F7 C1 00 00 02 00 75", AT(0xE7323, 0xDB453)}};
+Site g_backface02{"surface back face test 2", {"cullnode_backface02", "75 ? 8B D1 C1 EA", AT(0xE732D, 0xDB45D)}};
+Site g_drawLeaf{"R_DrawLeaf back face test", {"drawleaf_backface", "0F 87 ? ? ? ? 8B D1 C1 EA 16 83 E2 03", AT(0xE6F23, 0xDB053)}};
 Site g_brushModel{"DrawOpaqueBrushModel back face test",
-                  {"draw_opaque_bmodel_backface", "74 ? 0F BF 4B 10 85 C9 0F 8E", 0x7196E}};
+                  {"draw_opaque_bmodel_backface", "74 ? 0F BF 4B 10 85 C9 0F 8E", AT(0x7196E, 0x68DDE)}};
 // CDispInfo::Render tests no frustum here (the displacements come with their
 // leaves).
 Site g_dispInfo{"CDispInfo::Render CullBox", {"cdispinfo_render", nullptr, 0}};
-Site g_preWorldNode{"leaf forcing (before R_RecursiveWorldNode)", {"pre_recursive_world_node", "8B 52 54 8B CB E8", 0xE76CD}};
-Site g_visframe{"r_visframecount", {"visframecount", "3B 15 ? ? ? ? 75 ? 83 F8", 0xE70DA}};
+Site g_preWorldNode{"leaf forcing (before R_RecursiveWorldNode)", {"pre_recursive_world_node", "8B 52 54 8B CB E8", AT(0xE76CD, 0xDB7ED)}};
+Site g_visframe{"r_visframecount", {"visframecount", "3B 15 ? ? ? ? 75 ? 83 F8", AT(0xE70DA, 0xDB20A)}};
 // The view origin as R_BuildWorldLists stores it for the walk (modelorg,
 // which R_RecursiveWorldNode's plane tests read) right before it.
 Site g_origin{"current view origin",
               {"current_view_origin", "F3 0F 11 05 ? ? ? ? F3 0F 10 40 04 F3 0F 11 05 ? ? ? ? F3 0F 10 40 08 53 F3 0F 11 05",
-               0xE7665}};
+               AT(0xE7665, 0xDB785)}};
 // client.dll: the CullBox branch (engine->CullBox, IVEngineClient +0x84); the
 // other one (r_PortalTestEnts) tests the portal frusta.
 Site g_entities{"ExtractCulledRenderables CullBox",
-                {"extract_culled_renderables", "8B 80 84 00 00 00 8D 57 F8 52 8D 57 EC 52 FF D0 84 C0 74 ? FF 4B 0C EB", 0xE2123},
+                {"extract_culled_renderables", "8B 80 84 00 00 00 8D 57 F8 52 8D 57 EC 52 FF D0 84 C0 74 ? FF 4B 0C EB", AT(0xE2123, 0x9EF63)},
                 "not installed", 18};
-Site g_water{"DoesViewPlaneIntersectWater", {"intersect_water", "74 ? 83 8E ? ? ? ? 30 EB ? 80 7B 08 00", 0x1EB163}};
+Site g_water{"DoesViewPlaneIntersectWater", {"intersect_water", "74 ? 83 8E ? ? ? ? 30 EB ? 80 7B 08 00", AT(0x1EB163, 0x191EA3)}};
 // R_BuildWorldLists: "mov edx,[host_state.worldbrush]; mov edx,[edx+0x54]
 // (nodes); mov ecx,ebx; call R_RecursiveWorldNode".
 constexpr char kWorldBrushLoad[] = "8B 15";
@@ -178,6 +185,7 @@ constexpr uintptr_t kOriginOperands[3] = {4, 17, 31};
 // worldbrushdata_t: L4D2's 4 bytes on (Mod_LoadLeafs and Mod_LoadNodes store
 // the counts and arrays there).
 constexpr size_t kNumLeafs = 0x10, kLeafs = 0x14, kNumNodes = 0x50, kNodes = 0x54;
+#undef AT
 #endif
 
 // The node test's bytes between its first jump and "push ebx; call
@@ -221,7 +229,7 @@ uintptr_t relTarget(const Module &module, uintptr_t displacementRva) {
 
 bool stockView() {
   const int view = viewId();
-#ifdef PROXY_GAME_PORTAL2
+#ifdef PROXY_PORTAL2_BRANCH
   return view != kViewMain && view >= 0;
 #else
   return view == kView3dSky || view == kViewMonitor;
@@ -365,7 +373,7 @@ _openremix_x86_cullNodeStub:
 // Replaces "mov edx,[eax+0x50]; mov ecx,ebx" (Portal 2: "mov edx,[edx+0x54];
 // mov ecx,ebx") before "call R_RecursiveWorldNode".
 // Source Filmmaker: "mov eax,[host_state.worldbrush]".
-#ifdef PROXY_GAME_PORTAL2
+#ifdef PROXY_PORTAL2_BRANCH
 #define OPENREMIX_X86_NODES_LOAD "mov edx, [edx+0x54]\n  mov ecx, ebx"
 #elif defined(PROXY_GAME_SFM)
 #define OPENREMIX_X86_NODES_LOAD "mov eax, dword ptr [_openremix_x86_worldBrushAddress]\n  mov eax, [eax]"
@@ -418,7 +426,7 @@ void installCullNode(const Module &engine) {
   Site &site = g_cullNode01;
   const uintptr_t at = site.pattern.rva;
   const uintptr_t extra = kNodeTestExtra;
-#if defined(PROXY_GAME_PORTAL2) || defined(PROXY_GAME_SFM)
+#if defined(PROXY_PORTAL2_BRANCH) || defined(PROXY_GAME_SFM)
   // The culled exit: where the test's jne goes (g_cullReturn has no pattern).
   if (at && bytesAt(engine, at + extra + 13, "0F 85")) {
     const uintptr_t exit = relTarget(engine, at + extra + 15);

@@ -98,6 +98,15 @@ struct Materials {
   uintptr_t subRectVtable = 0, subRectName = 0;
 };
 
+// The game's own shader API (shaderapidx9_orig.dll).
+struct Transitions {
+  pe::Module module;
+  const char *failure = "the shader API is not readable";
+  // CTransitionTable: where the search for a repeated list begins, and where
+  // it goes with what it found (ebx).
+  uintptr_t search = 0, result = 0;
+};
+
 // engine.dll, found once (the module must be loaded: it is when the proxy's
 // engine hooks install).
 const Engine &engine();
@@ -107,9 +116,13 @@ const Client *client();
 // IShaderAPI's Bind slot; found once.
 const Materials &materials(const void *bindFunction);
 
+// The shader API's module, given; found once.
+const Transitions &transitions(HMODULE shaderApi);
+
 // For the checker (tools/gmod_build_check.cpp): everything found, one line
 // each, and the number of groups that failed.
-int report(const Engine &engine, const Client *client, const Materials *materials, void (*line)(const char *text));
+int report(const Engine &engine, const Client *client, const Materials *materials, const Transitions *transitions,
+           void (*line)(const char *text));
 
 // The hooks that are off in this build because their code was not as
 // expected, comma separated ("" when none): what the on-screen warning says.

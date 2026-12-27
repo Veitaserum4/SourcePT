@@ -83,6 +83,17 @@ std::shared_ptr<const std::vector<uint32_t>> shaderCode(const void *shader);
 uint32_t volumeVersion(const void *texture);
 bool volumeCopy(const void *texture, uint32_t &width, uint32_t &height, uint32_t &depth, std::vector<uint8_t> &pixels);
 
+// Reads a VirtualManagedTexture's mip chain (all written levels if complete,
+// else level 0) for lazy OpenRemix CreateTexture realization.
+bool readVirtualTextureChain(const void *texture, std::vector<uint8_t> &chain, uint32_t &mipLevels, bool &complete);
+// Reads level 0 of a VirtualManagedTexture for UI texturePixels().
+bool readVirtualTextureLevel0(const void *texture, uint32_t &width, uint32_t &height, uint32_t &format,
+                              std::vector<uint8_t> &out);
+// Called once OpenRemix CreateTexture has taken a VirtualManagedTexture's mip
+// chain: releases mip levels 1..N-1 (and level 0 too if D3D9 already holds a
+// synced realTex copy).
+void onVirtualTextureUploaded(const void *texture);
+
 // Writes per-interval draw statistics and resets the interval counters.
 void dumpStatistics(FILE *out);
 

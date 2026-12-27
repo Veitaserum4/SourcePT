@@ -33,6 +33,60 @@ static void modelArchive(const std::filesystem::path &path, const char *name, co
   }
 }
 
+// A map file with a stored zip in the middle, as a BSP's pakfile lump.
+static void pakfile(const std::filesystem::path &path) {
+  std::string zip, directory;
+  const auto number = [](std::string &to, uint32_t n, unsigned bytes) {
+    for (unsigned i = 0; i < bytes; ++i) to.push_back(char(n >> (8 * i)));
+  };
+  uint32_t count = 0;
+  const auto add = [&](const std::string &name, const std::string &contents) {
+    const uint32_t local = uint32_t(zip.size()), size = uint32_t(contents.size());
+    zip += "PK\3\4";
+    number(zip, 10, 2); number(zip, 0, 2); number(zip, 0, 2); number(zip, 0, 4); number(zip, 0, 4);
+    number(zip, size, 4); number(zip, size, 4); number(zip, uint32_t(name.size()), 2);
+    number(zip, 3, 2); // an extra field in the local header alone
+    zip += name + "xyz" + contents;
+    directory += "PK\1\2";
+    number(directory, 10, 2); number(directory, 10, 2); number(directory, 0, 2); number(directory, 0, 2);
+    number(directory, 0, 4); number(directory, 0, 4); number(directory, size, 4); number(directory, size, 4);
+    number(directory, uint32_t(name.size()), 2); number(directory, 0, 2); number(directory, 0, 2);
+    number(directory, 0, 2); number(directory, 0, 2); number(directory, 0, 4); number(directory, local, 4);
+    directory += name;
+    ++count;
+  };
+  add("materials/Map/Embedded.vmt", "embedded material");
+  add("models/packed.mdl", "the map's own");
+  const uint32_t start = uint32_t(zip.size());
+  zip += directory + "PK\5\6";
+  number(zip, 0, 4); number(zip, count, 2); number(zip, count, 2); number(zip, uint32_t(directory.size()), 4);
+  number(zip, start, 4); number(zip, 7, 2);
+  zip += "comment";
+  std::ofstream(path, std::ios::binary) << std::string(1000, 'a') << zip << std::string(500, 'b');
+
+  const auto map = proxy::fs::File::openLoose(path.wstring());
+  require(map && map->size() == 1500 + zip.size(), "A loose file opens for reading in parts");
+  std::vector<uint8_t> bytes;
+  require(map->read(998, 4, bytes) && std::string(bytes.begin(), bytes.end()) == "aaPK", "A range is read in place");
+  require(!map->read(map->size() - 1, 2, bytes), "A range past the end is refused");
+  proxy::fs::setPakfile(map, 1000, zip.size());
+  uint64_t size = 0;
+  require(proxy::fs::size("materials/map/embedded.vmt", size) && size == 17, "Pakfile entries have their size");
+  require(proxy::fs::read("materials/map/embedded.vmt", bytes) &&
+              std::string(bytes.begin(), bytes.end()) == "embedded material", "Pakfile entries are read from the map");
+  require(proxy::fs::read("materials/map/embedded.vmt", bytes, 9, 100) &&
+              std::string(bytes.begin(), bytes.end()) == "material", "So are parts of them");
+  require(proxy::fs::read("models/packed.mdl", bytes) && std::string(bytes.begin(), bytes.end()) == "the map's own",
+          "The pakfile comes before the game's content");
+  const auto entry = proxy::fs::File::open("models/packed.mdl");
+  require(entry && entry->size() == 13, "And for reading in parts");
+  proxy::fs::setPakfile(nullptr);
+  const auto archived = proxy::fs::File::open("models/packed.mdl");
+  require(archived && archived->size() == 6 && archived->read(1, 3, bytes) &&
+              std::string(bytes.begin(), bytes.end()) == "ack", "A VPK entry is read in parts, without the pakfile");
+  require(!proxy::fs::File::open("models/none.mdl"), "A file that is nowhere does not open");
+}
+
 int main(int argc, char **argv) {
   require(argc == 2 || (argc == 3 && std::string(argv[2]) == "without-mounts"), "Supply a scratch directory");
   const bool mountsEnabled = argc == 2;
@@ -65,6 +119,7 @@ int main(int argc, char **argv) {
             "Relative model prefix must resolve VPK content");
   }
   require(!proxy::fs::locate("./models/loose.mdl").empty(), "Loose lookup uses the same normalization");
+  pakfile(root / "map.bsp");
   if (!mountsEnabled) {
     uint64_t size = 0;
     require(!proxy::fs::size("models/external.mdl", size), "Unset mount list retains the original content roots");

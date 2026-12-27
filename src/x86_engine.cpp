@@ -7,13 +7,13 @@
 #include "bsp_world.h"
 #include "diag.h"
 #include "engine_hooks.h"
-#if defined(PROXY_GAME_PORTAL2) || defined(PROXY_GAME_SFM)
+#include "game.h"
+#if defined(PROXY_PORTAL2_BRANCH) || defined(PROXY_GAME_SFM)
 #include "engine_lights.h"
 #endif
 #ifdef PROXY_GAME_PORTAL2
 #include "portal2.h"
 #endif
-#include "game.h"
 #ifdef PROXY_GAME_L4D2
 #include "l4d2.h"
 #endif
@@ -101,6 +101,24 @@ constexpr Check kDrawWorldLists[] = {{0, "55 8B EC 8B 0D"}, {0x11, "8B 40 20"}, 
 constexpr Check kRenderOverlays[] = {{0, "55 8B EC 81 EC 50 06 00 00"}};
 // CModelRender::DrawModelExecute (VEngineModel016 slot 19, pops 12): L4D2's.
 constexpr Check kDrawModelExecute[] = {{0, "55 8B EC 81 EC 8C 02 00 00"}};
+#elif defined(PROXY_GAME_INFRA)
+constexpr char kGame[] = "INFRA";
+// Portal 2's classes, conventions and code (see below), as INFRA's developer
+// compiled them; each slot and offset read in its modules.
+Pattern g_viewIdPattern{"viewid", "C7 05 ? ? ? ? FE FF FF FF", 0x19777F};
+constexpr char kViewIdOpcode[] = "C7 05";
+// IMaterialSystem (VMaterialSystem080, 163 slots; Portal 2's without its 15
+// and 147) slot 112: GetRenderContext. IMatRenderContext (without Portal 2's
+// 114) slot 136: SetPIXMarker, to IShaderAPIDX8 slot 185.
+constexpr unsigned kSlotGetRenderContext = 112;
+constexpr char kEngineClientInterface[] = "VEngineClient015";
+constexpr unsigned kSlotFindVar = 16;
+// Portal 2's arguments (waterZAdjust through xmm0 here).
+constexpr Check kDrawWorldLists[] = {
+    {0, "55 8B EC 8B 0D ? ? ? ? F3 0F 10 45 14"}, {0x13, "8B 40 20"}, {0x28, "C2 10 00"}};
+constexpr Check kRenderOverlays[] = {{0, "55 8B EC 81 EC 44 06 00 00 53 57 8B F9"}};
+constexpr Check kDrawModelExecute[] = {{0, "55 8B EC 81 EC 78 02 00 00 53 8B 5D 10 8B 43 2C"}};
+constexpr unsigned kSlotContextSetPIXMarker = 136, kSlotGetLevelName = 53;
 #else // PROXY_GAME_PORTAL2
 constexpr char kGame[] = "Portal 2";
 // g_CurrentViewID from the one place that writes VIEW_ILLEGAL (-2) to it (the
@@ -131,7 +149,7 @@ constexpr Check kDrawModelExecute[] = {{0, "55 8B EC 81 EC 7C 02 00 00 53 8B 5D 
 constexpr unsigned kSlotContextSetPIXMarker = 137, kSlotGetLevelName = 53;
 #endif
 // IMatRenderContext::SetPIXMarker (color, name): kSlotContextSetPIXMarker
-// (137; Source Filmmaker 138), slot 1: Release.
+// (137; Source Filmmaker 138, INFRA 136), slot 1: Release.
 constexpr unsigned kSlotContextRelease = 1;
 // IVEngineClient::GetLevelName: "maps/x.bsp" while connected (signon state >=
 // 2), "" otherwise, "dedicated" on a dedicated server: "cmp [dedicated],0; je
@@ -176,7 +194,7 @@ struct Hook {
 };
 Hook g_worldListsHook{"DrawWorldLists"}, g_overlaysHook{"RenderOverlays"}, g_modelHook{"DrawModelExecute"};
 
-#ifdef PROXY_GAME_PORTAL2
+#ifdef PROXY_PORTAL2_BRANCH
 using DrawWorldListsFn = void(PROXY_THISCALL *)(void *, void *, void *, unsigned long, float);
 using RenderOverlaysFn = void(PROXY_THISCALL *)(void *, void *, int);
 using DrawModelExecuteFn = void(PROXY_THISCALL *)(void *, void *, const void *, const uint8_t *, void *);
@@ -637,6 +655,8 @@ void pollMap() {
 // kept, they are left to the engine as before, as are their 3D skyboxes,
 // water and shadow views. An unknown view id (-1: the pattern was not found)
 // is marked, as in L4D2.
+// INFRA: the main and the monitor views alone; the others (water, shadow
+// depth) are left to the engine as Portal 2's are.
 enum class WorldMark { None, World, Portal };
 bool portalView(int view) {
 #ifdef PROXY_GAME_PORTAL2
@@ -648,14 +668,14 @@ bool portalView(int view) {
 #endif
 }
 WorldMark worldListsView(int view) {
-#ifdef PROXY_GAME_PORTAL2
+#ifdef PROXY_PORTAL2_BRANCH
   if (view != kViewMain && view != kViewMonitor && view != kView3dSky && view >= 0)
     return portalView(view) ? WorldMark::Portal : WorldMark::None;
 #endif
   return view != kView3dSky || bsp::skyTracedReach() > 0 ? WorldMark::World : WorldMark::None;
 }
 bool overlaysView(int view) {
-#ifdef PROXY_GAME_PORTAL2
+#ifdef PROXY_PORTAL2_BRANCH
   if (view != kViewMain && view != kViewMonitor && view >= 0 && !portalView(view))
     return false;
 #endif
@@ -667,7 +687,7 @@ WorldMark beginWorldLists() {
   const int view = viewId();
   if (view == kViewMain || view < 0)
     mainFrame();
-#if defined(PROXY_GAME_PORTAL2) || defined(PROXY_GAME_SFM)
+#if defined(PROXY_PORTAL2_BRANCH) || defined(PROXY_GAME_SFM)
   // The projected textures, in every view as in GMod (idempotent: a marker
   // only when they changed).
   engine_lights::sample();
@@ -724,7 +744,7 @@ bool skipModel(const uint8_t *info) {
   return false;
 }
 
-#ifdef PROXY_GAME_PORTAL2
+#ifdef PROXY_PORTAL2_BRANCH
 // Portal 2's: the render context first (see kDrawWorldLists).
 [[gnu::force_align_arg_pointer]] void PROXY_THISCALL drawWorldLists(void *self, void *context, void *list,
                                                                       unsigned long flags, float waterZ) {
@@ -865,7 +885,7 @@ bool installEngine() {
     g_modelHook.state = "off (OPENREMIX_PROXY_ENGINE_PROPS=1)";
   else
     installModelRender();
-#if defined(PROXY_GAME_PORTAL2) || defined(PROXY_GAME_SFM)
+#if defined(PROXY_PORTAL2_BRANCH) || defined(PROXY_GAME_SFM)
   // The shadow manager's flashlight hooks (engine.dll only), before any map:
   // the projected textures are announced with the markers above.
   engine_lights::install();
@@ -921,7 +941,7 @@ void dumpEngineStatistics(FILE *out) {
           "%.1f | static props skipped %.1f, models drawn %.1f | main frames %.1f, markers %.1f\n",
           rate(g_stats.worldLists), rate(g_stats.worldListsSky), rate(g_stats.overlays), rate(g_stats.overlaysSky),
           rate(g_stats.propsSkipped), rate(g_stats.propsDrawn), rate(g_stats.mainFrames), rate(g_markers));
-#ifdef PROXY_GAME_PORTAL2
+#ifdef PROXY_PORTAL2_BRANCH
   // The views left to the engine (worldListsView): portal views, their 3D
   // skyboxes, water and shadow views.
   fprintf(out,

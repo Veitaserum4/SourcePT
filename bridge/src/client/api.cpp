@@ -139,8 +139,13 @@ remixapi_ErrorCode callReleased(Encoder &e, void *out = nullptr, size_t outSize 
     const uint64_t seq = s.transport.submit(record, true);
     ReleaseSRWLockExclusive(&s.lock);
     // Not waitFor(): its wake-up belongs to the thread that holds the lock.
-    for (int spin = 0; s.transport.running() && !s.transport.answered(seq); ++spin)
-      spin < 256 ? YieldProcessor() : Sleep(1);
+    for (int spin = 0; s.transport.running() && !s.transport.answered(seq); ++spin) {
+      if (spin < 256)  {
+        YieldProcessor();
+      } else {
+        Sleep(1);
+      }
+    }
     AcquireSRWLockExclusive(&s.lock);
     const proto::Reply *reply = nullptr;
     const uint8_t *payload = nullptr;
@@ -266,9 +271,15 @@ REMIXAPI remixapi_ErrorCode REMIXAPI_CALL remixapi_Startup(const remixapi_Startu
 
 REMIXAPI remixapi_ErrorCode REMIXAPI_CALL remixapi_Shutdown(void) {
   GUARD();
-  const auto result = call(begin(Op::Shutdown));
+  // Under a second as a rule. Now and then the display driver never returns
+  // from vkDestroyDevice (a lock of its own), and the game, waiting for the
+  // reply, stayed in the task manager after it was quit. The host holds
+  // nothing the game needs any more: it is ended instead.
+  constexpr uint32_t kShutdownLimit = 3000;
+  auto &e = begin(Op::Shutdown);
+  const bool done = state().transport.finish(state().transport.submit(e.buffer(), true), kShutdownLimit);
   state().runtimeStarted = false;
-  return result;
+  return done ? REMIXAPI_ERROR_CODE_SUCCESS : REMIXAPI_ERROR_CODE_GENERAL_FAILURE;
 }
 
 REMIXAPI remixapi_ErrorCode REMIXAPI_CALL remixapi_Present(const remixapi_PresentInfo *info) {

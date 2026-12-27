@@ -45,6 +45,8 @@ namespace {
 // --- BSP (version 21, Left 4 Dead 2 lump order) -----------------------------
 // Portal 2's maps are L4D2's format (v21, sprp v9 placements of 72 bytes, the
 // same lump versions, HDR lighting only) with the standard lump_t order.
+// INFRA's are Portal 2's under the number 22 (every lump and game lump of its
+// maps has the v21 version and record size).
 enum Lump {
   kEntities = 0,
   kPlanes = 1,
@@ -148,38 +150,28 @@ static_assert(sizeof(Face) == 56 && sizeof(TexInfo) == 72 && sizeof(TexData) == 
                   sizeof(Leaf) == 32 && sizeof(Model) == 48 && sizeof(DispInfo) == 176 && sizeof(DispVert) == 20 && sizeof(Overlay) == 352,
               "BSP layouts");
 
+// The map file, its lumps read as they are asked for: most of it is the
+// pakfile and baked lighting, which nothing here wants in memory. (All of a
+// 150 MiB map in one block, and its pakfile copied out of it, ran a 32-bit
+// game out of address space at a map change.)
 class Bsp {
 public:
-  std::vector<uint8_t> data;
-  bool open(const std::wstring &path) {
-    FILE *f = _wfopen(path.c_str(), L"rb");
-    if (!f) {
+  std::shared_ptr<const fs::File> file;
+  bool open(std::shared_ptr<const fs::File> map) {
+    file = std::move(map);
+    if (!file) {
       error = "cannot open the map file";
       return false;
     }
-    _fseeki64(f, 0, SEEK_END);
-    data.resize(size_t(_ftelli64(f)));
-    _fseeki64(f, 0, SEEK_SET);
-    const bool ok = fread(data.data(), 1, data.size(), f) == data.size();
-    fclose(f);
-    if (!ok)
-      error = "cannot read the map file";
-    return ok && parse();
-  }
-  // A map read through the file system (e.g. from a workshop addon).
-  bool open(std::vector<uint8_t> bytes) {
-    data = std::move(bytes);
-    return parse();
-  }
-  bool parse() {
-    int32_t version = 0;
-    if (data.size() < 1036 || std::memcmp(data.data(), "VBSP", 4) != 0) {
+    if (file->size() < sizeof(header) || !file->read(0, header, sizeof(header)) ||
+        std::memcmp(header, "VBSP", 4) != 0) {
       error = "not a VBSP file";
       return false;
     }
-    std::memcpy(&version, data.data() + 4, 4);
-    if (version < 19 || version > 21) {
-      error = "BSP version not 19 to 21";
+    int32_t version = 0;
+    std::memcpy(&version, header + 4, 4);
+    if (version < 19 || version > 22) {
+      error = "BSP version not 19 to 22";
       return false;
     }
     // lump_t is {fileofs, filelen, version, fourCC} up to v20 (GMod maps).
@@ -187,55 +179,66 @@ public:
     // era, Portal 2's) keep the standard order. As NikNaks: a first field of
     // at most 8 in lump 0 (planes) is a version, not a file offset.
     int32_t first;
-    std::memcpy(&first, data.data() + 8, 4);
+    std::memcpy(&first, header + 8, 4);
     versionFirst = version == 21 && first >= 0 && first <= 8;
-    // Compressed lumps ("LZMA": TF2's and other newer maps), decoded once.
-    // One that does not decode reads as missing.
-    unpacked.assign(64, {});
-    for (int i = 0; i < 64; ++i) {
-      size_t offset, length;
-      if (span(i, offset, length) && length >= 4 && std::memcmp(data.data() + offset, "LZMA", 4) == 0) {
-        compressed.push_back(i);
-        if (!lzma::decodeSource(data.data() + offset, length, unpacked[size_t(i)]))
-          unpacked[size_t(i)].clear();
-      }
-    }
     return true;
   }
   bool versionFirst = false;
-  const char *error = "not read"; // why parse failed
-  std::vector<std::vector<uint8_t>> unpacked; // decoded compressed lumps, by index
-  std::vector<int> compressed;                // their indices
+  const char *error = "not read"; // why open failed
   // A lump's place in the file (as stored: compressed or not).
   bool span(int index, size_t &offset, size_t &length) const {
-    int32_t header[4];
-    std::memcpy(header, data.data() + 8 + index * 16, 16);
-    const int32_t ofs = versionFirst ? header[1] : header[0], len = versionFirst ? header[2] : header[1];
+    int32_t fields[4];
+    std::memcpy(fields, header + 8 + index * 16, 16);
+    const int32_t ofs = versionFirst ? fields[1] : fields[0], len = versionFirst ? fields[2] : fields[1];
     offset = size_t(ofs);
     length = size_t(len);
-    return ofs >= 0 && len >= 0 && offset + length <= data.size();
+    return ofs >= 0 && len >= 0 && uint64_t(offset) + length <= file->size();
   }
+  // Kept from its first use on (the pointers stay good as long as the map
+  // does). Compressed lumps ("LZMA": TF2's and other newer maps) are decoded;
+  // one that does not decode, or cannot be read, is missing.
   template <typename T> std::pair<const T *, size_t> lump(int index) const {
-    size_t offset, length;
-    if (!span(index, offset, length))
-      return {nullptr, 0};
-    const uint8_t *at = data.data() + offset;
-    if (length >= 4 && std::memcmp(at, "LZMA", 4) == 0) {
-      const auto &decoded = unpacked[size_t(index)];
-      at = decoded.data();
-      length = decoded.size();
-      if (!length)
-        return {nullptr, 0};
+    auto &kept = lumps[size_t(index)];
+    if (!kept.read) {
+      kept.read = true;
+      size_t offset, length;
+      kept.present = span(index, offset, length) && file->read(offset, length, kept.data);
+      if (kept.present && length >= 4 && std::memcmp(kept.data.data(), "LZMA", 4) == 0) {
+        std::vector<uint8_t> decoded;
+        kept.present = lzma::decodeSource(kept.data.data(), length, decoded) && !decoded.empty();
+        kept.data = std::move(decoded);
+      }
     }
-    if (length % sizeof(T))
+    if (!kept.present || kept.data.size() % sizeof(T))
       return {nullptr, 0};
-    return {reinterpret_cast<const T *>(at), length / sizeof(T)};
+    // An empty lump is there all the same.
+    static const T none{};
+    return {kept.data.empty() ? &none : reinterpret_cast<const T *>(kept.data.data()), kept.data.size() / sizeof(T)};
+  }
+  // A game lump's bytes, which its directory places in the file: `size` of
+  // them, or an LZMA blob (its own header has its length) that decodes to them.
+  bool gameLump(size_t offset, size_t size, bool compressed, std::vector<uint8_t> &out) const {
+    if (!compressed)
+      return file->read(offset, size, out);
+    uint32_t blob[3]; // "LZMA", decoded size, stored size; then 5 bytes of properties
+    std::vector<uint8_t> stored;
+    return file->read(offset, blob, sizeof(blob)) &&
+           file->read(offset, size_t(std::min<uint64_t>(uint64_t(blob[2]) + 17, file->size() - offset)), stored) &&
+           lzma::decodeSource(stored.data(), stored.size(), out);
   }
   int32_t lumpVersion(int index) const {
     int32_t v;
-    std::memcpy(&v, data.data() + 8 + index * 16 + (versionFirst ? 0 : 8), 4);
+    std::memcpy(&v, header + 8 + index * 16 + (versionFirst ? 0 : 8), 4);
     return v;
   }
+
+private:
+  struct Kept {
+    bool read = false, present = false;
+    std::vector<uint8_t> data;
+  };
+  uint8_t header[1036] = {};
+  mutable std::array<Kept, 64> lumps;
 };
 
 // --- Materials (VMT) and texture hashes (VTF) --------------------------------
@@ -593,6 +596,21 @@ bool textureHasAlpha(const std::string &name) {
     return false;
   std::memcpy(&flags, header.data() + 20, 4);
   return (flags & 0x3000) != 0;
+}
+
+// A texture's size, as its file has it. False: no such file.
+bool textureSize(const std::string &name, float size[2]) {
+  const std::string path = vtfPath(name);
+  std::vector<uint8_t> header;
+  if ((!fs::read(path, header, 0, 64) || header.size() < 24) &&
+      (!fs::engineReadFile(path, header, 0, 64) || header.size() < 24))
+    return false;
+  uint16_t dimensions[2];
+  std::memcpy(dimensions, header.data() + 16, 4);
+  if (std::memcmp(header.data(), "VTF", 4) != 0 || !dimensions[0] || !dimensions[1])
+    return false;
+  size[0] = dimensions[0], size[1] = dimensions[1];
+  return true;
 }
 
 // Whether a texture specifies point sampling (TEXTUREFLAGS_POINTSAMPLE = 0x1).
@@ -1218,6 +1236,7 @@ struct World {
            skyStandInProps = 0, skyCoplanarPieces = 0;
   uint64_t frames = 0;
   // Statistics.
+  uint32_t resizedMappings = 0; // materials whose texture is not of the size the map records
   uint32_t faces = 0, displacements = 0, skyFaces = 0, skippedTranslucent = 0, skippedIgnored = 0, keptIgnored = 0, triangles = 0;
   uint32_t propModelsFailed = 0, propParts = 0, skyProps = 0;
   uint32_t skyPropsByLeaf = 0; // of skyProps: told by their leaves (origin in solid)
@@ -2147,11 +2166,31 @@ void loadRefract(const KeyValues &kv, const std::string &identity, Material &mat
   material.requiresOwned = true;
   refract::Description description;
   const auto proxies = kv.blocks.find("proxies");
-  if (preset)
+  if (preset) {
     description = *preset;
-  else if (!refract::describe(kv.values, proxies == kv.blocks.end() ? refract::Values{} : proxies->second,
-                              description, material.importFailure))
-    return;
+  } else if (!refract::describe(kv.values, proxies == kv.blocks.end() ? refract::Values{} : proxies->second,
+                                description, material.importFailure)) {
+    // Fallback for Refract glass materials (e.g. Portal 1's observation room
+    // glass with $bumptransform / $masked / $dudvmap / extra proxies) so they
+    // still resolve as a translucent glass sheet instead of vanishing.
+    const auto getVal = [&](const char *k) -> std::string {
+      const auto it = kv.values.find(k);
+      return it == kv.values.end() ? std::string() : lower(it->second);
+    };
+    description = {};
+    description.normalTexture = getVal("$normalmap");
+    if (description.normalTexture.empty())
+      description.normalTexture = getVal("$bumpmap");
+    description.tintTexture = getVal("$refracttinttexture");
+    if (const auto it = kv.values.find("$refracttint"); it != kv.values.end()) {
+      float t[3] = {1, 1, 1};
+      if (parseColor(it->second, t))
+        description.tint = {t[0], t[1], t[2]};
+    }
+    if (const auto it = kv.values.find("$nocull"); it != kv.values.end())
+      description.noCull = std::atoi(it->second.c_str()) != 0;
+    material.importFailure.clear();
+  }
   material.noCull = description.noCull;
   if (!g_world.api) {
     material.importFailure = "Refract runtime unavailable";
@@ -2179,23 +2218,32 @@ void loadRefract(const KeyValues &kv, const std::string &identity, Material &mat
   };
   refract::Resources resources;
   resources.hash = XXH3_64bits_withSeed(identity.data(), identity.size(), 0x7265667261637431ull) | 1;
-  if (!frameCount(description.normalTexture, resources.normalFrames) ||
-      !frameCount(description.animatedTexture, resources.proxyFrames) ||
-      !frameCount(description.tintTexture, resources.tintFrames))
-    return;
+  if (!frameCount(description.normalTexture, resources.normalFrames)) {
+    description.normalTexture.clear();
+    resources.normalFrames = 1;
+    material.importFailure.clear();
+  }
+  if (!frameCount(description.animatedTexture, resources.proxyFrames)) {
+    description.animatedTexture.clear();
+    resources.proxyFrames = 1;
+    material.importFailure.clear();
+  }
+  if (!frameCount(description.tintTexture, resources.tintFrames)) {
+    description.tintTexture.clear();
+    resources.tintFrames = 1;
+    material.importFailure.clear();
+  }
   if (!description.animatedTexture.empty() && resources.normalFrames != resources.proxyFrames) {
-    material.importFailure = "Refract animation frame counts are unsupported";
-    return;
+    description.animatedTexture.clear();
+    resources.proxyFrames = 1;
   }
   wchar_t normalPath[32]{}, tintPath[32]{};
   if (!description.normalTexture.empty()) {
     auto *normal = surfaceNormal(description.normalTexture, description.framesPerSecond);
-    if (!normal) {
-      material.importFailure = "Refract normal unavailable: " + g_world.surfaceNormalFailure;
-      return;
+    if (normal) {
+      swprintf(normalPath, 32, L"0x%llX", static_cast<unsigned long long>(normal->hash));
+      resources.normal = normalPath;
     }
-    swprintf(normalPath, 32, L"0x%llX", static_cast<unsigned long long>(normal->hash));
-    resources.normal = normalPath;
   }
   remixapi_TextureHandle tint = nullptr;
   AnimatedTint animatedTint; // registered once the material is made
@@ -2339,7 +2387,7 @@ void loadRefract(const KeyValues &kv, const std::string &identity, Material &mat
 // white haze over the room behind it), whatever its texture's alpha: the game
 // shows it all but clear.
 // OPENREMIX_PROXY_ADDITIVE_GLASS=0: an additive draw.
-bool additiveGlass(const KeyValues &kv, refract::Description &glass) {
+bool additiveGlass(const std::string &materialName, const KeyValues &kv, refract::Description &glass) {
   static const bool enabled = [] {
     char v[8] = {};
     return !(GetEnvironmentVariableA("OPENREMIX_PROXY_ADDITIVE_GLASS", v, sizeof(v)) && v[0] == '0');
@@ -2350,15 +2398,21 @@ bool additiveGlass(const KeyValues &kv, refract::Description &glass) {
   };
   const auto base = kv.values.find("$basetexture");
   const bool lightmapped = kv.shader == "lightmappedgeneric";
-  if (!enabled || (kv.shader != "vertexlitgeneric" && !lightmapped) || !flag("$additive") || !flag("$translucent") ||
-      flag("$selfillum") || flag("$decal") || !kv.values.count("$envmap") || base == kv.values.end())
+  const bool namedGlass =
+      materialName.find("glass") != std::string::npos || materialName.find("window") != std::string::npos;
+  const bool validShader =
+      kv.shader == "vertexlitgeneric" || lightmapped || (namedGlass && kv.shader == "unlitgeneric");
+  if (!enabled || !validShader || !flag("$additive") || flag("$selfillum") || flag("$decal") ||
+      base == kv.values.end())
+    return false;
+  if (!namedGlass && (!flag("$translucent") || !kv.values.count("$envmap")))
     return false;
   std::vector<uint8_t> header;
   uint32_t flags = 0;
   if (!fs::read(vtfPath(lower(base->second)), header, 0, 64) || header.size() < 64 || std::memcmp(header.data(), "VTF", 4))
     return false;
   std::memcpy(&flags, header.data() + 20, sizeof(flags));
-  if (!lightmapped && (flags & 0x3000)) // one-bit or eight-bit alpha: the texture says where the glass is
+  if (!lightmapped && !namedGlass && (flags & 0x3000)) // one-bit or eight-bit alpha: the texture says where the glass is
     return false;
   float tint[3] = {1, 1, 1};
   if (const auto it = kv.values.find("$envmaptint"); it != kv.values.end()) {
@@ -2402,7 +2456,7 @@ int materialByName(const std::string &name, bool brush) {
     }
   }
   refract::Description glass;
-  const bool isGlass = loaded && !brush && additiveGlass(kv, glass);
+  const bool isGlass = loaded && !brush && additiveGlass(key, kv, glass);
   if (loaded && ((kv.shader == "refract" && !localRefract(kv)) || isGlass)) {
     loadRefract(kv, cacheKey, m, isGlass ? &glass : nullptr);
     slot = int(g_world.materials.size());
@@ -3118,7 +3172,6 @@ template <typename InSky> void loadProps(const Bsp &bsp, const InSky &inSky) {
   }();
   if (!enabled)
     return;
-  const auto &file = bsp.data;
   const auto [directory, bytes] = bsp.lump<uint8_t>(kGameLump);
   if (!directory || bytes < 4)
     return;
@@ -3136,8 +3189,8 @@ template <typename InSky> void loadProps(const Bsp &bsp, const InSky &inSky) {
     std::memcpy(&offset, directory + 12 + i * 16, 4);
     std::memcpy(&size, directory + 16 + i * 16, 4);
     // Flag 1: compressed (an LZMA blob there; size is the decoded size).
-    if (id == 0x73707270 && offset > 0 && size > 0 && size_t(offset) < file.size() &&
-        ((flags & 1) || size_t(offset) + size <= file.size())) {
+    if (id == 0x73707270 && offset > 0 && size > 0 && size_t(offset) < bsp.file->size() &&
+        ((flags & 1) || uint64_t(offset) + size <= bsp.file->size())) {
       start = size_t(offset);
       length = size_t(size);
       compressedProps = (flags & 1) != 0;
@@ -3148,12 +3201,8 @@ template <typename InSky> void loadProps(const Bsp &bsp, const InSky &inSky) {
   if (!length || version < 4)
     return;
   std::vector<uint8_t> lump;
-  if (compressedProps) {
-    if (!lzma::decodeSource(file.data() + start, file.size() - start, lump))
-      return;
-  } else {
-    lump.assign(file.begin() + start, file.begin() + start + length);
-  }
+  if (!bsp.gameLump(start, length, compressedProps, lump))
+    return;
   const int32_t names = i32(lump, 0);
   size_t at = 4 + size_t(std::max(names, 0)) * 128;
   const int32_t leaves = i32(lump, at);
@@ -3290,7 +3339,6 @@ bool detailEnabled() {
 // A game lump by its id ("dprp" read as a little-endian int), decoded when
 // compressed, and its version. False: the map has none.
 bool gameLump(const Bsp &bsp, uint32_t wanted, std::vector<uint8_t> &out, uint16_t &version) {
-  const auto &file = bsp.data;
   const auto [directory, bytes] = bsp.lump<uint8_t>(kGameLump);
   if (!directory || bytes < 4)
     return false;
@@ -3304,16 +3352,11 @@ bool gameLump(const Bsp &bsp, uint32_t wanted, std::vector<uint8_t> &out, uint16
     std::memcpy(&lumpVersion, directory + 10 + i * 16, 2);
     std::memcpy(&offset, directory + 12 + i * 16, 4);
     std::memcpy(&size, directory + 16 + i * 16, 4);
-    if (uint32_t(id) != wanted || offset <= 0 || size <= 0 || size_t(offset) >= file.size())
+    if (uint32_t(id) != wanted || offset <= 0 || size <= 0 || size_t(offset) >= bsp.file->size())
       continue;
     version = lumpVersion;
     // Flag 1: compressed (an LZMA blob there), as loadProps reads "sprp".
-    if (flags & 1)
-      return lzma::decodeSource(file.data() + offset, file.size() - size_t(offset), out);
-    if (size_t(offset) + size_t(size) > file.size())
-      return false;
-    out.assign(file.begin() + offset, file.begin() + offset + size);
-    return true;
+    return bsp.gameLump(size_t(offset), size_t(size), (flags & 1) != 0, out);
   }
   return false;
 }
@@ -4456,11 +4499,36 @@ bool build(const Bsp &bsp) {
       behindOf[&geometry] = &groupFor(centroid, sky, materialIndex, true, 2);
     return geometry;
   };
+  // What a surface's texel coordinates are divided by: the size of its
+  // material's $basetexture, as the engine's (GetMappingWidth). The map's own
+  // record is what the compiler found, which reads %tooltexture before: all of
+  // INFRA's blended terrain names a 128x128 preview for 1024x1024 textures,
+  // and was tiled eight times too often. It serves where there is no file (a
+  // render target, water without a base texture).
+  std::vector<std::array<float, 2>> mappingSizes(texDataCount);
+  auto mappingSize = [&](const TexData &td) -> const std::array<float, 2> & {
+    auto &size = mappingSizes[size_t(&td - texDatas)];
+    if (size[0] > 0)
+      return size;
+    size = {td.width > 0 ? float(td.width) : 1, td.height > 0 ? float(td.height) : 1};
+    KeyValues kv;
+    if (td.nameId >= 0 && size_t(td.nameId) < stringTableCount && size_t(stringTable[td.nameId]) < stringsLength) {
+      const char *name = strings + stringTable[td.nameId];
+      float actual[2];
+      if (loadMaterial(std::string(name, strnlen(name, stringsLength - stringTable[td.nameId])), kv) &&
+          !kv.values["$basetexture"].empty() && textureSize(kv.values["$basetexture"], actual) &&
+          (actual[0] != size[0] || actual[1] != size[1])) {
+        size = {actual[0], actual[1]};
+        ++g_world.resizedMappings;
+      }
+    }
+    return size;
+  };
   auto vertex = [&](const float p[3], const float n[3], const TexInfo &ti, const TexData &td) {
     remixapi_HardcodedVertex v = {};
     std::memcpy(v.position, p, 12);
     std::memcpy(v.normal, n, 12);
-    const float w = td.width > 0 ? float(td.width) : 1, h = td.height > 0 ? float(td.height) : 1;
+    const auto [w, h] = mappingSize(td);
     v.texcoord[0] = (dot(ti.textureVecs[0], p) + ti.textureVecs[0][3]) / w;
     v.texcoord[1] = (dot(ti.textureVecs[1], p) + ti.textureVecs[1][3]) / h;
     v.color = 0xffffffff;
@@ -4981,19 +5049,9 @@ bool build(const Bsp &bsp) {
       const uint32_t base = uint32_t(g.vertices.size());
       const size_t firstIndex = g.indices.size();
       for (size_t e = 0; e < corners.size(); ++e) {
-        // The smoothed normal, on the face's side; else the plane's.
-        const float *n = normal;
-        if (!normalStart.empty()) {
-          const uint16_t index = vertNormalIndices[normalStart[size_t(f)] + e];
-          if (index < vertNormalCount) {
-            const float *smooth = vertNormals[index].data();
-            if (dot(smooth, normal) > 0.1f && std::fabs(dot(smooth, smooth) - 1) < 0.01f) {
-              n = smooth;
-              g_world.smoothNormals += dot(smooth, normal) < 0.9999f;
-            }
-          }
-        }
-        g.vertices.push_back(vertex(corners[e].data(), n, ti, td));
+        // Use the flat face plane normal (smoothed VRAD vertex normals can bend
+        // reflections on flat brush walls).
+        g.vertices.push_back(vertex(corners[e].data(), normal, ti, td));
       }
       g_world.cull.sideFaces += face.side != 0;
       ++(winding < 0 ? g_world.cull.clockwise : winding > 0 ? g_world.cull.counterClockwise : g_world.cull.degenerate);
@@ -5123,18 +5181,8 @@ bool build(const Bsp &bsp) {
       }
       Geometry &g = group.surfaces[uint32_t(m)];
       const uint32_t base = uint32_t(g.vertices.size());
-      for (size_t e = 0; e < corners.size(); ++e) {
-        const float *n = normal;
-        if (!normalStart.empty()) {
-          const uint16_t at = vertNormalIndices[normalStart[size_t(f)] + e];
-          if (at < vertNormalCount) {
-            const float *smooth = vertNormals[at].data();
-            if (dot(smooth, normal) > 0.1f && std::fabs(dot(smooth, smooth) - 1) < 0.01f)
-              n = smooth;
-          }
-        }
-        g.vertices.push_back(vertex(corners[e].data(), n, ti, td));
-      }
+      for (size_t e = 0; e < corners.size(); ++e)
+        g.vertices.push_back(vertex(corners[e].data(), normal, ti, td));
       for (uint32_t k = 1; k + 1 < corners.size(); ++k) {
         if (winding > 0)
           g.indices.insert(g.indices.end(), {base, base + k + 1, base + k});
@@ -5485,10 +5533,9 @@ bool load(const remixapi_Interface &api, const std::string &requestedMap, LoadOp
   // A loose map file, else through the file system (workshop addons, etc.).
   const std::string file = "maps/" + lower(mapName) + ".bsp";
   const std::wstring path = fs::locate(file);
-  std::vector<uint8_t> bytes;
-  const bool found = !path.empty() || fs::read(file, bytes);
-  if (!found || !(path.empty() ? bsp.open(std::move(bytes)) : bsp.open(path))) {
-    g_inactiveReason = found ? bsp.error : "map file not found in the search paths";
+  const auto map = path.empty() ? fs::File::open(file) : fs::File::openLoose(path);
+  if (!bsp.open(map)) {
+    g_inactiveReason = map || !path.empty() ? bsp.error : "map file not found in the search paths";
     sendPartition(nullptr);
     return false;
   }
@@ -5498,7 +5545,14 @@ bool load(const remixapi_Interface &api, const std::string &requestedMap, LoadOp
     const auto destination = length && length < 32768 ? std::filesystem::path(overridePath)
         : std::filesystem::path(gameRoot()) / L"garrysmod/data/openremix/cubemaps" / (mapName + ".cubemaps.bin");
     try {
-      g_cubemapOverrides.configure(bsp.data, XXH3_64bits(mapName.data(), mapName.size()) | 1, destination);
+      g_cubemapOverrides.configure([file, path] {
+        const auto map = path.empty() ? fs::File::open(file) : fs::File::openLoose(path);
+        if (!map)
+          throw std::runtime_error("Cannot open the map file for its fingerprint");
+        return cubemaps::fingerprint(map->size(), [&](uint64_t offset, uint8_t *to, size_t length) {
+          return map->read(offset, to, length);
+        });
+      }, XXH3_64bits(mapName.data(), mapName.size()) | 1, destination);
     } catch (const std::exception &error) {
       std::fprintf(stderr, "Cubemap authoring unavailable: %s\n", error.what());
     }
@@ -5510,8 +5564,10 @@ bool load(const remixapi_Interface &api, const std::string &requestedMap, LoadOp
     g_inactiveReason = "off (OPENREMIX_PROXY_BSP_WORLD=0)";
     return false;
   }
-  const auto [pak, pakBytes] = bsp.lump<uint8_t>(kPakfile);
-  fs::setPakfile(pak ? std::vector<uint8_t>(pak, pak + pakBytes) : std::vector<uint8_t>());
+  if (size_t pak, pakBytes; bsp.span(kPakfile, pak, pakBytes))
+    fs::setPakfile(bsp.file, pak, pakBytes);
+  else
+    fs::setPakfile(nullptr);
   g_world.map = lower(mapName);
   invalidateBakeScene();
   loadLap("partition and pakfile");
@@ -5574,7 +5630,7 @@ bool load(const remixapi_Interface &api, const std::string &requestedMap, LoadOp
       }
     }
   }
-  fs::setPakfile({});
+  fs::setPakfile(nullptr);
   loadLap("indices and sky");
   if (!g_active)
     g_world = World{};
@@ -7267,6 +7323,8 @@ void dumpStatistics(FILE *out) {
   for (const auto &[key, model] : g_world.propModels)
     propModelsLeft += model.parts.empty() && model.engineParts;
   fprintf(out, "   lamps behind glass ($localrefract): %u model parts set back behind a sheet\n", g_world.lampFaces);
+  fprintf(out, "   BSP materials mapped by their texture's own size, not the map's record: %u\n",
+          g_world.resizedMappings);
   fprintf(out,
           "   BSP world %s: faces %u displacements %u (sky %u) triangles %u | materials %u/%zu resolved | groups %zu "
           "(meshes %u) | left to the engine: translucent %u, ignored %u | rtx.conf-ignored brush materials kept %u | sky camera %d | corners with smoothed normals %u\n"

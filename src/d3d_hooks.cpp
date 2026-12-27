@@ -17,6 +17,8 @@
 #include "query_profile.h"
 
 #include <algorithm>
+#include <climits>
+#include <lz4.h>
 #include <psapi.h>
 
 #include <array>
@@ -86,6 +88,7 @@ enum : unsigned {
   kSetLight = 51,
   kLightEnable = 53,
   kSetRenderState = 57,
+  kGetTexture = 64,
   kSetTexture = 65,
   kSetTextureStageState = 67,
   kSetSamplerState = 69,
@@ -630,6 +633,20 @@ HRESULT STDMETHODCALLTYPE textureLockRect(IDirect3DTexture9 *self, UINT level, D
   return hr;
 }
 
+// Level 0 was written whole. Without the memory for it the texture goes
+// without its replacement in the scene; the game goes on.
+void textureUpload(IDirect3DTexture9 *texture, const D3DSURFACE_DESC &desc, const TextureLock &l) {
+  try {
+    remix::onTextureUpload(texture, desc.Width, desc.Height, desc.Format, l.bits, l.pitch, texture->GetLevelCount());
+    if (desc.Pool == D3DPOOL_MANAGED)
+      remix::onTextureReadable(texture);
+  } catch (const std::bad_alloc &) {
+    static std::atomic<uint32_t> failures{0};
+    if (const uint32_t n = ++failures; (n & (n - 1)) == 0)
+      diag::stage("out of memory for a texture's upload (%ux%u; %u so far)", desc.Width, desc.Height, n);
+  }
+}
+
 HRESULT STDMETHODCALLTYPE textureUnlockRect(IDirect3DTexture9 *self, UINT level) {
   TextureLock l;
   {
@@ -656,7 +673,7 @@ HRESULT STDMETHODCALLTYPE textureUnlockRect(IDirect3DTexture9 *self, UINT level)
       const bool whole = !l.hasRect || (l.rect.left == 0 && l.rect.top == 0 && UINT(l.rect.right) >= desc.Width &&
                                         UINT(l.rect.bottom) >= desc.Height);
       if (whole)
-        remix::onTextureUpload(self, desc.Width, desc.Height, desc.Format, l.bits, l.pitch, self->GetLevelCount());
+        textureUpload(self, desc, l);
       else {
         ++g_stats.partialTextureLocks;
         remix::onTexturePartialUpload(self, desc.Width, desc.Height, desc.Format, l.rect, l.bits, l.pitch);
@@ -685,11 +702,17 @@ HRESULT STDMETHODCALLTYPE surfaceUnlockRect(IDirect3DSurface9 *self);
 
 // Entropy : Zero 2 (D3D9Ex): textures and surfaces the proxy did not see
 // created (other pools' classes) are hooked when they are met.
+bool isVirtualTexture(const void *p);
+bool isVirtualSurface(const void *p);
 void hookTexture(IDirect3DTexture9 *texture) {
+  if (isVirtualTexture(texture))
+    return;
   g_textureClasses.see(texture, {reinterpret_cast<void *>(&textureRelease), reinterpret_cast<void *>(&textureGetSurfaceLevel),
                                  reinterpret_cast<void *>(&textureLockRect), reinterpret_cast<void *>(&textureUnlockRect)});
 }
 void hookSurface(IDirect3DSurface9 *surface) {
+  if (isVirtualSurface(surface))
+    return;
   g_surfaceClasses.see(surface, {reinterpret_cast<void *>(&surfaceLockRect), reinterpret_cast<void *>(&surfaceUnlockRect)});
 }
 
@@ -761,8 +784,7 @@ HRESULT STDMETHODCALLTYPE surfaceUnlockRect(IDirect3DSurface9 *self) {
                                       UINT(l.rect.bottom) >= desc.Height);
     if (IDirect3DTexture9 *texture = levelZeroTexture(self)) {
       if (whole)
-        remix::onTextureUpload(texture, desc.Width, desc.Height, desc.Format, l.bits, l.pitch,
-                               texture->GetLevelCount());
+        textureUpload(texture, desc, l);
       else {
         ++g_stats.partialTextureLocks;
         remix::onTexturePartialUpload(texture, desc.Width, desc.Height, desc.Format, l.rect, l.bits, l.pitch);
@@ -832,6 +854,7 @@ IDirect3DBaseTexture9 *g_texture0 = nullptr;
 IDirect3DBaseTexture9 *g_texture1 = nullptr;
 IDirect3DBaseTexture9 *g_textures[16] = {}; // every pixel sampler's texture
 uint32_t g_textureTargets = 0;              // bit n: g_textures[n] is a render-target texture
+uint32_t g_virtualStageMask = 0;            // bit n: g_textures[n] is a VirtualManagedTexture*
 DWORD g_samplerStates[16][16] = {};         // [sampler][D3DSAMPLERSTATETYPE]
 D3DVIEWPORT9 g_viewport = {};
 
@@ -1092,6 +1115,7 @@ using CreateIndexBufferFn = HRESULT(STDMETHODCALLTYPE *)(IDirect3DDevice9 *, UIN
                                                          IDirect3DIndexBuffer9 **, HANDLE *);
 using SetRenderTargetFn = HRESULT(STDMETHODCALLTYPE *)(IDirect3DDevice9 *, DWORD, IDirect3DSurface9 *);
 using SetRenderStateFn = HRESULT(STDMETHODCALLTYPE *)(IDirect3DDevice9 *, D3DRENDERSTATETYPE, DWORD);
+using GetTextureFn = HRESULT(STDMETHODCALLTYPE *)(IDirect3DDevice9 *, DWORD, IDirect3DBaseTexture9 **);
 using SetTextureFn = HRESULT(STDMETHODCALLTYPE *)(IDirect3DDevice9 *, DWORD, IDirect3DBaseTexture9 *);
 using DrawPrimitiveFn = HRESULT(STDMETHODCALLTYPE *)(IDirect3DDevice9 *, D3DPRIMITIVETYPE, UINT, UINT);
 using DrawIndexedPrimitiveFn = HRESULT(STDMETHODCALLTYPE *)(IDirect3DDevice9 *, D3DPRIMITIVETYPE, INT, UINT, UINT,
@@ -1127,6 +1151,7 @@ UpdateSurfaceFn g_updateSurface = nullptr;
 CreateVertexBufferFn g_createVertexBuffer = nullptr;
 CreateIndexBufferFn g_createIndexBuffer = nullptr;
 SetRenderTargetFn g_setRenderTarget = nullptr;
+GetTextureFn g_getTexture = nullptr;
 SetTextureFn g_setTexture = nullptr;
 SetRenderStateFn g_setRenderState = nullptr;
 DrawPrimitiveFn g_drawPrimitive = nullptr;
@@ -1374,8 +1399,10 @@ HRESULT STDMETHODCALLTYPE reset(IDirect3DDevice9 *dev, D3DPRESENT_PARAMETERS *pp
                 static_cast<unsigned long>(hr), pp ? pp->BackBufferWidth : 0,
                 pp ? pp->BackBufferHeight : 0, pp ? unsigned(pp->BackBufferFormat) : 0,
                 pp ? int(pp->Windowed) : -1);
-  if (SUCCEEDED(hr))
+  if (SUCCEEDED(hr)) {
+    g_virtualStageMask = 0;
     refreshBackBuffer(dev);
+  }
   if (SUCCEEDED(hr) && game::kFixedFunction)
     ff::reset(); // Reset returns the device to D3D's defaults
   return hr;
@@ -1414,8 +1441,544 @@ HRESULT STDMETHODCALLTYPE createIndexBuffer(IDirect3DDevice9 *dev, UINT length, 
   return hr;
 }
 
+// --- Virtual D3DPOOL_MANAGED textures ---------------------------------------
+// Static D3DPOOL_MANAGED textures (DXT1/DXT3/DXT5/A8R8G8B8/X8R8G8B8) are backed
+// in a single compact CPU mip buffer instead of allocating a full DXVK/D3D9
+// Vulkan VkImage + HOST_VISIBLE mirror + staging buffer (~11.5 GiB on large
+// workshop maps). Real D3D9 textures are realized lazily only when an actual
+// D3D9 draw (skybox capture, 2D painted target, model view, alpha-tested depth)
+// or copy binds them. OpenRemix CreateTexture is likewise deferred until the
+// texture is bound/referenced by a drawn surface or BSP/PBR material.
+struct VirtualManagedTexture;
+struct VirtualManagedSurface;
+
+std::atomic<const void *> g_virtualTextureVtable{nullptr};
+std::atomic<const void *> g_virtualSurfaceVtable{nullptr};
+std::mutex g_virtualLock;
+std::unordered_set<const VirtualManagedTexture *> g_virtualTextures;
+std::atomic<uint64_t> g_virtualTexCount{0};
+std::atomic<uint64_t> g_virtualTexBytes{0};
+std::atomic<uint64_t> g_virtualTexRawBytes{0};
+std::atomic<uint64_t> g_virtualTexDroppedBytes{0};
+std::atomic<uint64_t> g_virtualTexD3dRealized{0};
+
+bool virtualCompressEnabled() {
+  static const bool on = [] {
+    char v[8] = {};
+    return !(GetEnvironmentVariableA("OPENREMIX_PROXY_VIRTUAL_COMPRESS", v, sizeof(v)) && v[0] == '0');
+  }();
+  return on;
+}
+
+bool virtualTexturesEnabled() {
+#if defined(PROXY_GAME_SDK2013SP_X32)
+  return false;
+#else
+  static const bool on = [] {
+    char v[8] = {};
+    return !(GetEnvironmentVariableA("OPENREMIX_PROXY_VIRTUAL_TEXTURES", v, sizeof(v)) && v[0] == '0');
+  }();
+  return on;
+#endif
+}
+
+bool virtualFormatLayout(D3DFORMAT format, UINT width, UINT height, UINT &rowBytes, UINT &rows, UINT &unitPx,
+                         UINT &unitBytes) {
+  switch (format) {
+  case D3DFMT_DXT1:
+    unitPx = 4;
+    unitBytes = 8;
+    rowBytes = std::max(1u, (width + 3u) / 4u) * 8u;
+    rows = std::max(1u, (height + 3u) / 4u);
+    return true;
+  case D3DFMT_DXT3:
+  case D3DFMT_DXT5:
+    unitPx = 4;
+    unitBytes = 16;
+    rowBytes = std::max(1u, (width + 3u) / 4u) * 16u;
+    rows = std::max(1u, (height + 3u) / 4u);
+    return true;
+  case D3DFMT_A8R8G8B8:
+  case D3DFMT_X8R8G8B8:
+    unitPx = 1;
+    unitBytes = 4;
+    rowBytes = width * 4u;
+    rows = height;
+    return true;
+  default:
+    return false;
+  }
+}
+
+bool isVirtualTexture(const void *p) {
+  const void *vt = g_virtualTextureVtable.load(std::memory_order_acquire);
+  return vt && p && *static_cast<void *const *>(p) == vt;
+}
+
+bool isVirtualSurface(const void *p) {
+  const void *vt = g_virtualSurfaceVtable.load(std::memory_order_acquire);
+  return vt && p && *static_cast<void *const *>(p) == vt;
+}
+
+struct VirtualManagedSurface final : IDirect3DSurface9 {
+  VirtualManagedTexture *parent = nullptr;
+  UINT level = 0;
+
+  HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void **ppv) override {
+    if (!ppv)
+      return E_POINTER;
+    if (riid == IID_IUnknown || riid == IID_IDirect3DResource9 || riid == IID_IDirect3DSurface9) {
+      *ppv = static_cast<IDirect3DSurface9 *>(this);
+      AddRef();
+      return S_OK;
+    }
+    *ppv = nullptr;
+    return E_NOINTERFACE;
+  }
+  ULONG STDMETHODCALLTYPE AddRef() override;
+  ULONG STDMETHODCALLTYPE Release() override;
+  HRESULT STDMETHODCALLTYPE GetDevice(IDirect3DDevice9 **ppDevice) override;
+  HRESULT STDMETHODCALLTYPE SetPrivateData(REFGUID, const void *, DWORD, DWORD) override { return D3D_OK; }
+  HRESULT STDMETHODCALLTYPE GetPrivateData(REFGUID, void *, DWORD *) override { return D3DERR_NOTFOUND; }
+  HRESULT STDMETHODCALLTYPE FreePrivateData(REFGUID) override { return D3D_OK; }
+  DWORD STDMETHODCALLTYPE SetPriority(DWORD) override { return 0; }
+  DWORD STDMETHODCALLTYPE GetPriority() override { return 0; }
+  void STDMETHODCALLTYPE PreLoad() override {}
+  D3DRESOURCETYPE STDMETHODCALLTYPE GetType() override { return D3DRTYPE_SURFACE; }
+  HRESULT STDMETHODCALLTYPE GetContainer(REFIID riid, void **ppContainer) override;
+  HRESULT STDMETHODCALLTYPE GetDesc(D3DSURFACE_DESC *pDesc) override;
+  HRESULT STDMETHODCALLTYPE LockRect(D3DLOCKED_RECT *pLockedRect, const RECT *pRect, DWORD Flags) override;
+  HRESULT STDMETHODCALLTYPE UnlockRect() override;
+  HRESULT STDMETHODCALLTYPE GetDC(HDC *) override { return D3DERR_INVALIDCALL; }
+  HRESULT STDMETHODCALLTYPE ReleaseDC(HDC) override { return D3DERR_INVALIDCALL; }
+};
+
+struct VirtualManagedTexture final : IDirect3DTexture9 {
+  struct Level {
+    UINT w = 0, h = 0, rowBytes = 0, rows = 0, unitPx = 1, unitBytes = 4;
+    std::vector<uint8_t> data;
+    std::vector<uint8_t> zdata;
+    bool compressed = false;
+    bool written = false;
+    bool dropped = false;
+    bool lockedWrite = false;
+    bool lockHasRect = false;
+    RECT lockRect = {};
+    size_t lockOffset = 0;
+    size_t rawBytes() const { return size_t(rowBytes) * rows; }
+    size_t storedBytes() const { return data.size() + zdata.size(); }
+  };
+
+  std::atomic<ULONG> refCount{1};
+  IDirect3DDevice9 *device = nullptr;
+  UINT width = 0, height = 0, levels = 0;
+  D3DFORMAT format = D3DFMT_UNKNOWN;
+  DWORD priority = 0, lod = 0;
+  D3DTEXTUREFILTERTYPE autoGenFilter = D3DTEXF_LINEAR;
+  std::vector<Level> mips;
+  std::vector<VirtualManagedSurface> surfaces;
+  IDirect3DTexture9 *realTex = nullptr;
+  UINT realLevels = 0;
+  uint32_t d3dSyncedMask = 0;
+  uint32_t level0Writes = 0;
+  bool uploadedToRemix = false;
+
+  static bool decompressLevel(const Level &m, uint8_t *dst, size_t dstSize) {
+    if (!m.compressed) {
+      if (m.data.size() != dstSize)
+        return false;
+      std::memcpy(dst, m.data.data(), dstSize);
+      return true;
+    }
+    if (m.zdata.empty() || dstSize > size_t(INT_MAX))
+      return false;
+    const int n = LZ4_decompress_safe(reinterpret_cast<const char *>(m.zdata.data()),
+                                      reinterpret_cast<char *>(dst), int(m.zdata.size()), int(dstSize));
+    return n == int(dstSize);
+  }
+
+  static void dropLevelLocked(Level &m) {
+    const size_t stored = m.storedBytes();
+    const size_t raw = (!m.data.empty() || m.compressed) ? m.rawBytes() : 0;
+    if (stored) {
+      g_virtualTexBytes.fetch_sub(stored, std::memory_order_relaxed);
+      g_virtualTexDroppedBytes.fetch_add(stored, std::memory_order_relaxed);
+    }
+    if (raw)
+      g_virtualTexRawBytes.fetch_sub(raw, std::memory_order_relaxed);
+    std::vector<uint8_t>().swap(m.data);
+    std::vector<uint8_t>().swap(m.zdata);
+    m.compressed = false;
+    m.dropped = true;
+  }
+
+  void compressLevel(Level &m) {
+    if (!virtualCompressEnabled() || m.compressed || m.dropped || m.data.size() < 16384 ||
+        m.data.size() > size_t(INT_MAX))
+      return;
+    thread_local std::vector<uint8_t> scratch;
+    const int srcSize = int(m.data.size());
+    const int bound = LZ4_compressBound(srcSize);
+    if (bound <= 0)
+      return;
+    if (scratch.size() < size_t(bound))
+      scratch.resize(size_t(bound));
+    const int zlen = LZ4_compress_fast(reinterpret_cast<const char *>(m.data.data()),
+                                       reinterpret_cast<char *>(scratch.data()), srcSize, bound, 2);
+    if (zlen <= 0 || size_t(zlen) >= (m.data.size() * 7) / 8)
+      return;
+    std::lock_guard<std::mutex> lock(g_virtualLock);
+    if (m.compressed || m.dropped || m.data.size() != size_t(srcSize))
+      return;
+    const size_t oldStored = m.storedBytes();
+    m.zdata.assign(scratch.data(), scratch.data() + zlen);
+    std::vector<uint8_t>().swap(m.data);
+    m.compressed = true;
+    g_virtualTexBytes.fetch_sub(oldStored - m.storedBytes(), std::memory_order_relaxed);
+  }
+
+  VirtualManagedTexture(IDirect3DDevice9 *dev, UINT w, UINT h, UINT lvls, D3DFORMAT fmt)
+      : device(dev), width(w), height(h), format(fmt) {
+    UINT maxLevels = 1;
+    for (UINT d = std::max(w, h); d > 1; d >>= 1)
+      ++maxLevels;
+    levels = (lvls == 0 || lvls > maxLevels) ? maxLevels : lvls;
+    mips.resize(levels);
+    surfaces.resize(levels);
+    UINT lw = w, lh = h;
+    for (UINT i = 0; i < levels; ++i) {
+      auto &m = mips[i];
+      m.w = lw;
+      m.h = lh;
+      virtualFormatLayout(fmt, lw, lh, m.rowBytes, m.rows, m.unitPx, m.unitBytes);
+      surfaces[i].parent = this;
+      surfaces[i].level = i;
+      lw = std::max(1u, lw >> 1);
+      lh = std::max(1u, lh >> 1);
+    }
+    if (!g_virtualTextureVtable.load(std::memory_order_relaxed)) {
+      g_virtualSurfaceVtable.store(*reinterpret_cast<void *const *>(&surfaces[0]), std::memory_order_release);
+      g_virtualTextureVtable.store(*reinterpret_cast<void *const *>(this), std::memory_order_release);
+    }
+    {
+      std::lock_guard<std::mutex> lock(g_virtualLock);
+      g_virtualTextures.insert(this);
+    }
+    g_virtualTexCount.fetch_add(1, std::memory_order_relaxed);
+  }
+
+  ~VirtualManagedTexture() {
+    uint64_t bytes = 0, raw = 0;
+    for (const auto &m : mips) {
+      bytes += m.storedBytes();
+      if (!m.data.empty() || m.compressed)
+        raw += m.rawBytes();
+    }
+    if (bytes)
+      g_virtualTexBytes.fetch_sub(bytes, std::memory_order_relaxed);
+    if (raw)
+      g_virtualTexRawBytes.fetch_sub(raw, std::memory_order_relaxed);
+    g_virtualTexCount.fetch_sub(1, std::memory_order_relaxed);
+    if (realTex) {
+      g_virtualTexD3dRealized.fetch_sub(1, std::memory_order_relaxed);
+      realTex->Release();
+      realTex = nullptr;
+    }
+  }
+
+  HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void **ppv) override {
+    if (!ppv)
+      return E_POINTER;
+    if (riid == IID_IUnknown || riid == IID_IDirect3DResource9 || riid == IID_IDirect3DBaseTexture9 ||
+        riid == IID_IDirect3DTexture9) {
+      *ppv = static_cast<IDirect3DTexture9 *>(this);
+      AddRef();
+      return S_OK;
+    }
+    *ppv = nullptr;
+    return E_NOINTERFACE;
+  }
+  ULONG STDMETHODCALLTYPE AddRef() override { return refCount.fetch_add(1, std::memory_order_relaxed) + 1; }
+  ULONG STDMETHODCALLTYPE Release() override {
+    const ULONG refs = refCount.fetch_sub(1, std::memory_order_acq_rel) - 1;
+    if (refs == 0) {
+      for (DWORD s = 0; s < 16; ++s) {
+        if (g_textures[s] == this) {
+          g_textures[s] = nullptr;
+          g_virtualStageMask &= ~(1u << s);
+        }
+      }
+      if (g_texture0 == this)
+        g_texture0 = nullptr;
+      if (g_texture1 == this)
+        g_texture1 = nullptr;
+      {
+        std::lock_guard<std::mutex> lock(g_virtualLock);
+        g_virtualTextures.erase(this);
+      }
+      remix::onTextureReleased(this);
+      delete this;
+    }
+    return refs;
+  }
+  HRESULT STDMETHODCALLTYPE GetDevice(IDirect3DDevice9 **ppDevice) override {
+    if (!ppDevice)
+      return D3DERR_INVALIDCALL;
+    *ppDevice = device;
+    if (device)
+      device->AddRef();
+    return D3D_OK;
+  }
+  HRESULT STDMETHODCALLTYPE SetPrivateData(REFGUID, const void *, DWORD, DWORD) override { return D3D_OK; }
+  HRESULT STDMETHODCALLTYPE GetPrivateData(REFGUID, void *, DWORD *) override { return D3DERR_NOTFOUND; }
+  HRESULT STDMETHODCALLTYPE FreePrivateData(REFGUID) override { return D3D_OK; }
+  DWORD STDMETHODCALLTYPE SetPriority(DWORD PriorityNew) override {
+    const DWORD prev = priority;
+    priority = PriorityNew;
+    return prev;
+  }
+  DWORD STDMETHODCALLTYPE GetPriority() override { return priority; }
+  void STDMETHODCALLTYPE PreLoad() override {}
+  D3DRESOURCETYPE STDMETHODCALLTYPE GetType() override { return D3DRTYPE_TEXTURE; }
+  DWORD STDMETHODCALLTYPE SetLOD(DWORD LODNew) override {
+    const DWORD prev = lod;
+    lod = LODNew;
+    return prev;
+  }
+  DWORD STDMETHODCALLTYPE GetLOD() override { return lod; }
+  DWORD STDMETHODCALLTYPE GetLevelCount() override { return levels; }
+  HRESULT STDMETHODCALLTYPE SetAutoGenFilterType(D3DTEXTUREFILTERTYPE FilterType) override {
+    autoGenFilter = FilterType;
+    return D3D_OK;
+  }
+  D3DTEXTUREFILTERTYPE STDMETHODCALLTYPE GetAutoGenFilterType() override { return autoGenFilter; }
+  void STDMETHODCALLTYPE GenerateMipSubLevels() override {}
+  HRESULT STDMETHODCALLTYPE GetLevelDesc(UINT Level, D3DSURFACE_DESC *pDesc) override {
+    if (Level >= levels || !pDesc)
+      return D3DERR_INVALIDCALL;
+    *pDesc = {};
+    pDesc->Format = format;
+    pDesc->Type = D3DRTYPE_SURFACE;
+    pDesc->Usage = 0;
+    pDesc->Pool = D3DPOOL_MANAGED;
+    pDesc->MultiSampleType = D3DMULTISAMPLE_NONE;
+    pDesc->MultiSampleQuality = 0;
+    pDesc->Width = mips[Level].w;
+    pDesc->Height = mips[Level].h;
+    return D3D_OK;
+  }
+  HRESULT STDMETHODCALLTYPE GetSurfaceLevel(UINT Level, IDirect3DSurface9 **ppSurfaceLevel) override {
+    if (Level >= levels || !ppSurfaceLevel)
+      return D3DERR_INVALIDCALL;
+    *ppSurfaceLevel = &surfaces[Level];
+    AddRef();
+    return D3D_OK;
+  }
+  HRESULT STDMETHODCALLTYPE LockRect(UINT Level, D3DLOCKED_RECT *pLockedRect, const RECT *pRect, DWORD Flags) override {
+    if (Level >= levels || !pLockedRect)
+      return D3DERR_INVALIDCALL;
+    auto &m = mips[Level];
+    const size_t total = m.rawBytes();
+    const bool readOnly = (Flags & D3DLOCK_READONLY) != 0;
+    const bool wholeOverwrite = !readOnly && !pRect;
+    {
+      std::lock_guard<std::mutex> lock(g_virtualLock);
+      const bool hadRaw = !m.data.empty() || m.compressed;
+      if (m.compressed) {
+        const size_t oldStored = m.storedBytes();
+        m.data.resize(total);
+        if (!wholeOverwrite)
+          decompressLevel(m, m.data.data(), total);
+        std::vector<uint8_t>().swap(m.zdata);
+        m.compressed = false;
+        g_virtualTexBytes.fetch_add(m.storedBytes() - oldStored, std::memory_order_relaxed);
+      } else if (m.data.size() != total) {
+        const size_t oldStored = m.storedBytes();
+        m.data.assign(total, 0);
+        m.dropped = false;
+        g_virtualTexBytes.fetch_add(m.storedBytes() - oldStored, std::memory_order_relaxed);
+        if (!hadRaw)
+          g_virtualTexRawBytes.fetch_add(total, std::memory_order_relaxed);
+        // If level data was dropped because realTex already holds a synced copy,
+        // read it back from realTex on a read-only or partial lock.
+        if (!wholeOverwrite && realTex && Level < realLevels && (Level < 32 && (d3dSyncedMask & (1u << Level)))) {
+          D3DLOCKED_RECT rlr = {};
+          if (SUCCEEDED(realTex->LockRect(Level, &rlr, nullptr, D3DLOCK_READONLY))) {
+            const auto *src = static_cast<const uint8_t *>(rlr.pBits);
+            for (UINT r = 0; r < m.rows; ++r)
+              std::memcpy(m.data.data() + size_t(r) * m.rowBytes, src + size_t(r) * rlr.Pitch, m.rowBytes);
+            realTex->UnlockRect(Level);
+          }
+        }
+      }
+    }
+    size_t offset = 0;
+    if (pRect) {
+      const UINT ux = UINT(std::max<LONG>(0, pRect->left)) / m.unitPx;
+      const UINT uy = UINT(std::max<LONG>(0, pRect->top)) / m.unitPx;
+      offset = size_t(uy) * m.rowBytes + size_t(ux) * m.unitBytes;
+      if (offset > total)
+        return D3DERR_INVALIDCALL;
+    }
+    pLockedRect->Pitch = INT(m.rowBytes);
+    pLockedRect->pBits = m.data.data() + offset;
+    if (!readOnly) {
+      m.lockedWrite = true;
+      m.lockHasRect = pRect != nullptr;
+      m.lockRect = pRect ? *pRect : RECT{};
+      m.lockOffset = offset;
+    }
+    return D3D_OK;
+  }
+  HRESULT STDMETHODCALLTYPE UnlockRect(UINT Level) override {
+    if (Level >= levels)
+      return D3DERR_INVALIDCALL;
+    auto &m = mips[Level];
+    if (!m.lockedWrite) {
+      // Re-compress after a read-only LockRect (e.g., UI readback via cpuPixels).
+      if (m.written && !m.dropped && level0Writes <= 2)
+        compressLevel(m);
+      return D3D_OK;
+    }
+    m.lockedWrite = false;
+    m.written = true;
+    m.dropped = false;
+    if (Level < 32)
+      d3dSyncedMask &= ~(1u << Level);
+    const bool whole = !m.lockHasRect ||
+                       (m.lockRect.left == 0 && m.lockRect.top == 0 && UINT(m.lockRect.right) >= m.w &&
+                        UINT(m.lockRect.bottom) >= m.h);
+    if (Level == 0) {
+      ++level0Writes;
+      if (whole) {
+        remix::onVirtualTextureLevel0(this, width, height, format, levels, m.data.data(), m.data.size());
+      } else {
+        ++g_stats.partialTextureLocks;
+        remix::onVirtualTexturePartial(this, width, height, format, m.lockRect, m.data.data(), m.data.size(),
+                                       m.data.data() + m.lockOffset, m.rowBytes);
+      }
+    } else {
+      remix::onVirtualTextureLevel(this, Level);
+    }
+    if (whole && level0Writes <= 2)
+      compressLevel(m);
+    return D3D_OK;
+  }
+  HRESULT STDMETHODCALLTYPE AddDirtyRect(const RECT *) override {
+    d3dSyncedMask = 0;
+    return D3D_OK;
+  }
+
+  IDirect3DTexture9 *realizeD3D(IDirect3DDevice9 *dev) {
+    if (!realTex) {
+      bool anyMipDropped = false;
+      for (UINT i = 1; i < levels; ++i)
+        if (mips[i].dropped) {
+          anyMipDropped = true;
+          break;
+        }
+      const UINT createLevels = anyMipDropped ? 1u : levels;
+      IDirect3DTexture9 *created = nullptr;
+      if (FAILED(g_createTexture(dev, width, height, createLevels, 0, format, D3DPOOL_MANAGED, &created, nullptr)) ||
+          !created)
+        return nullptr;
+      realTex = created;
+      realLevels = createLevels;
+      d3dSyncedMask = 0;
+      g_virtualTexD3dRealized.fetch_add(1, std::memory_order_relaxed);
+    }
+    thread_local std::vector<uint8_t> decodeScratch;
+    for (UINT i = 0; i < realLevels; ++i) {
+      const auto &m = mips[i];
+      if (!m.written || m.dropped || (i < 32 && (d3dSyncedMask & (1u << i))))
+        continue;
+      D3DLOCKED_RECT lr = {};
+      if (SUCCEEDED(realTex->LockRect(i, &lr, nullptr, 0))) {
+        auto *dst = static_cast<uint8_t *>(lr.pBits);
+        if (!m.compressed) {
+          for (UINT r = 0; r < m.rows; ++r)
+            std::memcpy(dst + size_t(r) * lr.Pitch, m.data.data() + size_t(r) * m.rowBytes, m.rowBytes);
+        } else if (lr.Pitch == INT(m.rowBytes)) {
+          decompressLevel(m, dst, m.rawBytes());
+        } else {
+          const size_t total = m.rawBytes();
+          if (decodeScratch.size() < total)
+            decodeScratch.resize(total);
+          if (decompressLevel(m, decodeScratch.data(), total)) {
+            for (UINT r = 0; r < m.rows; ++r)
+              std::memcpy(dst + size_t(r) * lr.Pitch, decodeScratch.data() + size_t(r) * m.rowBytes, m.rowBytes);
+          }
+        }
+        realTex->UnlockRect(i);
+        if (i < 32)
+          d3dSyncedMask |= (1u << i);
+      }
+    }
+    if (uploadedToRemix && (d3dSyncedMask & 1u)) {
+      std::lock_guard<std::mutex> lock(g_virtualLock);
+      for (UINT i = 0; i < levels; ++i)
+        if (!mips[i].dropped && (!mips[i].data.empty() || mips[i].compressed))
+          dropLevelLocked(mips[i]);
+    }
+    return realTex;
+  }
+};
+
+ULONG STDMETHODCALLTYPE VirtualManagedSurface::AddRef() { return parent->AddRef(); }
+ULONG STDMETHODCALLTYPE VirtualManagedSurface::Release() { return parent->Release(); }
+HRESULT STDMETHODCALLTYPE VirtualManagedSurface::GetDevice(IDirect3DDevice9 **ppDevice) {
+  return parent->GetDevice(ppDevice);
+}
+HRESULT STDMETHODCALLTYPE VirtualManagedSurface::GetContainer(REFIID riid, void **ppContainer) {
+  return parent->QueryInterface(riid, ppContainer);
+}
+HRESULT STDMETHODCALLTYPE VirtualManagedSurface::GetDesc(D3DSURFACE_DESC *pDesc) {
+  return parent->GetLevelDesc(level, pDesc);
+}
+HRESULT STDMETHODCALLTYPE VirtualManagedSurface::LockRect(D3DLOCKED_RECT *pLockedRect, const RECT *pRect, DWORD Flags) {
+  return parent->LockRect(level, pLockedRect, pRect, Flags);
+}
+HRESULT STDMETHODCALLTYPE VirtualManagedSurface::UnlockRect() { return parent->UnlockRect(level); }
+
+void ensureRealTexturesForD3D(IDirect3DDevice9 *dev) {
+  if (!g_virtualStageMask)
+    return;
+  uint32_t mask = g_virtualStageMask;
+  while (mask) {
+    const DWORD s = DWORD(__builtin_ctz(mask));
+    mask &= mask - 1;
+    if (isVirtualTexture(g_textures[s])) {
+      auto *v = static_cast<VirtualManagedTexture *>(g_textures[s]);
+      if (IDirect3DTexture9 *real = v->realizeD3D(dev))
+        g_setTexture(dev, s, real);
+    }
+  }
+}
+
+IDirect3DSurface9 *realizeVirtualSurface(IDirect3DDevice9 *dev, IDirect3DSurface9 *surf, bool &mustRelease) {
+  mustRelease = false;
+  if (!isVirtualSurface(surf))
+    return surf;
+  auto *vs = static_cast<VirtualManagedSurface *>(surf);
+  IDirect3DTexture9 *real = vs->parent->realizeD3D(dev);
+  if (!real)
+    return nullptr;
+  IDirect3DSurface9 *realSurf = nullptr;
+  if (SUCCEEDED(real->GetSurfaceLevel(vs->level, &realSurf)) && realSurf) {
+    mustRelease = true;
+    return realSurf;
+  }
+  return nullptr;
+}
+
 HRESULT STDMETHODCALLTYPE createTexture(IDirect3DDevice9 *dev, UINT width, UINT height, UINT levels, DWORD usage,
                                         D3DFORMAT format, D3DPOOL pool, IDirect3DTexture9 **out, HANDLE *shared) {
+  UINT rowBytes = 0, rows = 0, unitPx = 1, unitBytes = 4;
+  if (virtualTexturesEnabled() && out && pool == D3DPOOL_MANAGED && usage == 0 && !shared && width > 0 && height > 0 &&
+      virtualFormatLayout(format, width, height, rowBytes, rows, unitPx, unitBytes)) {
+    *out = new VirtualManagedTexture(dev, width, height, levels, format);
+    return D3D_OK;
+  }
   const HRESULT hr = g_createTexture(dev, width, height, levels, usage, format, pool, out, shared);
   if (SUCCEEDED(hr) && out && *out && (usage & D3DUSAGE_RENDERTARGET))
     g_targetTextures[*out] = {width, height, format};
@@ -1444,7 +2007,13 @@ HRESULT STDMETHODCALLTYPE updateSurface(IDirect3DDevice9 *dev, IDirect3DSurface9
       if (from && to)
         remix::onTextureCopy(from, to);
     }
-    return g_updateSurface(dev, src, srcRect, dst, dstPoint);
+    bool relSrc = false, relDst = false;
+    IDirect3DSurface9 *rSrc = realizeVirtualSurface(dev, src, relSrc);
+    IDirect3DSurface9 *rDst = realizeVirtualSurface(dev, dst, relDst);
+    const HRESULT hr = (rSrc && rDst) ? g_updateSurface(dev, rSrc, srcRect, rDst, dstPoint) : D3DERR_INVALIDCALL;
+    if (relSrc) rSrc->Release();
+    if (relDst) rDst->Release();
+    return hr;
   }
   if (src && dst) {
     hookSurface(src);
@@ -1503,7 +2072,13 @@ HRESULT STDMETHODCALLTYPE updateSurface(IDirect3DDevice9 *dev, IDirect3DSurface9
       }
     }
   }
-  return g_updateSurface(dev, src, srcRect, dst, dstPoint);
+  bool relSrc = false, relDst = false;
+  IDirect3DSurface9 *rSrc = realizeVirtualSurface(dev, src, relSrc);
+  IDirect3DSurface9 *rDst = realizeVirtualSurface(dev, dst, relDst);
+  const HRESULT hr = (rSrc && rDst) ? g_updateSurface(dev, rSrc, srcRect, rDst, dstPoint) : D3DERR_INVALIDCALL;
+  if (relSrc) rSrc->Release();
+  if (relDst) rDst->Release();
+  return hr;
 }
 
 HRESULT STDMETHODCALLTYPE updateTexture(IDirect3DDevice9 *dev, IDirect3DBaseTexture9 *src, IDirect3DBaseTexture9 *dst) {
@@ -1518,7 +2093,9 @@ HRESULT STDMETHODCALLTYPE updateTexture(IDirect3DDevice9 *dev, IDirect3DBaseText
       to.version = version;
     }
   }
-  return g_updateTexture(dev, src, dst);
+  IDirect3DBaseTexture9 *rSrc = isVirtualTexture(src) ? static_cast<VirtualManagedTexture *>(src)->realizeD3D(dev) : src;
+  IDirect3DBaseTexture9 *rDst = isVirtualTexture(dst) ? static_cast<VirtualManagedTexture *>(dst)->realizeD3D(dev) : dst;
+  return g_updateTexture(dev, rSrc, rDst);
 }
 
 HRESULT STDMETHODCALLTYPE setRenderTarget(IDirect3DDevice9 *dev, DWORD index, IDirect3DSurface9 *surface) {
@@ -1639,6 +2216,15 @@ HRESULT STDMETHODCALLTYPE lightEnable(IDirect3DDevice9 *dev, DWORD index, BOOL e
   return g_lightEnable(dev, index, enable);
 }
 
+HRESULT STDMETHODCALLTYPE getTexture(IDirect3DDevice9 *dev, DWORD stage, IDirect3DBaseTexture9 **out) {
+  if (stage < 16 && out && isVirtualTexture(g_textures[stage])) {
+    *out = g_textures[stage];
+    (*out)->AddRef();
+    return D3D_OK;
+  }
+  return g_getTexture(dev, stage, out);
+}
+
 HRESULT STDMETHODCALLTYPE setTexture(IDirect3DDevice9 *dev, DWORD stage, IDirect3DBaseTexture9 *texture) {
   ++g_stats.textureBinds;
   if (kEz2 && texture && texture->GetType() == D3DRTYPE_TEXTURE)
@@ -1647,10 +2233,18 @@ HRESULT STDMETHODCALLTYPE setTexture(IDirect3DDevice9 *dev, DWORD stage, IDirect
     g_texture0 = texture;
   else if (stage == 1)
     g_texture1 = texture;
+  const bool virt = isVirtualTexture(texture);
   if (stage < 16) {
     g_textures[stage] = texture;
-    const bool target = texture && !g_targetTextures.empty() && g_targetTextures.count(texture) != 0;
+    const bool target = !virt && texture && !g_targetTextures.empty() && g_targetTextures.count(texture) != 0;
     g_textureTargets = (g_textureTargets & ~(1u << stage)) | (target ? 1u << stage : 0u);
+    g_virtualStageMask = (g_virtualStageMask & ~(1u << stage)) | (virt ? 1u << stage : 0u);
+    if (virt) {
+      auto *v = static_cast<VirtualManagedTexture *>(texture);
+      return g_setTexture(dev, stage, v->realTex);
+    }
+  } else if (virt) {
+    return g_setTexture(dev, stage, static_cast<VirtualManagedTexture *>(texture)->realizeD3D(dev));
   }
 
   return g_setTexture(dev, stage, texture);
@@ -1805,7 +2399,13 @@ HRESULT STDMETHODCALLTYPE stretchRect(IDirect3DDevice9 *dev, IDirect3DSurface9 *
                      srcRect ? srcRect->top : -1, srcRect ? srcRect->right : -1, srcRect ? srcRect->bottom : -1,
                      static_cast<void *>(dst), dst == g_backBuffer ? " (back buffer)" : "", dstRect ? dstRect->left : -1,
                      dstRect ? dstRect->top : -1, dstRect ? dstRect->right : -1, dstRect ? dstRect->bottom : -1);
-  return g_stretchRect(dev, src, srcRect, dst, dstRect, filter);
+  bool relSrc = false, relDst = false;
+  IDirect3DSurface9 *rSrc = realizeVirtualSurface(dev, src, relSrc);
+  IDirect3DSurface9 *rDst = realizeVirtualSurface(dev, dst, relDst);
+  const HRESULT hr = (rSrc && rDst) ? g_stretchRect(dev, rSrc, srcRect, rDst, dstRect, filter) : D3DERR_INVALIDCALL;
+  if (relSrc) rSrc->Release();
+  if (relDst) rDst->Release();
+  return hr;
 }
 
 HRESULT STDMETHODCALLTYPE setStreamSource(IDirect3DDevice9 *dev, UINT stream, IDirect3DVertexBuffer9 *vb, UINT offset,
@@ -1826,6 +2426,7 @@ HRESULT STDMETHODCALLTYPE drawPrimitive(IDirect3DDevice9 *dev, D3DPRIMITIVETYPE 
   // Rasterized as it is; a painted target's contents change with it.
   if (g_renderTargetTexture)
     paintedDraw();
+  ensureRealTexturesForD3D(dev);
   return g_drawPrimitive(dev, type, start, count);
 }
 
@@ -2542,6 +3143,7 @@ void capture(IDirect3DDevice9 *dev, D3DPRIMITIVETYPE type, INT baseVertex, UINT 
   g_setRenderState(dev, D3DRS_SCISSORTESTENABLE, FALSE);
   if (clipPlanes)
     g_setRenderState(dev, D3DRS_CLIPPLANEENABLE, 0);
+  ensureRealTexturesForD3D(dev);
   const D3DVIEWPORT9 faceViewport = {0, 0, sky::kFaceSize, sky::kFaceSize, 0, 1};
   for (int face = 0; face < 6; ++face) {
     g_setRenderTarget(dev, 0, g.targets[face]);
@@ -3108,6 +3710,7 @@ bool draw(IDirect3DDevice9 *dev, D3DPRIMITIVETYPE type, INT baseVertex, UINT min
       g_setScissorRect(dev, &r);
   }
   if (visible) {
+    ensureRealTexturesForD3D(dev);
     g_setRenderState(dev, D3DRS_COLORWRITEENABLE, colorWrite & ~DWORD(D3DCOLORWRITEENABLE_ALPHA));
     {
       NeutralLightScale neutral(dev);
@@ -3398,7 +4001,13 @@ HRESULT STDMETHODCALLTYPE getRenderTargetData(IDirect3DDevice9 *dev, IDirect3DSu
     if (source != g_backBuffer)
       modelview::traceDump("readback");
   }
-  return g_getRenderTargetData(dev, source, destination);
+  bool relSrc = false, relDst = false;
+  IDirect3DSurface9 *rSrc = realizeVirtualSurface(dev, source, relSrc);
+  IDirect3DSurface9 *rDst = realizeVirtualSurface(dev, destination, relDst);
+  const HRESULT hr = (rSrc && rDst) ? g_getRenderTargetData(dev, rSrc, rDst) : D3DERR_INVALIDCALL;
+  if (relSrc) rSrc->Release();
+  if (relDst) rDst->Release();
+  return hr;
 }
 
 void wantTargetContents(const void *texture, bool chained) {
@@ -3450,6 +4059,7 @@ HRESULT STDMETHODCALLTYPE drawIndexedPrimitive(IDirect3DDevice9 *dev, D3DPRIMITI
             live->second.dirty = true;
           }
           modelview::NeutralLightScale neutral(dev);
+          ensureRealTexturesForD3D(dev);
           return g_drawIndexedPrimitive(dev, type, baseVertex, minIndex, numVertices, startIndex, primCount);
         }
       } else if (g_renderTarget0 == g_backBuffer && remix::modelView(modelview::partOfBackBuffer()) &&
@@ -3473,15 +4083,19 @@ HRESULT STDMETHODCALLTYPE drawIndexedPrimitive(IDirect3DDevice9 *dev, D3DPRIMITI
     }();
     if (!keep && g_renderTargetTexture && nativeTarget(g_renderTargetTexture)) {
       ++g_nativeDraws;
+      ensureRealTexturesForD3D(dev);
       return g_drawIndexedPrimitive(dev, type, baseVertex, minIndex, numVertices, startIndex, primCount);
     }
     if (!keep && painted) {
       ++g_paintedDraws;
       targetread::draw(dev); // its own accounting of the target; rasterized either way
+      ensureRealTexturesForD3D(dev);
       return g_drawIndexedPrimitive(dev, type, baseVertex, minIndex, numVertices, startIndex, primCount);
     }
-    if (!keep && g_renderTargetTexture && targetread::draw(dev))
+    if (!keep && g_renderTargetTexture && targetread::draw(dev)) {
+      ensureRealTexturesForD3D(dev);
       return g_drawIndexedPrimitive(dev, type, baseVertex, minIndex, numVertices, startIndex, primCount);
+    }
     if (!keep) {
       // D3D9 keeps only depth, for the game's occlusion queries (sun glow
       // pixel visibility): depth-writing opaque draws and the query draws
@@ -3507,6 +4121,8 @@ HRESULT STDMETHODCALLTYPE drawIndexedPrimitive(IDirect3DDevice9 *dev, D3DPRIMITI
       if (!depth || !(query || writesDepth))
         return D3D_OK;
       ++g_stats.depthDraws;
+      if (g_renderStates[D3DRS_ALPHATESTENABLE])
+        ensureRealTexturesForD3D(dev);
       const DWORD colorWrite = g_renderStates[D3DRS_COLORWRITEENABLE];
       if (colorWrite)
         g_setRenderState(dev, D3DRS_COLORWRITEENABLE, 0);
@@ -3516,6 +4132,7 @@ HRESULT STDMETHODCALLTYPE drawIndexedPrimitive(IDirect3DDevice9 *dev, D3DPRIMITI
       return hr;
     }
   }
+  ensureRealTexturesForD3D(dev);
   return g_drawIndexedPrimitive(dev, type, baseVertex, minIndex, numVertices, startIndex, primCount);
 }
 
@@ -3526,6 +4143,7 @@ HRESULT STDMETHODCALLTYPE drawPrimitiveUP(IDirect3DDevice9 *dev, D3DPRIMITIVETYP
     modelview::trace("DrawPrimitiveUP into %p", static_cast<void *>(g_renderTarget0));
   if (g_renderTargetTexture)
     paintedDraw();
+  ensureRealTexturesForD3D(dev);
   return g_drawPrimitiveUP(dev, type, count, data, stride);
 }
 
@@ -3535,6 +4153,7 @@ HRESULT STDMETHODCALLTYPE drawIndexedPrimitiveUP(IDirect3DDevice9 *dev, D3DPRIMI
   ++g_stats.dipUP;
   if (g_renderTargetTexture)
     paintedDraw();
+  ensureRealTexturesForD3D(dev);
   return g_drawIndexedPrimitiveUP(dev, type, minIndex, numVertices, primCount, indices, format, vertices, stride);
 }
 
@@ -3562,6 +4181,7 @@ void hookDevice(IDirect3DDevice9 *device) {
   hookSlot(vt, kSetVertexShaderConstantB, &setVertexShaderConstantB, g_setVertexShaderConstantB);
   hookSlot(vt, kSetPixelShaderConstantI, &setPixelShaderConstantI, g_setPixelShaderConstantI);
   hookSlot(vt, kSetPixelShaderConstantB, &setPixelShaderConstantB, g_setPixelShaderConstantB);
+  hookSlot(vt, kGetTexture, &getTexture, g_getTexture);
   hookSlot(vt, kSetTexture, &setTexture, g_setTexture);
   hookSlot(vt, kSetRenderState, &setRenderState, g_setRenderState);
   hookSlot(vt, kDrawPrimitive, &drawPrimitive, g_drawPrimitive);
@@ -4063,8 +4683,111 @@ void dumpStatistics(FILE *out) {
   }
   fprintf(out, "   buffer shadows: %zu buffers, %.1f MiB; partial texture locks %u\n", shadowCount,
           shadowBytes / 1048576.0, g_stats.partialTextureLocks.exchange(0));
+  fprintf(out, "   virtual managed textures: %llu live (%.1f MiB CPU, %.1f MiB raw, %.1f MiB dropped), %llu realized on D3D9\n",
+          static_cast<unsigned long long>(g_virtualTexCount.load(std::memory_order_relaxed)),
+          g_virtualTexBytes.load(std::memory_order_relaxed) / 1048576.0,
+          g_virtualTexRawBytes.load(std::memory_order_relaxed) / 1048576.0,
+          g_virtualTexDroppedBytes.load(std::memory_order_relaxed) / 1048576.0,
+          static_cast<unsigned long long>(g_virtualTexD3dRealized.load(std::memory_order_relaxed)));
   remix::dumpStatistics(out);
   hostpass::dumpStatistics(out);
+}
+
+bool readVirtualTextureChain(const void *texture, std::vector<uint8_t> &chain, uint32_t &mipLevels, bool &complete) {
+  std::lock_guard<std::mutex> lock(g_virtualLock);
+  auto it = g_virtualTextures.find(static_cast<const VirtualManagedTexture *>(texture));
+  if (it == g_virtualTextures.end())
+    return false;
+  const VirtualManagedTexture *v = *it;
+  if (v->mips.empty() || !v->mips[0].written || v->mips[0].dropped || v->mips[0].storedBytes() == 0)
+    return false;
+  bool all = true;
+  size_t total = 0;
+  for (const auto &m : v->mips) {
+    if (!m.written || m.dropped || m.storedBytes() == 0) {
+      all = false;
+      break;
+    }
+    total += m.rawBytes();
+  }
+  if (v->levels > 1 && all) {
+    chain.resize(total);
+    size_t offset = 0;
+    for (const auto &m : v->mips) {
+      const size_t sz = m.rawBytes();
+      if (!VirtualManagedTexture::decompressLevel(m, chain.data() + offset, sz)) {
+        chain.clear();
+        return false;
+      }
+      offset += sz;
+    }
+    mipLevels = v->levels;
+    complete = true;
+  } else {
+    const size_t sz = v->mips[0].rawBytes();
+    chain.resize(sz);
+    if (!VirtualManagedTexture::decompressLevel(v->mips[0], chain.data(), sz)) {
+      chain.clear();
+      return false;
+    }
+    mipLevels = 1;
+    complete = false;
+  }
+  return true;
+}
+
+bool readVirtualTextureLevel0(const void *texture, uint32_t &width, uint32_t &height, uint32_t &format,
+                              std::vector<uint8_t> &out) {
+  std::lock_guard<std::mutex> lock(g_virtualLock);
+  auto it = g_virtualTextures.find(static_cast<const VirtualManagedTexture *>(texture));
+  if (it == g_virtualTextures.end())
+    return false;
+  const VirtualManagedTexture *v = *it;
+  if (v->mips.empty() || !v->mips[0].written)
+    return false;
+  const auto &m = v->mips[0];
+  const size_t sz = m.rawBytes();
+  if (!m.dropped && m.storedBytes() > 0) {
+    out.resize(sz);
+    if (!VirtualManagedTexture::decompressLevel(m, out.data(), sz)) {
+      out.clear();
+      return false;
+    }
+  } else if (v->realTex && (v->d3dSyncedMask & 1u)) {
+    out.resize(sz);
+    D3DLOCKED_RECT rlr = {};
+    if (FAILED(v->realTex->LockRect(0, &rlr, nullptr, D3DLOCK_READONLY))) {
+      out.clear();
+      return false;
+    }
+    const auto *src = static_cast<const uint8_t *>(rlr.pBits);
+    for (UINT r = 0; r < m.rows; ++r)
+      std::memcpy(out.data() + size_t(r) * m.rowBytes, src + size_t(r) * rlr.Pitch, m.rowBytes);
+    v->realTex->UnlockRect(0);
+  } else {
+    return false;
+  }
+  width = v->width;
+  height = v->height;
+  format = uint32_t(v->format);
+  return true;
+}
+
+void onVirtualTextureUploaded(const void *texture) {
+  std::lock_guard<std::mutex> lock(g_virtualLock);
+  auto it = g_virtualTextures.find(static_cast<const VirtualManagedTexture *>(texture));
+  if (it == g_virtualTextures.end())
+    return;
+  auto *v = const_cast<VirtualManagedTexture *>(*it);
+  v->uploadedToRemix = true;
+  // Always drop mip levels 1..N-1 once OpenRemix has taken the chain.
+  for (UINT i = 1; i < v->levels; ++i)
+    if (!v->mips[i].dropped && v->mips[i].storedBytes() > 0)
+      VirtualManagedTexture::dropLevelLocked(v->mips[i]);
+  // Drop level 0 too if D3D9 already holds a synced realTex copy (otherwise
+  // keep LZ4-compressed level 0 so spawnmenu model views / UI still work).
+  if (v->realTex && (v->d3dSyncedMask & 1u) && !v->mips[0].dropped && v->mips[0].storedBytes() > 0)
+    VirtualManagedTexture::dropLevelLocked(v->mips[0]);
 }
 
 } // namespace proxy::d3d

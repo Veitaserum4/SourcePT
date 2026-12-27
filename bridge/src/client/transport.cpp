@@ -135,7 +135,8 @@ void Transport::stop() {
   m_reply = m_ring = nullptr;
 }
 
-template <class Pred> bool Transport::waitFor(Pred pred) {
+template <class Pred> bool Transport::waitFor(Pred pred, DWORD timeout) {
+  const DWORD began = GetTickCount();
   for (int spin = 0; spin < 256; ++spin) {
     if (pred())
       return true;
@@ -151,6 +152,10 @@ template <class Pred> bool Transport::waitFor(Pred pred) {
     // The runtime's window code in the host sends messages to the game's
     // window (e.g. during Startup). Dispatch those cross-process sent
     // messages while blocked, or both processes wait on each other.
+    if (timeout != INFINITE && GetTickCount() - began >= timeout) {
+      m_header->clientSleeping.store(0);
+      return false;
+    }
     DWORD r = MsgWaitForMultipleObjectsEx(2, handles, 5, QS_SENDMESSAGE, 0);
     if (r == WAIT_OBJECT_0 + 2) {
       MSG msg;
@@ -258,6 +263,20 @@ bool Transport::waitReply(uint64_t seq, const Reply *&reply, const uint8_t *&pay
   reply = reinterpret_cast<const Reply *>(m_reply);
   payload = m_reply + sizeof(Reply);
   return reply->seq == seq;
+}
+
+bool Transport::finish(uint64_t seq, uint32_t milliseconds) {
+  if (m_hostDead)
+    return false;
+  if (waitFor([&] { return m_header->syncDone.load(std::memory_order_acquire) >= seq; }, milliseconds))
+    return true;
+  if (!m_hostDead) {
+    if (m_log)
+      m_log->write("bridge: the runtime did not shut down within %u ms, host ended", milliseconds);
+    TerminateProcess(m_hostProcess, 1);
+    m_hostDead = true;
+  }
+  return false;
 }
 
 void Transport::throttleFrames(uint64_t submittedFrames, uint32_t maxQueued) {
