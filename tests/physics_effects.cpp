@@ -289,6 +289,39 @@ int main() {
     }
   }
   {
+    // A pyre (d1_town_01's): 45 fires on 300 x 250 units, their sprites rising.
+    std::vector<SpriteSource> pyre;
+    for (int i = 0; i < 45; ++i)
+      for (int k = 0; k < 18; ++k)
+        pyre.push_back({{float(i % 9) * 36 + float(k % 3) * 4, float(i / 9) * 60 + float(k % 4) * 3, 12 + float(k) * 6},
+                        20 + float(k), .5f});
+    FireTracker t;
+    t.noteFlames(pyre);
+    const auto flames = t.update(.016, Camera{});
+    require(flames.size() > 24 && flames.size() <= 48, "A pyre was not many flames");
+    // Every fire of it has a flame that reaches it.
+    for (int i = 0; i < 45; ++i) {
+      float nearest = 1e9f;
+      for (const auto &f : flames) {
+        require(f.position[2] < 60, "What rose from a pyre burnt as its base");
+        nearest = std::min(nearest, std::hypot(f.position[0] - float(i % 9) * 36, f.position[1] - float(i / 9) * 60) - f.radius);
+      }
+      require(nearest < 12, "A part of a pyre did not burn");
+    }
+  }
+  {
+    // func_smokevolume's fog, and fog of small sprites over a wide street.
+    require(fogSprites({{{0, 0, 0}, 420, .1f}}) && !fogSprites({{{0, 0, 0}, 150, .1f}}), "Fog was told wrongly");
+    SteamTracker t;
+    std::vector<SpriteSource> street;
+    for (int i = 0; i < 900; ++i)
+      street.push_back({{float(i % 30) * 30, float(i / 30) * 30, 0}, 30, .1f});
+    for (int i = 0; i < 60; ++i) {
+      require(!t.note({{{300, 0, 0}, 500, .1f}}) && !t.note(street), "Fog was taken from the engine");
+      require(t.update(.02, Camera{}).empty(), "Fog was simulated");
+    }
+  }
+  {
     require(splashMaterial("effects/splashwake1") && !splashMaterial("effects/splash2"), "Rings on water told wrongly");
     SplashTracker t;
     std::vector<SpriteSource> rings = {{{0, 0, 5}, 8, 1}, {{4, 2, 5}, 8, 1}, {{200, 0, 5}, 8, 1}};

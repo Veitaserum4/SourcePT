@@ -5,6 +5,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <unordered_map>
 
 namespace proxy::physics_effects {
 namespace {
@@ -727,50 +728,89 @@ std::vector<Decision> ExplosionTracker::decisions() const {
 }
 
 namespace {
+// Which of a fire's sprites are its base: a sprite above another of the fire is
+// one the engine let rise, which the simulation's flames do themselves.
+// `beside`: how far aside that other may be, over the larger one's reach.
+std::vector<bool> risen(const std::vector<SpriteSource> &sprites, float beside) {
+  std::vector<bool> out(sprites.size());
+  // The sprites by columns as wide as the largest reaches: only a column's
+  // neighbours can lie below.
+  float widest = 1;
+  for (const auto &p : sprites)
+    widest = std::max(widest, p.radius);
+  const auto key = [](int x, int y) { return uint64_t(uint32_t(x)) << 32 | uint32_t(y); };
+  const auto column = [&](float v) { return int(std::floor(std::clamp(v / widest, -1e8f, 1e8f))); };
+  std::unordered_map<uint64_t, std::vector<uint32_t>> columns;
+  for (size_t i = 0; i < sprites.size(); ++i)
+    columns[key(column(sprites[i].position[0]), column(sprites[i].position[1]))].push_back(uint32_t(i));
+  for (size_t i = 0; i < sprites.size(); ++i) {
+    const auto &p = sprites[i];
+    const int x = column(p.position[0]), y = column(p.position[1]);
+    for (int at = 0; at < 9 && !out[i]; ++at) {
+      const auto it = columns.find(key(x + at % 3 - 1, y + at / 3 - 1));
+      if (it == columns.end())
+        continue;
+      out[i] = std::any_of(it->second.begin(), it->second.end(), [&](uint32_t j) {
+        const auto &q = sprites[j];
+        const float dx = p.position[0] - q.position[0], dy = p.position[1] - q.position[1];
+        const float reach = std::max(p.radius, q.radius);
+        return p.position[2] - q.position[2] > .75f * reach && dx * dx + dy * dy < reach * reach * beside * beside;
+      });
+    }
+  }
+  return out;
+}
+
 // A fire's sprites as at most `most` flames: merged on a grid that coarsens
-// until they fit. A sprite above another of the fire is one the engine let
-// rise: the simulation's flames do that themselves, so it counts for little.
-// A burning model's sprites are all on its surface: each counts, on a finer
-// grid (merged across the model they would burn inside it).
+// until they fit. Those that rose count for little. A fire on much ground has
+// more flames, each as wide as what it stands for, so that it burns all over;
+// what rose there counts for nothing. A burning model's sprites are all on its surface: each counts, on a
+// finer grid (merged across the model they would burn inside it).
 void addFlames(std::vector<FlameSource> &out, const std::vector<SpriteSource> &sprites, const FireSettings &s,
                uint64_t group, bool body) {
-  std::vector<float> weight(sprites.size(), 1);
-  for (size_t i = 0; i < sprites.size() && !body; ++i)
-    for (size_t j = 0; j < sprites.size(); ++j) {
-      const float dx = sprites[i].position[0] - sprites[j].position[0], dy = sprites[i].position[1] - sprites[j].position[1];
-      const float reach = std::max(sprites[i].radius, sprites[j].radius);
-      if (sprites[i].position[2] - sprites[j].position[2] > .75f * reach && dx * dx + dy * dy < reach * reach) {
-        weight[i] = .15f;
-        break;
-      }
-    }
-  for (float cell = body ? 10.f : 16.f; cell < 4096; cell *= body ? 1.2f : 1.5f) {
+  float low[2] = {1e30f, 1e30f}, high[2] = {-1e30f, -1e30f};
+  for (const auto &p : sprites)
+    for (int a = 0; a < 2; ++a)
+      low[a] = std::min(low[a], p.position[a]), high[a] = std::max(high[a], p.position[a]);
+  const float ground = sprites.empty() ? 0.f : std::max(high[0] - low[0], 1.f) * std::max(high[1] - low[1], 1.f);
+  const bool large = !body && ground > s.largeGround;
+  const uint32_t most = std::max(
+      body ? s.maxBodyFlames
+           : uint32_t(std::clamp(float(s.maxFlames) * ground / s.largeGround, float(s.maxFlames), float(s.maxLargeFlames))),
+      1u);
+  // (On uneven ground what burns higher up is no flame of what burns below.)
+  const std::vector<bool> above = body ? std::vector<bool>(sprites.size()) : risen(sprites, large ? .4f : 1.f);
+  for (float cell = body ? 10.f : 16.f; cell < 4096; cell *= body ? 1.2f : large ? 1.25f : 1.5f) {
     struct Sum {
       int32_t at[3];
-      double weight = 0, position[3] = {}, radius = 0, strength = 0;
+      double weight = 0, position[3] = {}, square[2] = {}, radius = 0, strength = 0;
     };
     std::vector<Sum> sums;
     bool fits = true;
     for (size_t i = 0; i < sprites.size() && fits; ++i) {
+      if (above[i] && large)
+        continue;
       const auto &p = sprites[i];
       int32_t at[3];
       for (int a = 0; a < 3; ++a)
         at[a] = int32_t(std::floor(p.position[a] / cell));
       auto it = std::find_if(sums.begin(), sums.end(), [&](const Sum &sum) { return std::equal(at, at + 3, sum.at); });
       if (it == sums.end()) {
-        if (sums.size() >= std::max(body ? s.maxBodyFlames : s.maxFlames, 1u)) {
+        if (sums.size() >= most) {
           fits = false;
           break;
         }
         sums.push_back({{at[0], at[1], at[2]}});
         it = sums.end() - 1;
       }
-      const double w = weight[i] * std::max(p.density, .01f);
+      const double counts = above[i] ? .15 : 1, w = counts * std::max(p.density, .01f);
       it->weight += w;
       for (int a = 0; a < 3; ++a)
         it->position[a] += w * p.position[a];
+      for (int a = 0; a < 2; ++a)
+        it->square[a] += w * p.position[a] * p.position[a];
       it->radius += w * p.radius;
-      it->strength = std::max(it->strength, double(weight[i]) * std::min(p.density * 2, 1.f));
+      it->strength = std::max(it->strength, counts * std::min(p.density * 2, 1.f));
     }
     if (!fits)
       continue;
@@ -781,7 +821,13 @@ void addFlames(std::vector<FlameSource> &out, const std::vector<SpriteSource> &s
       // (A flame sprite's fire stands on its lower half.)
       f.position[2] -= float(sum.radius / sum.weight) * (body ? 0.f : s.drop);
       f.radius = float(sum.radius / sum.weight) * (body ? s.bodyScale : s.flameScale);
-      f.density = float(sum.strength) * (body ? s.bodyStrength : 1.f);
+      if (large) {
+        double spread = 0;
+        for (int a = 0; a < 2; ++a)
+          spread += std::max(sum.square[a] / sum.weight - double(f.position[a]) * f.position[a], 0.);
+        f.radius = std::max(f.radius, std::min(f.radius * .5f + float(std::sqrt(spread)), cell * .6f));
+      }
+      f.density = float(sum.strength) * (body ? s.bodyStrength : large ? s.largeStrength : 1.f);
       f.group = group;
       if (f.density > .01f)
         out.push_back(f);
@@ -1012,9 +1058,13 @@ float SteamTracker::beside(const Cloud &cloud, const float position[3]) const {
   return std::sqrt(d2);
 }
 
+bool fogSprites(const std::vector<SpriteSource> &sprites) {
+  return std::any_of(sprites.begin(), sprites.end(), [](const SpriteSource &p) { return p.radius > kFogRadius; });
+}
+
 bool SteamTracker::note(const std::vector<SpriteSource> &sprites) {
   std::lock_guard<std::mutex> lock(m_mutex);
-  if (sprites.empty())
+  if (sprites.empty() || fogSprites(sprites))
     return false;
   float mean[3] = {};
   for (const auto &p : sprites) {
@@ -1158,6 +1208,12 @@ std::vector<SteamSource> SteamTracker::update(double seconds, const Camera &came
       weight += p.density, shade += p.density * p.shade;
     }
     c.shade = weight > 0 ? float(shade / weight) : c.shade;
+    c.fog = c.fog || std::min(c.high[0] - c.low[0], c.high[1] - c.low[1]) > s.widest;
+    if (c.fog) { // the engine's again
+      c.taken = c.shown = false, c.fed = 0;
+      c.sources.clear();
+      continue;
+    }
     // Its sources: the sprites, merged on a grid that coarsens until they fit.
     c.sources.clear();
     for (float cell = 4; cell < 4096 && c.sources.empty() && c.largest >= s.smallest; cell *= 1.5f) {

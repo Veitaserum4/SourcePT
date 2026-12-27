@@ -6880,7 +6880,8 @@ bool submitParticles(const Draw &d, ParticleKind kind, uint64_t viewKey, const f
                                          cameraToWorld[r][2] * centre[2] + cameraToWorld[r][3]
                                    : centre[r];
         // Smoke only around an explosion: the game's other smoke stays its own.
-        const uint64_t group = g_explosions.groupAt(world);
+        // (And not the street's fog, near one or not: fogSprites.)
+        const uint64_t group = !fire && extent > 1.5f * physics_effects::kFogRadius ? 0 : g_explosions.groupAt(world);
         if (explosion || group) {
           if (explosion)
             g_explosions.noteMaterial(world, extent);
@@ -6926,7 +6927,10 @@ bool submitParticles(const Draw &d, ParticleKind kind, uint64_t viewKey, const f
             world[r] = cameraToWorld ? cameraToWorld[r][0] * centre[0] + cameraToWorld[r][1] * centre[1] +
                                            cameraToWorld[r][2] * centre[2] + cameraToWorld[r][3]
                                      : centre[r];
-          owned = g_fires.ownsSmoke(world);
+          float extent = 0;
+          for (int k = 0; k < 3; ++k)
+            extent = std::max(extent, (result.high[k] - result.low[k]) * .5f);
+          owned = extent < 1.5f * physics_effects::kFogRadius && g_fires.ownsSmoke(world);
         }
         if (owned) {
           outcome = kParticleReplaced;

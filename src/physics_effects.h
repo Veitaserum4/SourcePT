@@ -349,6 +349,10 @@ struct FireSettings {
   float smallest = 6;         // units: fires of smaller sprites stay sprites (the simulation's cells are coarser)
   float farthest = 1600;      // units from the camera; a fire taken over stays to 1.25 times this
   uint32_t maxFires = 8, maxFlames = 12; // fires at once, sources of each
+  // One on more ground than this (units squared) has as many more, up to so many.
+  float largeGround = 120 * 120;
+  uint32_t maxLargeFlames = 48;
+  float largeStrength = 1.3f; // its flames join and stand higher
   uint32_t maxBodyFlames = 28;           // and of each burning model
   float flameScale = .4f;     // a source's radius over its sprites' half size
   float bodyScale = .7f;      // likewise on a burning model (its limbs are inside)
@@ -427,12 +431,17 @@ private:
 // particle/particle_noisesphere*, particles/smokey*, sprites/steam* (or
 // OPENREMIX_PROXY_FLOW_STEAM_MATERIALS's prefixes).
 bool steamMaterial(const char *name);
+// Fog: the few sprites, tens of metres wide, with which func_smokevolume fills a
+// street. No simulation holds it, and it hangs still: it stays the engine's.
+constexpr float kFogRadius = 200; // units (func_smokevolume's: 400 and more; a chimney's largest: 150)
+bool fogSprites(const std::vector<SpriteSource> &sprites);
 // effects/muzzleflash*, effects/combinemuzzle*, sprites/muzzleflash*: where a shot began.
 bool muzzleMaterial(const char *name);
 struct SteamSettings {
   float reach = 40;        // units: sprites within this of a cloud's bounds are its own
   float smallest = 8;      // units: a cloud with no larger sprite stays sprites (the cells are coarser)
   float farthest = 1500;   // units from the camera; one taken over stays to 1.25 times this
+  float widest = 500;      // units: a cloud wider than this both ways is fog, of small sprites
   uint32_t maxClouds = 6, maxSources = 40; // at once, and of each
   double warmupSeconds = .25, graceSeconds = .4, holdSeconds = 20;
   double settledSeconds = .8; // from when it has a group (the runtime then looks up the scene around it)
@@ -490,6 +499,7 @@ private:
     std::vector<SteamSource> sources;
     uint32_t sprites = 0;
     double unseen = 0, age = 0, fed = 0;
+    bool fog = false;
     bool taken = false, shown = false, held = false;
   };
   float beside(const Cloud &cloud, const float position[3]) const;
