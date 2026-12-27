@@ -443,5 +443,66 @@ int main() {
     }
     require(clearings == 1 && t.size() == 1 && again == 1, "Cleared decals left their blood, or took newer blood along");
   }
+  {
+    // Steam that hangs about becomes the runtime's after a moment, goes with
+    // its sprites, and goes on out of view. A puff of dust is a shot.
+    require(steamMaterial("particle/particle_smokegrenade") && steamMaterial("materials\\sprites\\steam1") &&
+                !steamMaterial("effects/spark"), "Steam's materials");
+    const auto jet = [](float shade) {
+      std::vector<SpriteSource> sprites;
+      for (int i = 0; i < 120; ++i) {
+        SpriteSource p;
+        p.position[0] = 100, p.position[1] = float(i % 5), p.position[2] = float(i);
+        p.radius = 10 + i * .1f, p.density = .2f, p.shade = shade;
+        sprites.push_back(p);
+      }
+      return sprites;
+    };
+    SteamTracker t;
+    Camera camera;
+    camera.forward[0] = 1, camera.cosHalfAngle = .7f;
+    bool replaced = false;
+    size_t sources = 0;
+    for (int i = 0; i < 60; ++i) {
+      replaced = t.note(jet(1));
+      const auto out = t.update(.02, camera);
+      sources = out.size();
+      require(i > 12 || !replaced, "Steam's sprites went before it could show");
+      for (const auto &o : out)
+        require(o.shade == 1 && o.radius >= 10 && (o.group != 0) == (i * .02 >= .8 - 1e-6), "A source of steam was wrong");
+    }
+    require(replaced && sources > 4 && sources <= 40, "Steam was not taken over");
+    for (int i = 0; i < 30; ++i)
+      sources = t.update(.02, camera).size();
+    require(sources == 0 && t.status().empty(), "Steam outlived its sprites");
+    for (int i = 0; i < 120; ++i)
+      t.note(jet(.3f)), t.update(.02, camera);
+    camera.forward[0] = -1;
+    for (int i = 0; i < 100; ++i)
+      sources = t.update(.02, camera).size();
+    require(sources > 4 && t.status().size() == 1 && t.status()[0].held && t.status()[0].shade < .4f, "Smoke out of view went");
+    ShotTracker hits;
+    std::vector<Shot> shots;
+    camera.forward[0] = 1;
+    SpriteSource dust;
+    dust.position[0] = 500, dust.radius = 1.5f, dust.density = .1f;
+    hits.noteDust({dust});
+    shots = hits.update(.02, camera);
+    require(shots.size() == 1 && shots[0].to[0] == 500 && shots[0].from[0] == 0, "A hit ahead was no shot from the eye");
+    hits.noteDust({dust});
+    shots = hits.update(.02, camera);
+    require(shots.empty(), "One hit was two shots");
+    dust.position[1] = 400;
+    hits.noteDust({dust});
+    shots = hits.update(.02, camera);
+    require(shots.empty(), "A hit aside, with no muzzle, was a shot");
+    SpriteSource muzzle;
+    muzzle.position[1] = 300;
+    hits.noteMuzzle({muzzle});
+    dust.position[1] = 800;
+    hits.noteDust({dust});
+    shots = hits.update(.02, camera);
+    require(shots.size() == 1 && shots[0].from[1] == 300, "A shot did not begin at its muzzle");
+  }
   std::puts("physics effects ok");
 }

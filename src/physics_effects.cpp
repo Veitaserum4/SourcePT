@@ -77,7 +77,8 @@ std::vector<SplashTracker::Splash> SplashTracker::update(double seconds) {
   const auto strike = [&](const Place &p, float radius) {
     Splash splash;
     std::copy(p.position, p.position + 3, splash.position);
-    splash.radius = std::clamp(radius * .5f, 6.f, 16.f);
+    // (Rings are born small; one born wider than a person is an explosion's.)
+    splash.radius = std::clamp(radius * .5f, 6.f, radius >= 60 ? 90.f : 16.f);
     out.push_back(splash);
   };
   for (const auto &s : m_sprites) {
@@ -547,6 +548,7 @@ std::vector<SpriteSource> spriteSources(const particles::Vertex *vertices, uint3
     source.radius = extent;
     source.density = fire ? brightness * std::max(gain, 1.f) * (useAlpha ? alpha : 1.f) : alpha;
     source.density = std::min(source.density, 4.f);
+    source.shade = std::min(brightness * std::max(gain, 1.f), 1.f);
     if (source.radius > 0 && source.density > 1e-3f)
       out.push_back(source);
   }
@@ -987,6 +989,281 @@ void FireTracker::clear() {
   std::lock_guard<std::mutex> lock(m_mutex);
   m_sprites.clear();
   m_fires.clear();
+}
+
+bool steamMaterial(const char *name) {
+  static const std::string prefixes = [] {
+    const char *v = std::getenv("OPENREMIX_PROXY_FLOW_STEAM_MATERIALS");
+    return std::string(v && *v ? v : "particle/particle_smokegrenade,particle/smokestack,particle/smokesprites,"
+                                     "particle/particle_noisesphere,particles/smokey,sprites/steam");
+  }();
+  return matchesPrefixes(name, prefixes);
+}
+bool muzzleMaterial(const char *name) {
+  return matchesPrefixes(name, "effects/muzzleflash,effects/combinemuzzle,sprites/muzzleflash");
+}
+
+float SteamTracker::beside(const Cloud &cloud, const float position[3]) const {
+  float d2 = 0;
+  for (int a = 0; a < 3; ++a) {
+    const float d = std::max({cloud.low[a] - position[a], position[a] - cloud.high[a], 0.f});
+    d2 += d * d;
+  }
+  return std::sqrt(d2);
+}
+
+bool SteamTracker::note(const std::vector<SpriteSource> &sprites) {
+  std::lock_guard<std::mutex> lock(m_mutex);
+  if (sprites.empty())
+    return false;
+  float mean[3] = {};
+  for (const auto &p : sprites) {
+    for (int a = 0; a < 3; ++a)
+      mean[a] += p.position[a] / float(sprites.size());
+    if (m_sprites.size() < 4096)
+      m_sprites.push_back(p);
+  }
+  for (const auto &c : m_clouds)
+    if (c.shown && beside(c, mean) < m_settings.reach)
+      return true;
+  return false;
+}
+
+void ShotTracker::noteDust(const std::vector<SpriteSource> &sprites) {
+  std::lock_guard<std::mutex> lock(m_mutex);
+  for (const auto &p : sprites)
+    if (p.radius < kYoung && m_dust.size() < 1024)
+      m_dust.push_back(p);
+}
+
+void ShotTracker::noteMuzzle(const std::vector<SpriteSource> &sprites) {
+  std::lock_guard<std::mutex> lock(m_mutex);
+  if (sprites.empty() || m_muzzles.size() >= 32)
+    return;
+  Place m;
+  m.since = 0;
+  std::copy(sprites[0].position, sprites[0].position + 3, m.position);
+  m_muzzles.push_back(m);
+}
+
+std::vector<Shot> ShotTracker::update(double seconds, const Camera &camera) {
+  std::lock_guard<std::mutex> lock(m_mutex);
+  std::vector<Shot> shots;
+  for (auto &p : m_places)
+    p.before = p.young, p.young = 0, p.since += seconds, p.unseen += seconds;
+  for (const auto &d : m_dust) {
+    auto at = std::find_if(m_places.begin(), m_places.end(), [&](const Place &p) {
+      return distanceSquared(p.position, d.position) < kReach * kReach;
+    });
+    if (at == m_places.end()) {
+      if (m_places.size() >= 128)
+        break;
+      m_places.emplace_back();
+      at = m_places.end() - 1;
+      std::copy(d.position, d.position + 3, at->position);
+    }
+    at->unseen = 0;
+    ++at->young;
+  }
+  m_dust.clear();
+  for (auto &p : m_places) {
+    // More of them than the frame before: something struck here.
+    if (p.young <= p.before || p.since < .04 || shots.size() >= 16)
+      continue;
+    p.since = 0;
+    Shot shot;
+    std::copy(p.position, p.position + 3, shot.to);
+    float length = 0, along = 0;
+    for (int a = 0; a < 3; ++a) {
+      const float to = p.position[a] - camera.eye[a];
+      length += to * to, along += to * camera.forward[a];
+    }
+    length = std::sqrt(length);
+    const Place *nearest = nullptr;
+    float distance = 3000;
+    for (const auto &m : m_muzzles)
+      if (const float d = std::sqrt(distanceSquared(m.position, p.position)); d < distance)
+        distance = d, nearest = &m;
+    if (length > 1 && along > .995f * length)
+      std::copy(camera.eye, camera.eye + 3, shot.from);
+    else if (nearest)
+      std::copy(nearest->position, nearest->position + 3, shot.from);
+    else
+      continue;
+    shots.push_back(shot);
+  }
+  m_places.erase(std::remove_if(m_places.begin(), m_places.end(), [](const Place &p) { return p.unseen > .3; }), m_places.end());
+  for (auto &m : m_muzzles)
+    m.since += seconds;
+  m_muzzles.erase(std::remove_if(m_muzzles.begin(), m_muzzles.end(), [](const Place &m) { return m.since > .15; }),
+                  m_muzzles.end());
+  return shots;
+}
+
+std::vector<SteamSource> SteamTracker::update(double seconds, const Camera &camera) {
+  std::lock_guard<std::mutex> lock(m_mutex);
+  seconds = std::max(seconds, 0.0);
+  const auto &s = m_settings;
+  // The sprites to their clouds: a known one's within reach, else a new one's.
+  std::vector<std::vector<SpriteSource>> of(m_clouds.size());
+  const size_t known = m_clouds.size();
+  std::vector<Cloud> grown = m_clouds;
+  for (const auto &p : m_sprites) {
+    size_t best = grown.size();
+    float nearest = s.reach;
+    for (size_t i = 0; i < grown.size(); ++i) {
+      const float d = beside(grown[i], p.position);
+      if (d < nearest)
+        nearest = d, best = i;
+    }
+    if (best == grown.size()) {
+      if (grown.size() >= 48)
+        continue;
+      Cloud c;
+      c.group = m_nextGroup++;
+      std::copy(p.position, p.position + 3, c.low);
+      std::copy(p.position, p.position + 3, c.high);
+      grown.push_back(c);
+      of.emplace_back();
+    }
+    of[best].push_back(p);
+    if (best >= known)
+      for (int a = 0; a < 3; ++a) {
+        grown[best].low[a] = std::min(grown[best].low[a], p.position[a]);
+        grown[best].high[a] = std::max(grown[best].high[a], p.position[a]);
+      }
+  }
+  m_sprites.clear();
+  m_clouds.swap(grown);
+  for (size_t i = 0; i < m_clouds.size(); ++i) {
+    auto &c = m_clouds[i];
+    c.age += i < known ? seconds : 0;
+    c.held = false;
+    c.sprites = uint32_t(of[i].size());
+    if (of[i].empty()) {
+      c.unseen += seconds;
+      continue;
+    }
+    c.unseen = 0;
+    double weight = 0, shade = 0;
+    c.largest = 0;
+    for (int a = 0; a < 3; ++a)
+      c.low[a] = c.high[a] = of[i][0].position[a];
+    for (const auto &p : of[i]) {
+      for (int a = 0; a < 3; ++a) {
+        c.low[a] = std::min(c.low[a], p.position[a]);
+        c.high[a] = std::max(c.high[a], p.position[a]);
+      }
+      c.largest = std::max(c.largest, p.radius);
+      weight += p.density, shade += p.density * p.shade;
+    }
+    c.shade = weight > 0 ? float(shade / weight) : c.shade;
+    // Its sources: the sprites, merged on a grid that coarsens until they fit.
+    c.sources.clear();
+    for (float cell = 4; cell < 4096 && c.sources.empty() && c.largest >= s.smallest; cell *= 1.5f) {
+      struct Sum {
+        int32_t at[3];
+        double weight = 0, position[3] = {}, radius = 0, shade = 0, clear = 1;
+      };
+      std::vector<Sum> sums;
+      bool fits = true;
+      for (const auto &p : of[i]) {
+        int32_t at[3];
+        for (int a = 0; a < 3; ++a)
+          at[a] = int32_t(std::floor(p.position[a] / cell));
+        auto it = std::find_if(sums.begin(), sums.end(), [&](const Sum &sum) { return std::equal(at, at + 3, sum.at); });
+        if (it == sums.end()) {
+          if (sums.size() >= s.maxSources) {
+            fits = false;
+            break;
+          }
+          sums.push_back({{at[0], at[1], at[2]}});
+          it = sums.end() - 1;
+        }
+        const double w = std::max(p.density, 1e-3f);
+        it->weight += w;
+        for (int a = 0; a < 3; ++a)
+          it->position[a] += w * p.position[a];
+        it->radius += w * p.radius;
+        it->shade += w * p.shade;
+        it->clear *= 1 - std::min(p.density, .95f);
+      }
+      if (!fits)
+        continue;
+      for (const auto &sum : sums) {
+        SteamSource out;
+        for (int a = 0; a < 3; ++a)
+          out.position[a] = float(sum.position[a] / sum.weight);
+        out.radius = float(sum.radius / sum.weight);
+        out.density = float(1 - sum.clear);
+        out.shade = float(sum.shade / sum.weight);
+        c.sources.push_back(out);
+      }
+    }
+  }
+  // One not drawn: gone, or only out of view (its sources go on).
+  m_clouds.erase(std::remove_if(m_clouds.begin(), m_clouds.end(), [&](Cloud &c) {
+    if (c.unseen <= 0)
+      return false;
+    float length = 0, along = 0;
+    for (int a = 0; a < 3; ++a) {
+      const float to = (c.low[a] + c.high[a]) * .5f - camera.eye[a];
+      length += to * to, along += to * camera.forward[a];
+    }
+    c.held = c.age > 2 && along < std::sqrt(length) * camera.cosHalfAngle;
+    return c.unseen > (c.held ? s.holdSeconds : s.graceSeconds);
+  }), m_clouds.end());
+  // Which the runtime has: those it has while they are near, then the nearest.
+  const auto distance = [&](const Cloud &c) { return beside(c, camera.eye); };
+  uint32_t taken = 0;
+  for (auto &c : m_clouds) {
+    if (c.taken && distance(c) > s.farthest * 1.25f)
+      c.taken = c.shown = false, c.fed = 0;
+    taken += c.taken;
+  }
+  while (taken < s.maxClouds) {
+    Cloud *next = nullptr;
+    for (auto &c : m_clouds)
+      if (!c.taken && !c.sources.empty() && c.unseen <= 0 && distance(c) < (next ? distance(*next) : s.farthest))
+        next = &c;
+    if (!next)
+      break;
+    next->taken = true;
+    ++taken;
+  }
+  std::vector<SteamSource> out;
+  for (auto &c : m_clouds) {
+    if (!c.taken || (c.unseen > 0 && !c.held))
+      continue;
+    c.fed += seconds;
+    c.shown = c.shown || c.fed >= s.warmupSeconds;
+    for (auto source : c.sources) {
+      source.group = c.age >= s.settledSeconds ? c.group : 0;
+      out.push_back(source);
+    }
+  }
+  return out;
+}
+
+std::vector<SteamTracker::Status> SteamTracker::status() const {
+  std::lock_guard<std::mutex> lock(m_mutex);
+  std::vector<Status> out;
+  for (const auto &c : m_clouds) {
+    Status status;
+    for (int a = 0; a < 3; ++a)
+      status.position[a] = (c.low[a] + c.high[a]) * .5f;
+    status.largest = c.largest, status.shade = c.shade;
+    status.sprites = c.sprites, status.sources = uint32_t(c.sources.size());
+    status.taken = c.taken, status.shown = c.shown, status.held = c.held;
+    out.push_back(status);
+  }
+  return out;
+}
+
+void SteamTracker::clear() {
+  std::lock_guard<std::mutex> lock(m_mutex);
+  m_sprites.clear();
+  m_clouds.clear();
 }
 
 } // namespace proxy::physics_effects

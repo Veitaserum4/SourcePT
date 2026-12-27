@@ -63,6 +63,7 @@ struct SpriteSource {
   float radius = 0;
   float density = 0;
   bool body = false; // a flame held to a burning model's surface (bodyFlameMaterial)
+  float shade = 1;   // its colour's brightness, whatever its opacity
 };
 // A particle draw's expanded vertices as sprites: four vertices a sprite
 // when the draw is made of whole quads, else the draw as one. toWorld: the
@@ -412,6 +413,90 @@ private:
   mutable std::mutex m_mutex;
   std::vector<SpriteSource> m_sprites; // this frame's
   std::vector<Fire> m_fires;
+  uint64_t m_nextGroup = 1;
+};
+
+// The game's other smoke and steam (env_steam, env_smokestack, a pipe's leak,
+// the dust of a bullet): sprites that hang about in one place become the
+// runtime's (VAPOUR), white steam or smoke by their own shade. Each sprite
+// is a source while the engine draws it, so the volume has its shape, its
+// strength and its timing. The sprites go on being drawn until it had
+// warmupSeconds to show.
+//
+// particle/particle_smokegrenade*, particle/smokestack*, particle/smokesprites*,
+// particle/particle_noisesphere*, particles/smokey*, sprites/steam* (or
+// OPENREMIX_PROXY_FLOW_STEAM_MATERIALS's prefixes).
+bool steamMaterial(const char *name);
+// effects/muzzleflash*, effects/combinemuzzle*, sprites/muzzleflash*: where a shot began.
+bool muzzleMaterial(const char *name);
+struct SteamSettings {
+  float reach = 40;        // units: sprites within this of a cloud's bounds are its own
+  float smallest = 8;      // units: a cloud with no larger sprite stays sprites (the cells are coarser)
+  float farthest = 1500;   // units from the camera; one taken over stays to 1.25 times this
+  uint32_t maxClouds = 6, maxSources = 40; // at once, and of each
+  double warmupSeconds = .25, graceSeconds = .4, holdSeconds = 20;
+  double settledSeconds = .8; // from when it has a group (the runtime then looks up the scene around it)
+};
+struct SteamSource {
+  float position[3] = {};
+  float radius = 0, density = 0;
+  float shade = 1;
+  uint64_t group = 0; // 0: not yet
+};
+// A bullet's way, from who fired it to what it struck.
+struct Shot {
+  float from[3] = {}, to[3] = {};
+};
+// The shots that struck something: new tiny puffs of dust, wherever they are
+// drawn (steamMaterial), from the muzzle seen a moment ago, or from the eye
+// where it looks at them.
+class ShotTracker {
+public:
+  void noteDust(const std::vector<SpriteSource> &sprites);
+  void noteMuzzle(const std::vector<SpriteSource> &sprites);
+  // Each Present, after the frame's draws.
+  std::vector<Shot> update(double seconds, const Camera &camera);
+  static constexpr float kYoung = 5, kReach = 20; // units: a puff just born; puffs this near each other are one hit's
+
+private:
+  struct Place {
+    float position[3] = {};
+    uint32_t young = 0, before = 0;
+    double since = 1, unseen = 0;
+  };
+  std::mutex m_mutex;
+  std::vector<SpriteSource> m_dust;
+  std::vector<Place> m_places, m_muzzles; // (a muzzle's `since`: its age)
+};
+class SteamTracker {
+public:
+  explicit SteamTracker(const SteamSettings &settings = {}) : m_settings(settings) {}
+  // A draw's sprites (world). True: the runtime shows this cloud, the draw is not needed.
+  bool note(const std::vector<SpriteSource> &sprites);
+  // Each Present, after the frame's draws: this frame's sources.
+  std::vector<SteamSource> update(double seconds, const Camera &camera);
+  struct Status {
+    float position[3] = {}, largest = 0, shade = 0;
+    uint32_t sprites = 0, sources = 0;
+    bool taken = false, shown = false, held = false;
+  };
+  std::vector<Status> status() const;
+  void clear();
+
+private:
+  struct Cloud {
+    uint64_t group = 0;
+    float low[3] = {}, high[3] = {}, largest = 0, shade = 1;
+    std::vector<SteamSource> sources;
+    uint32_t sprites = 0;
+    double unseen = 0, age = 0, fed = 0;
+    bool taken = false, shown = false, held = false;
+  };
+  float beside(const Cloud &cloud, const float position[3]) const;
+  SteamSettings m_settings;
+  mutable std::mutex m_mutex;
+  std::vector<SpriteSource> m_sprites;
+  std::vector<Cloud> m_clouds;
   uint64_t m_nextGroup = 1;
 };
 

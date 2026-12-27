@@ -6289,12 +6289,46 @@ const std::vector<physics_effects::BloodPicture> &bloodPictures(const std::strin
 }
 std::atomic<bool> g_flowFires{false};
 bool flowFires() { return g_flowFires.load(std::memory_order_relaxed); }
+// The game's other smoke and steam likewise (VAPOUR_SOURCES), and shots that
+// cut through it (PUSH_SOURCES); OPENREMIX_PROXY_FLOW_STEAM=0: the engine's sprites.
+physics_effects::SteamTracker g_steam;
+physics_effects::ShotTracker g_shots;
+std::atomic<bool> g_flowSteam{false};
+bool flowSteam() { return g_flowSteam.load(std::memory_order_relaxed); }
+uint64_t g_shotsSent = 0; // Present's thread
+#ifndef REMIXAPI_PHYSICS_VAPOUR_SOURCES_EXT // an older runtime's headers
+#define REMIXAPI_PHYSICS_VAPOUR_SOURCES_EXT 0x40u
+#define REMIXAPI_PHYSICS_PUSH_SOURCES_EXT 0x80u
+#define REMIXAPI_VOLUME_SOURCE_VAPOUR_EXT 0x10u
+#define REMIXAPI_VOLUME_SOURCE_PUSH_EXT 0x20u
+#define REMIXAPI_VOLUME_SOURCE_SHOT_EXT 0x40u
+#define REMIXAPI_STRUCT_TYPE_VOLUME_SOURCE_SHADE_EXT ((remixapi_StructType)0x7fff1055)
+struct remixapi_VolumeSourceShadeEXT {
+  remixapi_StructType sType;
+  const void *pNext;
+  float shade;
+};
+#endif
 // This frame's replaced sprites as volume sources, sent at Present.
 std::mutex g_volumeSourceLock;
 // Blended materials drawn while an explosion is live, and what became of
 // them (the physics request dump): which of an effect's sprites stay.
 std::map<std::string, std::array<uint32_t, 3>> g_explosionMaterials; // replaced, dropped, drawn
 std::vector<remixapi_VolumeSourceEXT> g_volumeSources;
+struct SpriteStats {
+  uint64_t draws = 0, sprites = 0;
+  float low = 1e30f, high = 0, at[3] = {};
+  double density = 0, shade = 0;
+  bool additive = false;
+};
+std::map<std::string, SpriteStats> g_spriteStats;
+bool spriteStats() {
+  static const bool on = [] {
+    char v[8] = {};
+    return GetEnvironmentVariableA("OPENREMIX_PROXY_SPRITE_STATS", v, sizeof(v)) && v[0] == '1';
+  }();
+  return on;
+}
 void noteExplosionMaterial(int what) {
   if (!g_explosions.active())
     return;
@@ -6805,6 +6839,28 @@ bool submitParticles(const Draw &d, ParticleKind kind, uint64_t viewKey, const f
       spriteFlags &= ~(REMIXAPI_SPRITE_SEQUENCE_OVER_EXT | REMIXAPI_SPRITE_SEQUENCE_MAX_LUMINANCE_EXT);
     const bool spriteVertices = (spriteFlags & kSpriteVertexFlags) != 0;
 
+    // OPENREMIX_PROXY_SPRITE_STATS=1: what each material's sprites are like, for
+    // the physics request dump.
+    if (spriteStats()) {
+      const auto sprites = physics_effects::spriteSources(expanded.data(), count, cameraToWorld, float(result.gain), additive, true);
+      std::lock_guard<std::mutex> lock(g_volumeSourceLock);
+      auto &s = g_spriteStats[engine_materials::currentName()];
+      ++s.draws, s.additive = additive;
+      for (const auto &p : sprites) {
+        ++s.sprites;
+        s.low = std::min(s.low, p.radius), s.high = std::max(s.high, p.radius);
+        s.density += p.density, s.shade += p.shade;
+        std::copy(p.position, p.position + 3, s.at);
+      }
+    }
+    // Where shots begin and strike, for the runtime's smoke (ShotTracker).
+    if (flowSteam()) {
+      const char *name = engine_materials::currentName();
+      if (physics_effects::muzzleMaterial(name))
+        g_shots.noteMuzzle(physics_effects::spriteSources(expanded.data(), count, cameraToWorld, float(result.gain), true, false));
+      else if (physics_effects::steamMaterial(name))
+        g_shots.noteDust(physics_effects::spriteSources(expanded.data(), count, cameraToWorld, float(result.gain), false, true));
+    }
     // An explosion's fireball (and its smoke): the runtime's fire instead;
     // where it was drawn tells the tracker where the explosion is, and its
     // sprites, one by one, are the runtime's sources of fire and smoke.
@@ -6876,6 +6932,17 @@ bool submitParticles(const Draw &d, ParticleKind kind, uint64_t viewKey, const f
           outcome = kParticleReplaced;
           break;
         }
+      }
+    }
+    // Its other smoke and steam (SteamTracker): not an explosion's or a fire's,
+    // which were taken above.
+    if (flowSteam()) {
+      const char *name = engine_materials::currentName();
+      if (physics_effects::steamMaterial(name) &&
+               g_steam.note(physics_effects::spriteSources(expanded.data(), count, cameraToWorld, float(result.gain),
+                                                           additive, true))) {
+        outcome = kParticleReplaced;
+        break;
       }
     }
     // What the blend state makes of a black or transparent draw: Source
@@ -11423,10 +11490,18 @@ void servicePhysicsEffects(const engine_lights::Snapshot *lights, const float *v
   if (!fires && flowFires())
     g_fires.clear();
   g_flowFires.store(fires, std::memory_order_relaxed);
-  if (fires && view && projection) {
+  static const bool steamAllowed = [] {
+    char v[8] = {};
+    return !GetEnvironmentVariableA("OPENREMIX_PROXY_FLOW_STEAM", v, sizeof(v)) || v[0] != '0';
+  }();
+  const bool steam = active && steamAllowed && physics.emit && (caps.flags & REMIXAPI_PHYSICS_VAPOUR_SOURCES_EXT);
+  if (!steam && flowSteam())
+    g_steam.clear();
+  g_flowSteam.store(steam, std::memory_order_relaxed);
+  physics_effects::Camera camera;
+  if ((fires || steam) && view && projection) {
     // The view's third column is its forward axis (depth grows along it, or
     // against it in a right-handed view); the cone reaches its corners.
-    physics_effects::Camera camera;
     const float side = projection[11] < 0 ? -1.f : 1.f;
     for (int i = 0; i < 3; ++i) {
       camera.eye[i] = -(view[12] * view[i * 4] + view[13] * view[i * 4 + 1] + view[14] * view[i * 4 + 2]);
@@ -11434,6 +11509,41 @@ void servicePhysicsEffects(const engine_lights::Snapshot *lights, const float *v
     }
     const float x = projection[0] != 0 ? 1 / projection[0] : 1, y = projection[5] != 0 ? 1 / projection[5] : 1;
     camera.cosHalfAngle = 1 / std::sqrt(1 + x * x + y * y);
+  }
+  if (steam && view && projection) {
+    std::vector<remixapi_VolumeSourceEXT> sources;
+    std::vector<remixapi_VolumeSourceShadeEXT> shades;
+    for (const auto &c : g_steam.update(g_frameIntervalMs / 1000, camera)) {
+      remixapi_VolumeSourceEXT v = {};
+      v.sType = REMIXAPI_STRUCT_TYPE_VOLUME_SOURCE_EXT;
+      v.flags = REMIXAPI_VOLUME_SOURCE_VAPOUR_EXT;
+      v.position = {c.position[0], c.position[1], c.position[2]};
+      v.radius = c.radius;
+      v.density = c.density;
+      v.group = c.group ? c.group | 1ull << 60 : 0; // (apart from the explosions' groups)
+      sources.push_back(v);
+      // (The sprites' colours are what is seen, lit: smoke is not black.)
+      shades.push_back({REMIXAPI_STRUCT_TYPE_VOLUME_SOURCE_SHADE_EXT, nullptr, std::clamp(c.shade * 1.2f, 0.f, 1.f)});
+    }
+    for (size_t i = 0; i < shades.size(); ++i)
+      sources[i].pNext = &shades[i];
+    const auto shots = g_shots.update(g_frameIntervalMs / 1000, camera);
+    if (caps.flags & REMIXAPI_PHYSICS_PUSH_SOURCES_EXT)
+      for (const auto &shot : shots) {
+        remixapi_VolumeSourceEXT v = {};
+        v.sType = REMIXAPI_STRUCT_TYPE_VOLUME_SOURCE_EXT;
+        v.flags = REMIXAPI_VOLUME_SOURCE_SHOT_EXT;
+        v.position = {shot.from[0], shot.from[1], shot.from[2]};
+        v.velocity = {shot.to[0] - shot.from[0], shot.to[1] - shot.from[1], shot.to[2] - shot.from[2]};
+        v.radius = 5; // (its wake's: a hand's width either side)
+        v.density = 1;
+        sources.push_back(v);
+        ++g_shotsSent;
+      }
+    if (!sources.empty())
+      physics.emit(sources.data(), uint32_t(sources.size()));
+  }
+  if (fires && view && projection) {
     const auto flames = g_fires.update(g_frameIntervalMs / 1000, camera);
     std::vector<remixapi_VolumeSourceEXT> sources;
     for (const auto &f : flames) {
@@ -11514,10 +11624,22 @@ void servicePhysicsEffects(const engine_lights::Snapshot *lights, const float *v
     for (const auto &f : g_fires.status())
       fprintf(out, "  fire at (%.0f %.0f %.0f): %u sprites, %u flames%s%s%s\n", f.position[0], f.position[1], f.position[2],
               f.sprites, f.flames, f.taken ? ", simulated" : "", f.shown ? ", replacing its sprites" : "", f.held ? ", out of view" : "");
+    fprintf(out, "steam and smoke: %s, %llu shots sent\n", steam ? "the runtime's" : "the engine's sprites",
+            static_cast<unsigned long long>(g_shotsSent));
+    for (const auto &c : g_steam.status())
+      fprintf(out, "  cloud at (%.0f %.0f %.0f): %u sprites to %.0f units, shade %.2f, %u sources%s%s%s\n", c.position[0], c.position[1],
+              c.position[2], c.sprites, c.largest, c.shade, c.sources, c.taken ? ", simulated" : "",
+              c.shown ? ", replacing its sprites" : "", c.held ? ", out of view" : "");
     for (const auto &decision : g_explosions.decisions())
       fprintf(out, "frame %llu: %s\n", static_cast<unsigned long long>(decision.frame), decision.what.c_str());
     {
       std::lock_guard<std::mutex> lock(g_volumeSourceLock);
+      for (const auto &[name, s] : g_spriteStats)
+        fprintf(out, "sprites of %s: %llu draws, %llu sprites, radius %.1f to %.1f, density %.2f, shade %.2f%s, last at %.0f %.0f %.0f\n",
+                name.c_str(), static_cast<unsigned long long>(s.draws), static_cast<unsigned long long>(s.sprites), s.low, s.high,
+                s.density / double(std::max<uint64_t>(s.sprites, 1)), s.shade / double(std::max<uint64_t>(s.sprites, 1)),
+                s.additive ? ", additive" : "", s.at[0], s.at[1], s.at[2]);
+      g_spriteStats.clear();
       fprintf(out, "blended materials drawn while an explosion was live (replaced as sources / dropped / drawn):\n");
       for (const auto &[name, counts] : g_explosionMaterials)
         fprintf(out, "  %s: %u / %u / %u\n", name.c_str(), counts[0], counts[1], counts[2]);
