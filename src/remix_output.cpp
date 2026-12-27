@@ -1117,6 +1117,11 @@ std::unordered_map<const void *, ScreenView> g_screenViews; // render thread
 // "gmod fix" scales its brush coordinates by 2 about the centre). The mesh's
 // coordinates are made those (buildMesh), so they name the camera's image.
 const float *g_screenUv = nullptr;
+// Blood's covers (drawCovers): the draw's own texture coordinates, for each
+// vertex index from g_canvasLow on, and what they are named by.
+const std::vector<float> *g_canvasUv = nullptr;
+uint32_t g_canvasLow = 0;
+uint64_t g_canvasKey = 0;
 // Screen-view instances left out (onPresent), by reason: raster only, blended
 // in world space, stencil, placed already; with a texture of each.
 uint64_t g_screenSkipped[4] = {};
@@ -4117,6 +4122,11 @@ remixapi_MeshHandle buildMesh(const Draw &d, uint64_t hash, uint32_t bonesPerVer
         }
       }
     }
+    if (g_canvasUv) {
+      const size_t at = size_t(v + low + d.minIndex - g_canvasLow) * 2;
+      if (at + 1 < g_canvasUv->size())
+        std::copy_n(g_canvasUv->data() + at, 2, out.texcoord);
+    }
     if (nrm && nrm->Type == D3DDECLTYPE_UBYTE4) {
       if (const uint8_t *n = fetch(nrm, v, 4))
         unpackNormalUByte4(n, out.normal);
@@ -6060,6 +6070,10 @@ struct PhysicsExports {
   PFN_remixapi_CreateSplatterEXT splatter = nullptr;
   PFN_remixapi_GetSplatterStateEXT splatterState = nullptr;
   PFN_remixapi_ClearSplattersEXT clearSplatters = nullptr;
+  PFN_remixapi_GetSplatterMaterialEXT splatterMaterial = nullptr;
+  PFN_remixapi_SplashSplatterEXT splashSplatter = nullptr;
+  PFN_remixapi_TurnSplatterEXT turnSplatter = nullptr;
+  PFN_remixapi_DestroySplatterEXT destroySplatter = nullptr;
 };
 const PhysicsExports &physicsExports() {
   static const PhysicsExports exports = [] {
@@ -6087,6 +6101,14 @@ const PhysicsExports &physicsExports() {
           reinterpret_cast<void *>(GetProcAddress(runtime, "remixapi_GetSplatterStateEXT")));
       e.clearSplatters = reinterpret_cast<PFN_remixapi_ClearSplattersEXT>(
           reinterpret_cast<void *>(GetProcAddress(runtime, "remixapi_ClearSplattersEXT")));
+      e.splatterMaterial = reinterpret_cast<PFN_remixapi_GetSplatterMaterialEXT>(
+          reinterpret_cast<void *>(GetProcAddress(runtime, "remixapi_GetSplatterMaterialEXT")));
+      e.splashSplatter = reinterpret_cast<PFN_remixapi_SplashSplatterEXT>(
+          reinterpret_cast<void *>(GetProcAddress(runtime, "remixapi_SplashSplatterEXT")));
+      e.turnSplatter = reinterpret_cast<PFN_remixapi_TurnSplatterEXT>(
+          reinterpret_cast<void *>(GetProcAddress(runtime, "remixapi_TurnSplatterEXT")));
+      e.destroySplatter = reinterpret_cast<PFN_remixapi_DestroySplatterEXT>(
+          reinterpret_cast<void *>(GetProcAddress(runtime, "remixapi_DestroySplatterEXT")));
     }
     if (!e.capabilities || !e.create)
       e = {};
@@ -6112,6 +6134,49 @@ std::atomic<bool> g_waterSplashes{false}; // the runtime takes them (WATER_SPLAS
 // dry (SPLATTERS); OPENREMIX_PROXY_BLOOD=0: the engine's own.
 physics_effects::BloodTracker g_blood;
 std::atomic<bool> g_bloodReplaced{false};
+// Blood on characters and props likewise, on canvases (SPLATTER_CANVASES);
+// OPENREMIX_PROXY_BODY_BLOOD=0: the engine's own.
+physics_effects::BodyBlood g_bodyBlood;
+std::atomic<bool> g_bodyBloodReplaced{false};
+bool g_bodyBloodDrawn = false;                      // render thread: this draw is of drawBodyBlood
+remixapi_MaterialHandle g_canvasMaterial = nullptr; // render thread: the draw's, on a canvas
+uint64_t g_canvases = 0, g_canvasesRefused = 0, g_canvasesSkinned = 0;
+float g_canvasLast[7] = {}; // the last one's radius, span and down (the request dump)
+// Covers: canvases on a model's own mesh (BodyCover), drawn with each part of
+// it that they lie on. OPENREMIX_PROXY_BODY_BLOOD=1: the engine's small stains
+// alone become canvases. All of the render thread's, under g_bodyBlood.mutex.
+struct CoverPart {
+  physics_effects::BodyPatch patch;
+  uint32_t nearest = 0;     // the part's vertex nearest the cover's anchor, and how far it is
+  float distance = 1e30f;
+  uint64_t anchorStain = 0; // which anchor that is
+};
+struct Cover : physics_effects::BodyCover {
+  std::unordered_map<uint64_t, CoverPart> parts;
+};
+std::vector<std::unique_ptr<Cover>> g_covers;
+uint64_t g_nextCover = 1, g_coversMade = 0, g_coverSplashes = 0, g_coverDraws = 0;
+// Stains that wait for one: where they are, and the nearest place on a model
+// drawn since.
+struct CoverWanted {
+  uint64_t stain = 0, frame = 0;
+  float at[3] = {};
+  float distance = 1e30f, bind[3] = {}, normal[3] = {}, rotation[9] = {}; // rotation: bind to world, rows
+};
+std::vector<CoverWanted> g_coversWanted;
+void dropCovers(const PhysicsExports &physics, bool all) {
+  for (auto it = g_covers.begin(); it != g_covers.end();) {
+    if (!all && (*it)->unseen <= physics_effects::BodyBlood::kKeep) {
+      ++it;
+      continue;
+    }
+    if (physics.destroySplatter)
+      physics.destroySplatter((*it)->handle);
+    it = g_covers.erase(it);
+  }
+  if (all)
+    g_coversWanted.clear();
+}
 std::map<uint64_t, remixapi_SplatterHandleEXT> g_bloodPending; // Present's thread: by the tracker's key
 uint64_t g_bloodHits = 0, g_bloodRefused = 0;
 std::atomic<size_t> g_bloodPagePictures{0};
@@ -7082,6 +7147,7 @@ const void *shardTexture(const std::string &mask, const std::string &glass, cons
 // (shardTexture). False when the draw is not quads of the two coordinate sets.
 void onDraw(const Draw &d);
 
+void drawCovers(const Draw &d);
 // The triangles of a world decal draw that are not blood the runtime shows.
 // False: it has none of that.
 bool withoutBlood(const Draw &d, std::vector<uint32_t> &rest) {
@@ -7134,6 +7200,504 @@ bool withoutBlood(const Draw &d, std::vector<uint32_t> &rest) {
       rest.insert(rest.end(), index, index + 3);
   }
   return any;
+}
+// The colours of the engine's own blood (decals/blood*, decals/yblood*), linear.
+void bloodColours(remixapi_SplatterInfoEXT &s, bool yellow) {
+  s.thinColor = yellow ? remixapi_Float3D{.8f, .62f, .1f} : remixapi_Float3D{.25f, .003f, .0028f};
+  s.deepColor = yellow ? remixapi_Float3D{.55f, .38f, .03f} : remixapi_Float3D{.042f, .0004f, .0004f};
+}
+// A model's vertices as the shader reads them: the bind pose, and the bones'
+// matrix of each (rows of 3 x 4, to the world). False: not known here.
+struct ModelPart {
+  const Draw &d;
+  const D3DVERTEXELEMENT9 *position = nullptr, *weights = nullptr, *indices = nullptr;
+  uint32_t bones = 0;
+  explicit ModelPart(const Draw &draw) : d(draw) {}
+  bool open() {
+    position = findElement(d.elements, D3DDECLUSAGE_POSITION, 0);
+    weights = findElement(d.elements, D3DDECLUSAGE_BLENDWEIGHT, 0);
+    indices = findElement(d.elements, D3DDECLUSAGE_BLENDINDICES, 0);
+    if (g_ffDraw || !position || position->Type != D3DDECLTYPE_FLOAT3 || !indices || !d.indices.data ||
+        (d.type != D3DPT_TRIANGLELIST && d.type != D3DPT_TRIANGLESTRIP) || !d.streams[position->Stream].data)
+      return false;
+    bones = uint32_t(std::clamp(currentNumBones(), 0, 3));
+    // (Skinned on the CPU: its vertices are the frame's, in no bind pose.)
+    return bones || !d.streams[position->Stream].dynamic;
+  }
+  const uint8_t *fetch(const D3DVERTEXELEMENT9 *e, uint32_t index, uint32_t bytes) const {
+    const auto &s = d.streams[e->Stream];
+    const int64_t vertex = int64_t(d.baseVertex) + index;
+    const uint64_t at = uint64_t(s.offset) + uint64_t(vertex) * s.stride + e->Offset;
+    return s.data && vertex >= 0 && at + bytes <= s.size ? s.data + at : nullptr;
+  }
+  bool bind(uint32_t index, float out[3]) const {
+    const uint8_t *p = fetch(position, index, 12);
+    if (p)
+      std::memcpy(out, p, 12);
+    return p && std::isfinite(out[0]) && std::isfinite(out[1]) && std::isfinite(out[2]);
+  }
+  bool matrix(uint32_t index, float (&out)[12]) const {
+    if (!bones) {
+      std::memcpy(out, d.vsConstants + kRegModel * 4, sizeof(out));
+      return true;
+    }
+    float w[3] = {1, 0, 0}, stored[2] = {1, 0};
+    if (weights && weights->Type == D3DDECLTYPE_FLOAT2) {
+      if (const uint8_t *p = fetch(weights, index, 8))
+        std::memcpy(stored, p, 8);
+    } else if (weights && weights->Type == D3DDECLTYPE_SHORT2) {
+      if (const uint8_t *p = fetch(weights, index, 4)) {
+        int16_t packed[2];
+        std::memcpy(packed, p, 4);
+        stored[0] = packed[0] / 32767.f, stored[1] = packed[1] / 32767.f;
+      }
+    }
+    if (bones == 2)
+      w[0] = stored[0], w[1] = 1 - stored[0];
+    else if (bones == 3)
+      w[0] = stored[0], w[1] = stored[1], w[2] = 1 - stored[0] - stored[1];
+    const uint8_t *bi = fetch(indices, index, 4);
+    if (!bi)
+      return false;
+    uint8_t slots[4];
+    std::memcpy(slots, bi, 4);
+    std::fill_n(out, 12, 0.f);
+    const float *rows = boneRows(d);
+    for (uint32_t k = 0; k < bones; ++k) {
+#ifdef PROXY_GAME_GMOD
+      const uint32_t bone = g_modelBonesActive ? g_paletteBone[std::min<uint32_t>(slots[k], kMaxBones - 1)] : paletteBone(slots[k]);
+#else
+      const uint32_t bone = paletteBone(slots[k]);
+#endif
+      if (bone >= boneLimit())
+        return false;
+      for (int i = 0; i < 12; ++i)
+        out[i] += w[k] * rows[size_t(bone) * 12 + i];
+    }
+    return true;
+  }
+  static void move(const float (&m)[12], const float p[3], float out[3]) {
+    for (int r = 0; r < 3; ++r)
+      out[r] = m[r * 4] * p[0] + m[r * 4 + 1] * p[1] + m[r * 4 + 2] * p[2] + m[r * 4 + 3];
+  }
+  // Its triangles, as a list of the draw's indices.
+  std::vector<uint32_t> triangles() const {
+    std::vector<uint32_t> out;
+    const size_t wide = d.indices.is32 ? 4 : 2;
+    const auto index = [&](uint32_t i, uint32_t &value) {
+      const size_t at = (size_t(d.startIndex) + i) * wide;
+      value = 0;
+      if (at + wide > d.indices.size)
+        return false;
+      std::memcpy(&value, d.indices.data + at, wide);
+      return value >= d.minIndex && value - d.minIndex < d.numVertices;
+    };
+    out.reserve(size_t(d.primCount) * 3);
+    const bool strip = d.type == D3DPT_TRIANGLESTRIP;
+    for (uint32_t t = 0; t < d.primCount; ++t) {
+      uint32_t v[3];
+      const uint32_t first = strip ? t : t * 3;
+      if (!index(first, v[0]) || !index(first + 1, v[1]) || !index(first + 2, v[2]))
+        return {};
+      if (strip && (t & 1))
+        std::swap(v[1], v[2]);
+      if (v[0] != v[1] && v[1] != v[2] && v[0] != v[2])
+        out.insert(out.end(), v, v + 3);
+    }
+    return out;
+  }
+  std::vector<float> positions() const {
+    std::vector<float> out(size_t(d.numVertices) * 3, 1e20f);
+    for (uint32_t v = 0; v < d.numVertices; ++v)
+      if (float p[3]; bind(d.minIndex + v, p))
+        std::copy_n(p, 3, &out[size_t(v) * 3]);
+    return out;
+  }
+};
+float squared(const float a[3], const float b[3]) {
+  return (a[0] - b[0]) * (a[0] - b[0]) + (a[1] - b[1]) * (a[1] - b[1]) + (a[2] - b[2]) * (a[2] - b[2]);
+}
+// A part of a model is drawn: the covers on it are drawn with it, and stains
+// that want one learn where on the model they are.
+void drawCovers(const Draw &d) {
+  struct Shown {
+    Cover *cover;
+    CoverPart *part;
+    uint64_t key;
+  };
+  std::vector<Shown> shown;
+  std::unique_lock<std::mutex> lock(g_bodyBlood.mutex);
+  if (g_covers.empty() && g_coversWanted.empty())
+    return;
+  ModelPart part(d);
+  if (d.numVertices > 65536 || nameStarts(engine_materials::bound().shader, "eye") || !part.open())
+    return;
+  const float winding = faceNormalSign(d.cullMode);
+  const struct {
+    const void *vertices, *indices;
+    uint32_t offset, startIndex, primCount, minIndex;
+    int baseVertex;
+    uint32_t type;
+  } name = {d.streams[part.position->Stream].buffer, d.indices.buffer, d.streams[part.position->Stream].offset,
+            d.startIndex, d.primCount, d.minIndex, d.baseVertex, uint32_t(d.type)};
+  const uint64_t key = fnv(&name, sizeof(name));
+  std::vector<uint32_t> triangles; // read when wanted
+  std::vector<float> positions;
+  const auto read = [&] {
+    if (triangles.empty())
+      triangles = part.triangles(), positions = part.positions();
+  };
+  for (auto &owned : g_covers) {
+    Cover &c = *owned;
+    if (c.seen + 2 < g_frame)
+      continue; // its body is not drawn (or lost its stains)
+    if (c.parts.size() > 256)
+      c.parts.clear();
+    const auto [found, fresh] = c.parts.try_emplace(key);
+    CoverPart &on = found->second;
+    if (fresh) {
+      read();
+      on.patch = physics_effects::patchFor(c, positions, triangles, d.minIndex, winding);
+    }
+    if (on.patch.indices.empty())
+      continue;
+    if (on.anchorStain != c.anchorStain) {
+      read();
+      on.anchorStain = c.anchorStain;
+      on.distance = 1e30f;
+      for (uint32_t v = 0; v < d.numVertices; ++v)
+        if (const float far2 = squared(&positions[size_t(v) * 3], c.anchor); far2 < on.distance)
+          on.distance = far2, on.nearest = d.minIndex + v;
+      on.distance = std::sqrt(on.distance);
+    }
+    // This body, or another of the same model: by where the anchor's place is.
+    float m[12], bind[3], world[3];
+    if (!part.bind(on.nearest, bind) || !part.matrix(on.nearest, m))
+      continue;
+    ModelPart::move(m, bind, world);
+    const float away = std::sqrt(squared(world, c.at));
+    if (std::fabs(away - on.distance) > 14 + on.distance * .35f)
+      continue;
+    if (on.distance < c.half * .5f) {
+      // Which way is down on it: the world's (0, 0, -1) along its axes.
+      const float down[2] = {-(m[8] * c.across[0] + m[9] * c.across[1] + m[10] * c.across[2]),
+                             -(m[8] * c.along[0] + m[9] * c.along[1] + m[10] * c.along[2])};
+      if (std::fabs(down[0] - c.told[0]) + std::fabs(down[1] - c.told[1]) > .03f &&
+          physicsExports().turnSplatter(c.handle, down[0], down[1]) == REMIXAPI_ERROR_CODE_SUCCESS)
+        std::copy_n(down, 2, c.told);
+    }
+    shown.push_back({&c, &on, fnv(&key, sizeof(key), c.id)});
+  }
+  for (auto &w : g_coversWanted) {
+    float m[12], bind[3], world[3];
+    // (Far off: one vertex tells.)
+    if (!part.bind(d.minIndex, bind) || !part.matrix(d.minIndex, m))
+      continue;
+    ModelPart::move(m, bind, world);
+    if (squared(world, w.at) > 160.f * 160.f)
+      continue;
+    read();
+    if (triangles.empty())
+      continue;
+    uint32_t nearest = ~0u;
+    float best = w.distance * w.distance;
+    for (uint32_t v = 0; v < d.numVertices; ++v) {
+      if (positions[size_t(v) * 3] > 1e19f || !part.matrix(d.minIndex + v, m))
+        continue;
+      ModelPart::move(m, &positions[size_t(v) * 3], world);
+      if (const float far2 = squared(world, w.at); far2 < best)
+        best = far2, nearest = v;
+    }
+    if (nearest == ~0u || !part.matrix(d.minIndex + nearest, m))
+      continue;
+    const float *at = &positions[size_t(nearest) * 3];
+    float normal[3] = {};
+    for (size_t t = 0; t + 2 < triangles.size(); t += 3) {
+      const float *a = &positions[size_t(triangles[t] - d.minIndex) * 3], *b = &positions[size_t(triangles[t + 1] - d.minIndex) * 3],
+                  *c = &positions[size_t(triangles[t + 2] - d.minIndex) * 3];
+      if (std::min({squared(a, at), squared(b, at), squared(c, at)}) > 9)
+        continue;
+      normal[0] += winding * ((b[1] - a[1]) * (c[2] - a[2]) - (b[2] - a[2]) * (c[1] - a[1]));
+      normal[1] += winding * ((b[2] - a[2]) * (c[0] - a[0]) - (b[0] - a[0]) * (c[2] - a[2]));
+      normal[2] += winding * ((b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]));
+    }
+    const float length = std::sqrt(normal[0] * normal[0] + normal[1] * normal[1] + normal[2] * normal[2]);
+    if (!(length > 1e-9f))
+      continue;
+    w.distance = std::sqrt(best);
+    for (int k = 0; k < 3; ++k) {
+      w.bind[k] = at[k], w.normal[k] = normal[k] / length;
+      std::copy_n(m + k * 4, 3, w.rotation + k * 3);
+    }
+  }
+  lock.unlock();
+  // (The covers are this thread's to make and to drop but for serviceBlood,
+  // which waits for the frame's draws.)
+  for (const auto &s : shown) {
+    const auto &patch = s.part->patch;
+    Draw over = d;
+    over.type = D3DPT_TRIANGLELIST;
+    over.indices.data = reinterpret_cast<const uint8_t *>(patch.indices.data());
+    over.indices.size = uint32_t(patch.indices.size() * 4);
+    over.indices.is32 = true;
+    over.startIndex = 0;
+    over.primCount = uint32_t(patch.indices.size() / 3);
+    over.minIndex = patch.low;
+    over.numVertices = patch.count;
+    over.blend = true;
+    over.blendOp = D3DBLENDOP_ADD;
+    over.srcBlend = D3DBLEND_SRCALPHA;
+    over.dstBlend = D3DBLEND_INVSRCALPHA;
+    over.depthBias = true;
+    over.zWrite = false;
+    over.alphaTest = false;
+    g_canvasUv = &patch.uv;
+    g_canvasLow = patch.low;
+    g_canvasKey = s.key;
+    g_canvasMaterial = reinterpret_cast<remixapi_MaterialHandle>(uintptr_t(s.cover->material));
+    g_bodyBloodDrawn = true;
+    onDraw(over);
+    g_bodyBloodDrawn = false;
+    g_canvasMaterial = nullptr;
+    g_canvasUv = nullptr;
+    ++g_coverDraws;
+  }
+}
+// The runtime's canvas and its material. False: none.
+bool makeCanvas(float half, bool yellow, uint64_t &handle, uint64_t &material) {
+  const auto &physics = physicsExports();
+  remixapi_SplatterInfoEXT s = {};
+  s.sType = REMIXAPI_STRUCT_TYPE_SPLATTER_INFO_EXT;
+  s.flags = REMIXAPI_SPLATTER_CANVAS_EXT;
+  s.normal = {0, 0, 1};
+  s.radius = half;
+  s.amount = 1;
+  bloodColours(s, yellow);
+  // (Soaked into cloth and skin, mostly darker than walls are.)
+  for (float *c : {&s.thinColor.x, &s.thinColor.y, &s.thinColor.z, &s.deepColor.x, &s.deepColor.y, &s.deepColor.z})
+    *c *= .6f;
+  remixapi_MaterialHandle made = nullptr;
+  if (physics.splatter(&s, &handle) != REMIXAPI_ERROR_CODE_SUCCESS ||
+      physics.splatterMaterial(handle, &made) != REMIXAPI_ERROR_CODE_SUCCESS || !made) {
+    handle = 0;
+    return false;
+  }
+  material = uint64_t(reinterpret_cast<uintptr_t>(made));
+  return true;
+}
+// A stain whose place on its model is known: on the cover there, or a new one.
+bool coverStain(physics_effects::BodyBlood::Canvas &stain, const CoverWanted &w, bool yellow, bool settled) {
+  const auto &physics = physicsExports();
+  const float splash = std::clamp(stain.radius * 1.7f, 4.f, 10.f);
+  const uint32_t seed = uint32_t(stain.pieces.empty() ? stain.key : stain.pieces.front() ^ stain.pieces.front() >> 32) | 1;
+  Cover *on = nullptr;
+  float uv[2] = {.5f, .35f}, off = 0;
+  for (auto &c : g_covers) {
+    if (c->seen + 2 < g_frame || squared(c->at, stain.middle) > 60.f * 60.f)
+      continue;
+    c->place(w.bind, uv, off);
+    const float facing = w.normal[0] * c->normal[0] + w.normal[1] * c->normal[1] + w.normal[2] * c->normal[2];
+    if (std::min(uv[0], uv[1]) > .15f && std::max(uv[0], uv[1]) < .8f && std::fabs(off) < c->half * .4f && facing > .4f) {
+      on = c.get();
+      break;
+    }
+  }
+  if (!on) {
+    auto c = std::make_unique<Cover>();
+    c->id = g_nextCover++;
+    std::copy_n(w.normal, 3, c->normal);
+    // Its rows go down as the model stands now; lying, down the bind pose.
+    float along[3];
+    for (int k = 0; k < 3; ++k)
+      along[k] = -w.rotation[6 + k];
+    float into = 0, length = 0;
+    const auto flatten = [&] {
+      into = length = 0;
+      for (int k = 0; k < 3; ++k)
+        into += along[k] * c->normal[k];
+      for (int k = 0; k < 3; ++k)
+        along[k] -= into * c->normal[k], length += along[k] * along[k];
+      length = std::sqrt(length);
+    };
+    flatten();
+    for (int axis = 2; axis >= 0 && length < .3f; --axis) {
+      std::fill_n(along, 3, 0.f);
+      along[axis] = -1;
+      flatten();
+    }
+    for (int k = 0; k < 3; ++k)
+      c->along[k] = along[k] / length;
+    for (int k = 0; k < 3; ++k)
+      c->across[k] = c->along[(k + 1) % 3] * c->normal[(k + 2) % 3] - c->along[(k + 2) % 3] * c->normal[(k + 1) % 3];
+    uv[0] = .5f, uv[1] = .35f;
+    for (int k = 0; k < 3; ++k)
+      c->centre[k] = w.bind[k] + c->along[k] * (.5f - uv[1]) * 2 * c->half;
+    if (!makeCanvas(c->half, yellow, c->handle, c->material))
+      return false;
+    ++g_coversMade;
+    g_covers.push_back(std::move(c));
+    on = g_covers.back().get();
+  }
+  physics.splashSplatter(on->handle, uv[0], uv[1], splash, 1, seed, settled ? REMIXAPI_SPLATTER_SETTLED_EXT : 0);
+  ++g_coverSplashes;
+  on->splashes.push_back({uv[0], uv[1], splash / (2 * on->half)});
+  on->parts.clear(); // (it lies on more of the model now)
+  stain.cover = on->id;
+  std::copy_n(w.bind, 3, stain.bind);
+  return true;
+}
+// A decal draw on a model or a moving brush: its blood is drawn on canvases of
+// the runtime's instead. False: it has none.
+bool drawBodyBlood(const Draw &d) {
+  const auto &pictures = bloodPictures(engine_materials::currentName());
+  if (pictures.empty() || d.type != D3DPT_TRIANGLELIST || !d.indices.data)
+    return false;
+  const auto *pos = findElement(d.elements, D3DDECLUSAGE_POSITION, 0);
+  const auto *tex = findElement(d.elements, D3DDECLUSAGE_TEXCOORD, 0);
+  if (!pos || !tex || pos->Type != D3DDECLTYPE_FLOAT3 || tex->Type < D3DDECLTYPE_FLOAT2 || tex->Type > D3DDECLTYPE_FLOAT4)
+    return false;
+  const auto &ps = d.streams[pos->Stream], &ts = d.streams[tex->Stream];
+  if (!ps.data || !ts.data || d.primCount > 20000)
+    return false;
+  if (findElement(d.elements, D3DDECLUSAGE_BLENDINDICES, 0) && currentNumBones() > 0) {
+    ++g_canvasesSkinned; // skinned by the shader: where it is now is not known here
+    return false;
+  }
+  const float *model = d.vsConstants + kRegModel * 4;
+  const auto &picture = pictures.front();
+  const bool page = pictures.size() > 1;
+  if (page)
+    return false; // several pictures in one draw: a page's, on a brush
+  static std::vector<physics_effects::BodyBlood::Piece> pieces;
+  static std::vector<uint32_t> indices;
+  pieces.assign(d.primCount, {});
+  indices.resize(size_t(d.primCount) * 3);
+  const size_t wide = d.indices.is32 ? 4 : 2;
+  for (uint32_t t = 0; t < d.primCount; ++t)
+    for (int c = 0; c < 3; ++c) {
+      uint32_t index = 0;
+      const size_t at = (size_t(d.startIndex) + t * 3 + c) * wide;
+      if (at + wide > d.indices.size)
+        return false;
+      std::memcpy(&index, d.indices.data + at, wide);
+      const int64_t vertex = int64_t(d.baseVertex) + index;
+      const size_t p = size_t(ps.offset) + size_t(vertex) * ps.stride + pos->Offset,
+                   u = size_t(ts.offset) + size_t(vertex) * ts.stride + tex->Offset;
+      if (vertex < 0 || p + 12 > ps.size || u + 8 > ts.size)
+        return false;
+      float v[3];
+      std::memcpy(v, ps.data + p, 12);
+      std::memcpy(pieces[t].uv[c], ts.data + u, 8);
+      for (int k = 0; k < 3; ++k)
+        pieces[t].position[c][k] = model[k * 4] * v[0] + model[k * 4 + 1] * v[1] + model[k * 4 + 2] * v[2] + model[k * 4 + 3];
+      indices[size_t(t) * 3 + c] = index;
+    }
+  const auto &physics = physicsExports();
+  static const bool covers = [] {
+    char v[8] = {};
+    return !(GetEnvironmentVariableA("OPENREMIX_PROXY_BODY_BLOOD", v, sizeof(v)) && v[0] == '1');
+  }();
+  struct Part {
+    remixapi_MaterialHandle material = nullptr; // null: the engine's own
+    bool hidden = false;
+    std::vector<uint32_t> indices;
+  };
+  std::map<uint64_t, Part> parts;
+  {
+    std::lock_guard<std::mutex> lock(g_bodyBlood.mutex);
+    const auto keys = g_bodyBlood.sort(pieces);
+    for (size_t t = 0; t < keys.size(); ++t) {
+      auto &part = parts[keys[t]].indices;
+      part.insert(part.end(), indices.begin() + t * 3, indices.begin() + t * 3 + 3);
+    }
+    for (auto &[key, part] : parts) {
+      auto *canvas = g_bodyBlood.find(key);
+      if (!canvas || canvas->refused || !(canvas->radius > .5f && canvas->radius < 200))
+        continue;
+      if (canvas->cover) {
+        const auto cover = std::find_if(g_covers.begin(), g_covers.end(), [&](const auto &c) { return c->id == canvas->cover; });
+        part.hidden = true;
+        if (cover == g_covers.end())
+          continue; // it was dropped as the oldest
+        Cover &c = **cover;
+        if (!c.anchorStain || c.anchorStain == key || c.seen + 2 < g_frame) {
+          c.anchorStain = key;
+          std::copy_n(canvas->bind, 3, c.anchor);
+          std::copy_n(canvas->middle, 3, c.at);
+        }
+        c.seen = g_frame;
+        c.unseen = 0;
+        continue;
+      }
+      if (!canvas->handle) {
+        const bool wounded = g_blood.wounded(canvas->middle, canvas->radius + 60);
+        if (!wounded && canvas->age < physics_effects::BloodTracker::kWait) {
+          part.hidden = true; // the wound's sprites may come a frame later
+          continue;
+        }
+        // On the model's own mesh, once it has been drawn since.
+        if (covers) {
+          auto wanted = std::find_if(g_coversWanted.begin(), g_coversWanted.end(), [&](const CoverWanted &w) { return w.stain == key; });
+          if (wanted != g_coversWanted.end() && wanted->distance < 5 && coverStain(*canvas, *wanted, picture.yellow, !wounded)) {
+            g_coversWanted.erase(wanted);
+            part.hidden = true;
+            continue;
+          }
+          if (++canvas->waited < 5) {
+            if (wanted == g_coversWanted.end())
+              wanted = g_coversWanted.insert(g_coversWanted.end(), CoverWanted{});
+            *wanted = {};
+            wanted->stain = key, wanted->frame = g_frame;
+            std::copy_n(canvas->middle, 3, wanted->at);
+            part.hidden = true;
+            continue;
+          }
+          if (wanted != g_coversWanted.end())
+            g_coversWanted.erase(wanted);
+        }
+        if (!makeCanvas(canvas->radius, picture.yellow, canvas->handle, canvas->material)) {
+          canvas->refused = true;
+          ++g_canvasesRefused;
+          continue;
+        }
+        physics.splashSplatter(canvas->handle, .5f, .5f, canvas->radius, 1,
+                               uint32_t(canvas->pieces.empty() ? key : canvas->pieces.front() ^ canvas->pieces.front() >> 32) | 1,
+                               wounded ? 0 : REMIXAPI_SPLATTER_SETTLED_EXT);
+        ++g_canvases;
+        const float last[7] = {canvas->radius, canvas->low[0], canvas->low[1], canvas->high[0], canvas->high[1],
+                               canvas->down[0], canvas->down[1]};
+        std::copy_n(last, 7, g_canvasLast);
+      }
+      if (std::fabs(canvas->down[0] - canvas->told[0]) + std::fabs(canvas->down[1] - canvas->told[1]) > .03f &&
+          physics.turnSplatter(canvas->handle, canvas->down[0], canvas->down[1]) == REMIXAPI_ERROR_CODE_SUCCESS)
+        std::copy_n(canvas->down, 2, canvas->told);
+      part.material = reinterpret_cast<remixapi_MaterialHandle>(uintptr_t(canvas->material));
+    }
+  }
+  for (auto &[key, part] : parts) {
+    if (part.hidden)
+      continue;
+    Draw left = d;
+    left.indices.data = reinterpret_cast<const uint8_t *>(part.indices.data());
+    left.indices.size = uint32_t(part.indices.size() * 4);
+    left.indices.is32 = true;
+    left.indices.dynamic = true;
+    left.startIndex = 0;
+    left.primCount = uint32_t(part.indices.size() / 3);
+    if (part.material) { // paint that covers
+      left.blend = true;
+      left.blendOp = D3DBLENDOP_ADD;
+      left.srcBlend = D3DBLEND_SRCALPHA;
+      left.dstBlend = D3DBLEND_INVSRCALPHA;
+      left.depthBias = true;
+    }
+    g_canvasMaterial = part.material;
+    g_bodyBloodDrawn = true;
+    onDraw(left);
+    g_bodyBloodDrawn = false;
+    g_canvasMaterial = nullptr;
+  }
+  return true;
 }
 bool drawShardQuads(const Draw &d, const std::string &mask, const std::string &glass) {
   const auto *maskCoord = findElement(d.elements, D3DDECLUSAGE_TEXCOORD, 0);
@@ -8423,6 +8987,12 @@ void onDraw(const Draw &d) {
       return;
     }
   }
+  if (!decal && !lifted && !d.blend && !g_bodyBloodDrawn && g_worldLists == 0 && d.mainTarget && bound.known &&
+      g_bodyBloodReplaced.load(std::memory_order_relaxed))
+    drawCovers(d);
+  if (decal && !g_bodyBloodDrawn && g_worldLists == 0 && d.mainTarget && bound.known &&
+      g_bodyBloodReplaced.load(std::memory_order_relaxed) && drawBodyBlood(d))
+    return;
   if (decal && !(categories & kDecalCategories))
     categories |= REMIXAPI_INSTANCE_CATEGORY_BIT_DECAL_STATIC;
   // Dev aid (OPENREMIX_PROXY_DUMP_DECALS=1): each blended or depth-biased
@@ -8483,7 +9053,7 @@ void onDraw(const Draw &d) {
   // A studio model's decals come right after its own draws (studiorender
   // draws a model, then its decals); a brush entity's after a brush.
   static bool afterStudio = false;
-  const bool studioDecal = lifted && afterStudio;
+  const bool studioDecal = lifted && afterStudio && !g_canvasUv;
   if (!lifted)
     afterStudio = skinnedDraw;
   // Particles (see submitParticles). A shader that builds its geometry reads
@@ -9074,6 +9644,8 @@ void onDraw(const Draw &d) {
       h = fnv(g_screenUv, 8 * sizeof(float), h);
     if (g_ffUv)
       h = fnv(g_ffUv, 8 * sizeof(float), h);
+    if (g_canvasUv)
+      h = fnv(&g_canvasKey, sizeof(g_canvasKey), h);
     if (g_boneRemap) // vertices naming studio bones (see g_boneRemap)
       h = fnv(g_boneRemap->data(), g_boneRemap->size() * sizeof(int16_t), h ^ 0x57d10b0e5ull);
     return h;
@@ -9496,6 +10068,8 @@ void onDraw(const Draw &d) {
     inst.material = glass;
     ++g_stats.refractGlassDraws;
   }
+  if (g_canvasMaterial)
+    inst.material = g_canvasMaterial;
   if (!d.texture0 && shading.mode != engine_materials::Shading::Lit)
     ++g_stats.emissiveNoTexture;
   if (d.texture0Target && screenSlot(d.texture0) < 0 && !mirror && !glass)
@@ -9914,6 +10488,10 @@ void onDraw(const Draw &d) {
   // (the view's instances are the scene's, see View::portal).
   if (!view.portal && !stencilRole(d, inst))
     return;
+  if (g_canvasMaterial) { // (nothing of the material bound: the model's own, for a cover)
+    inst.material = g_canvasMaterial;
+    inst.replacementHash = inst.alternateHash = 0;
+  }
 #if defined(PROXY_GAME_SDK2013SP_X32)
   if (g_glowHalo) {
     // A glow's source (see onDraw): one halo group per colour, seen through
@@ -10599,7 +11177,7 @@ void onPresent();
 
 // Each Present: the engine's new blood stains become the runtime's, and what
 // became of the last ones is asked.
-void serviceBlood(const PhysicsExports &physics, bool offered, const float *view, const float *projection) {
+void serviceBlood(const PhysicsExports &physics, bool offered, bool canvases, const float *view, const float *projection) {
   const bool replaced = offered && physics.splatter && physics.splatterState && physics.clearSplatters;
   const bool before = g_bloodReplaced.exchange(replaced, std::memory_order_relaxed);
   static std::string map;
@@ -10610,6 +11188,31 @@ void serviceBlood(const PhysicsExports &physics, bool offered, const float *view
     g_bloodPending.clear();
     if (physics.clearSplatters)
       physics.clearSplatters();
+    std::lock_guard<std::mutex> lock(g_bodyBlood.mutex);
+    g_bodyBlood.clear();
+    dropCovers(physics, true);
+  }
+  static const bool bodies = [] {
+    char v[8] = {};
+    return !(GetEnvironmentVariableA("OPENREMIX_PROXY_BODY_BLOOD", v, sizeof(v)) && v[0] == '0');
+  }();
+  g_bodyBloodReplaced = replaced && bodies && canvases && physics.splatterMaterial && physics.splashSplatter && physics.turnSplatter && physics.destroySplatter;
+  {
+    std::lock_guard<std::mutex> lock(g_bodyBlood.mutex);
+    for (uint64_t handle : g_bodyBlood.update(g_frameIntervalMs / 1000))
+      physics.destroySplatter(handle);
+    for (auto &c : g_covers)
+      c->unseen += g_frameIntervalMs / 1000;
+    dropCovers(physics, false);
+    if (g_covers.size() > 28) { // the longest unseen, or the oldest
+      auto last = std::max_element(g_covers.begin(), g_covers.end(), [](const auto &a, const auto &b) {
+        const double x = a->unseen > 1 ? a->unseen : 0, y = b->unseen > 1 ? b->unseen : 0;
+        return x != y ? x < y : a->id > b->id;
+      });
+      (*last)->unseen = 1e9;
+      dropCovers(physics, false);
+    }
+    g_coversWanted.erase(std::remove_if(g_coversWanted.begin(), g_coversWanted.end(), [](const CoverWanted &w) { return w.frame + 8 < g_frame; }), g_coversWanted.end());
   }
   if (!replaced || !view || !projection)
     return;
@@ -10634,7 +11237,10 @@ void serviceBlood(const PhysicsExports &physics, bool offered, const float *view
   const auto hits = g_blood.update(g_frameIntervalMs / 1000, eye, forward, cleared);
   if (cleared) {
     g_bloodPending.clear();
+    std::lock_guard<std::mutex> lock(g_bodyBlood.mutex);
     physics.clearSplatters();
+    g_bodyBlood.clear();
+    dropCovers(physics, true);
   }
   for (const auto &h : hits) {
     remixapi_SplatterInfoEXT s = {};
@@ -10645,9 +11251,7 @@ void serviceBlood(const PhysicsExports &physics, bool offered, const float *view
     s.origin = {h.origin[0], h.origin[1], h.origin[2]};
     s.radius = h.radius;
     s.amount = 1;
-    // The colours of the engine's own (decals/blood*, decals/yblood*), linear.
-    s.thinColor = h.yellow ? remixapi_Float3D{.8f, .62f, .1f} : remixapi_Float3D{.25f, .003f, .0028f};
-    s.deepColor = h.yellow ? remixapi_Float3D{.55f, .38f, .03f} : remixapi_Float3D{.042f, .0004f, .0004f};
+    bloodColours(s, h.yellow);
     s.seed = h.seed;
     remixapi_SplatterHandleEXT handle = 0;
     if (physics.splatter(&s, &handle) == REMIXAPI_ERROR_CODE_SUCCESS)
@@ -10690,7 +11294,8 @@ void servicePhysicsEffects(const engine_lights::Snapshot *lights, const float *v
     if (!struck.empty() && physics.emit(struck.data(), uint32_t(struck.size())) == REMIXAPI_ERROR_CODE_SUCCESS)
       g_splashesSent += struck.size();
   }
-  serviceBlood(physics, (caps.flags & REMIXAPI_PHYSICS_SPLATTERS_EXT) != 0, view, projection);
+  serviceBlood(physics, (caps.flags & REMIXAPI_PHYSICS_SPLATTERS_EXT) != 0,
+               (caps.flags & REMIXAPI_PHYSICS_SPLATTER_CANVASES_EXT) != 0, view, projection);
   static const bool firesAllowed = [] {
     char v[8] = {};
     return !GetEnvironmentVariableA("OPENREMIX_PROXY_FLOW_FIRES", v, sizeof(v)) || v[0] != '0';
@@ -10769,6 +11374,13 @@ void servicePhysicsEffects(const engine_lights::Snapshot *lights, const float *v
     fprintf(out, "physics effects at frame %llu: %s, %u confirmed; %u sources sent, %u sprites dropped outside the particle path%s; this frame's dlights:\n",
             static_cast<unsigned long long>(g_frame), active ? "Flow on" : "Flow off", g_explosions.confirmed(),
             g_stats.flowSources.load(), g_stats.flowSpritesDropped.load(), physics.emit ? "" : " (no EmitVolumeSourcesEXT)");
+    fprintf(out, "body covers: %zu, made %llu, splashes %llu, draws %llu, stains waiting %zu\n", g_covers.size(),
+            static_cast<unsigned long long>(g_coversMade), static_cast<unsigned long long>(g_coverSplashes),
+            static_cast<unsigned long long>(g_coverDraws), g_coversWanted.size());
+    fprintf(out, "body blood: %s | canvases %zu, made %llu, refused %llu, draws skinned by the shader %llu | the last: radius %.1f, over %.2f %.2f to %.2f %.2f, down %.2f %.2f\n",
+            g_bodyBloodReplaced.load() ? "the runtime's" : "the engine's", g_bodyBlood.size(), static_cast<unsigned long long>(g_canvases),
+            static_cast<unsigned long long>(g_canvasesRefused), static_cast<unsigned long long>(g_canvasesSkinned), g_canvasLast[0],
+            g_canvasLast[1], g_canvasLast[2], g_canvasLast[3], g_canvasLast[4], g_canvasLast[5], g_canvasLast[6]);
     fprintf(out, "blood: %s (calls %d, offered %d) | stains %zu, sent %llu, refused %llu, waiting %zu | pictures on the decals' page %zu\n",
             g_bloodReplaced.load() ? "the runtime's" : "the engine's", int(physics.splatter && physics.splatterState && physics.clearSplatters),
             int((caps.flags & REMIXAPI_PHYSICS_SPLATTERS_EXT) != 0), g_blood.size(), static_cast<unsigned long long>(g_bloodHits),

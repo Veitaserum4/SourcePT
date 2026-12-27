@@ -4,6 +4,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 
 namespace proxy::physics_effects {
 namespace {
@@ -305,6 +306,168 @@ void BloodTracker::clear() {
 size_t BloodTracker::size() const {
   std::lock_guard<std::mutex> lock(m_mutex);
   return m_stains.size();
+}
+bool BloodTracker::wounded(const float position[3], float reach) const {
+  std::lock_guard<std::mutex> lock(m_mutex);
+  return std::any_of(m_wounds.begin(), m_wounds.end(),
+                     [&](const Wound &w) { return distanceSquared(w.position, position) < reach * reach; });
+}
+
+void BodyCover::place(const float bind[3], float (&uv)[2], float &off) const {
+  float d[3], x = 0, y = 0;
+  off = 0;
+  for (int k = 0; k < 3; ++k)
+    d[k] = bind[k] - centre[k], x += d[k] * across[k], y += d[k] * along[k], off += d[k] * normal[k];
+  uv[0] = .5f + x / (2 * half), uv[1] = .5f + y / (2 * half);
+}
+
+BodyPatch patchFor(const BodyCover &cover, const std::vector<float> &positions, const std::vector<uint32_t> &triangles,
+                   uint32_t low, float winding) {
+  BodyPatch out;
+  const uint32_t count = uint32_t(positions.size() / 3);
+  std::vector<float> uv(size_t(count) * 2), off(count);
+  for (uint32_t v = 0; v < count; ++v) {
+    float at[2];
+    cover.place(&positions[size_t(v) * 3], at, off[v]);
+    uv[size_t(v) * 2] = at[0], uv[size_t(v) * 2 + 1] = at[1];
+  }
+  uint32_t least = ~0u, most = 0;
+  for (size_t t = 0; t + 2 < triangles.size(); t += 3) {
+    const uint32_t *i = &triangles[t];
+    if (i[0] < low || i[1] < low || i[2] < low || std::max({i[0], i[1], i[2]}) - low >= count)
+      continue;
+    const uint32_t v[3] = {i[0] - low, i[1] - low, i[2] - low};
+    bool apart = !cover.splashes.empty();
+    for (const auto &s : cover.splashes) {
+      const float reach = s.radius * 2;
+      apart = apart && (std::max({uv[v[0] * 2], uv[v[1] * 2], uv[v[2] * 2]}) < s.u - reach ||
+                        std::min({uv[v[0] * 2], uv[v[1] * 2], uv[v[2] * 2]}) > s.u + reach ||
+                        std::max({uv[v[0] * 2 + 1], uv[v[1] * 2 + 1], uv[v[2] * 2 + 1]}) < s.v - reach);
+    }
+    for (int k = 0; k < 2; ++k)
+      apart |= std::max({uv[v[0] * 2 + k], uv[v[1] * 2 + k], uv[v[2] * 2 + k]}) <= 0 ||
+               std::min({uv[v[0] * 2 + k], uv[v[1] * 2 + k], uv[v[2] * 2 + k]}) >= 1;
+    // Not what lies behind it (the back, another limb), or faces away.
+    const float depth = (off[v[0]] + off[v[1]] + off[v[2]]) / 3;
+    if (apart || std::fabs(depth) > cover.half * .7f)
+      continue;
+    const float *a = &positions[size_t(v[0]) * 3], *b = &positions[size_t(v[1]) * 3], *c = &positions[size_t(v[2]) * 3];
+    float e[3], f[3];
+    for (int k = 0; k < 3; ++k)
+      e[k] = b[k] - a[k], f[k] = c[k] - a[k];
+    const float n[3] = {e[1] * f[2] - e[2] * f[1], e[2] * f[0] - e[0] * f[2], e[0] * f[1] - e[1] * f[0]};
+    const float length = std::sqrt(n[0] * n[0] + n[1] * n[1] + n[2] * n[2]);
+    if (!(length > 1e-9f) ||
+        winding * (n[0] * cover.normal[0] + n[1] * cover.normal[1] + n[2] * cover.normal[2]) < .15f * length)
+      continue;
+    out.indices.insert(out.indices.end(), i, i + 3);
+    least = std::min({least, i[0], i[1], i[2]}), most = std::max({most, i[0], i[1], i[2]});
+  }
+  if (out.indices.empty())
+    return out;
+  out.low = least, out.count = most - least + 1;
+  out.uv.assign(uv.begin() + size_t(least - low) * 2, uv.begin() + size_t(most - low + 1) * 2);
+  return out;
+}
+
+std::vector<uint64_t> BodyBlood::sort(const std::vector<Piece> &pieces) {
+  std::vector<uint64_t> out(pieces.size());
+  uint64_t fresh = 0;
+  std::vector<uint64_t> drawn;
+  for (size_t i = 0; i < pieces.size(); ++i) {
+    uint64_t name = 14695981039346656037ull;
+    unsigned char bytes[sizeof(pieces[i].uv)];
+    std::memcpy(bytes, pieces[i].uv, sizeof(bytes));
+    for (unsigned char b : bytes)
+      name = (name ^ b) * 1099511628211ull;
+    auto found = m_pieces.find(name);
+    if (found == m_pieces.end()) {
+      if (!fresh) {
+        fresh = m_next++;
+        m_canvases[fresh].key = fresh;
+      }
+      found = m_pieces.emplace(name, fresh).first;
+      m_canvases[fresh].pieces.push_back(name);
+    }
+    out[i] = found->second;
+    if (std::find(drawn.begin(), drawn.end(), out[i]) == drawn.end())
+      drawn.push_back(out[i]);
+  }
+  for (uint64_t key : drawn) {
+    Canvas &canvas = m_canvases[key];
+    canvas.unseen = 0;
+    double size = 0, weight = 0, down[2] = {}, middle[3] = {};
+    float low[2] = {1e9f, 1e9f}, high[2] = {-1e9f, -1e9f};
+    for (int pass = 0; pass < 2 && !(weight > 0); ++pass) // (without any in the picture's middle, all of them)
+      for (size_t i = 0; i < pieces.size(); ++i) {
+        if (out[i] != key)
+          continue;
+        const auto &p = pieces[i];
+        float centre[2] = {};
+        for (int k = 0; k < 2; ++k)
+          for (int c = 0; c < 3; ++c) {
+            centre[k] += p.uv[c][k] / 3;
+            low[k] = std::min(low[k], p.uv[c][k]), high[k] = std::max(high[k], p.uv[c][k]);
+          }
+        if (!pass && !(centre[0] > 0 && centre[0] < 1 && centre[1] > 0 && centre[1] < 1))
+          continue;
+        double e1[3], e2[3], a = 0, b = 0, c = 0;
+        for (int k = 0; k < 3; ++k) {
+          e1[k] = p.position[1][k] - p.position[0][k], e2[k] = p.position[2][k] - p.position[0][k];
+          a += e1[k] * e1[k], b += e1[k] * e2[k], c += e2[k] * e2[k];
+        }
+        const double det = a * c - b * b;
+        const double u1 = p.uv[1][0] - p.uv[0][0], v1 = p.uv[1][1] - p.uv[0][1], u2 = p.uv[2][0] - p.uv[0][0],
+                     v2 = p.uv[2][1] - p.uv[0][1], across = std::fabs(u1 * v2 - u2 * v1);
+        if (!(det > 1e-9) || !(across > 1e-9))
+          continue;
+        // Down (0, 0, -1) along the triangle, as so much of each edge; and what of the picture that crosses.
+        const double g1 = -e1[2], g2 = -e2[2], s = (g1 * c - g2 * b) / det, t = (g2 * a - g1 * b) / det;
+        const double area = std::sqrt(det), units = std::sqrt(area / across); // units for the whole picture
+        size += area * units, weight += area;
+        down[0] += area * (s * u1 + t * u2) * units, down[1] += area * (s * v1 + t * v2) * units;
+        for (int k = 0; k < 3; ++k)
+          middle[k] += area * (p.position[0][k] + p.position[1][k] + p.position[2][k]) / 3;
+      }
+    std::copy(low, low + 2, canvas.low);
+    std::copy(high, high + 2, canvas.high);
+    if (!(weight > 0))
+      continue;
+    canvas.radius = float(size / weight * .5);
+    for (int k = 0; k < 3; ++k)
+      canvas.middle[k] = float(middle[k] / weight);
+    for (int k = 0; k < 2; ++k)
+      canvas.down[k] = float(std::clamp(down[k] / weight, -1.0, 1.0));
+  }
+  return out;
+}
+BodyBlood::Canvas *BodyBlood::find(uint64_t key) {
+  const auto found = m_canvases.find(key);
+  return found == m_canvases.end() ? nullptr : &found->second;
+}
+std::vector<uint64_t> BodyBlood::update(double seconds) {
+  std::vector<uint64_t> gone;
+  for (auto &[key, canvas] : m_canvases)
+    canvas.age += seconds, canvas.unseen += seconds;
+  const auto drop = [&](std::map<uint64_t, Canvas>::iterator it) {
+    if (it->second.handle)
+      gone.push_back(it->second.handle);
+    for (uint64_t piece : it->second.pieces)
+      m_pieces.erase(piece);
+    return m_canvases.erase(it);
+  };
+  for (auto it = m_canvases.begin(); it != m_canvases.end();)
+    it = it->second.unseen > kKeep ? drop(it) : std::next(it);
+  while (m_canvases.size() > kMost) // the longest unseen, or else the oldest
+    drop(std::max_element(m_canvases.begin(), m_canvases.end(), [](const auto &a, const auto &b) {
+      const double x = a.second.unseen > 1 ? a.second.unseen : 0, y = b.second.unseen > 1 ? b.second.unseen : 0;
+      return x != y ? x < y : a.second.age < b.second.age;
+    }));
+  return gone;
+}
+void BodyBlood::clear() {
+  m_canvases.clear();
+  m_pieces.clear();
 }
 
 bool emberMaterial(const char *name) {

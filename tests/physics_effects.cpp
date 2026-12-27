@@ -304,6 +304,68 @@ int main() {
     require(again.size() == 1 && again[0].position[0] == 200, "Another strike at the same place was missed");
   }
   {
+    // A cover on a box 20 wide: its front alone, laid flat over the cover's square.
+    BodyCover cover;
+    const float place[3] = {0, 0, 10}, normal[3] = {1, 0, 0}, across[3] = {0, 1, 0}, along[3] = {0, 0, -1};
+    std::copy_n(place, 3, cover.centre), std::copy_n(normal, 3, cover.normal);
+    std::copy_n(across, 3, cover.across), std::copy_n(along, 3, cover.along);
+    std::vector<float> positions;
+    for (float x : {-10.f, 10.f})
+      for (float y : {-10.f, 10.f})
+        for (float z : {0.f, 20.f})
+          positions.insert(positions.end(), {x, y, z});
+    // The front (x = 10; vertices 4 to 7) and the back (0 to 3), both outwards, from index 100 on.
+    const std::vector<uint32_t> triangles = {104, 106, 107, 104, 107, 105, 100, 103, 102, 100, 101, 103};
+    const auto patch = patchFor(cover, positions, triangles, 100, 1);
+    require(patch.indices.size() == 6 && patch.low == 104 && patch.count == 4, "A cover takes more than the front of its body");
+    auto low = cover;
+    low.splashes = {{.95f, .5f, .02f}};
+    require(patchFor(low, positions, triangles, 100, 1).indices.empty(), "A cover reaches where no blood can");
+    low.splashes.push_back({.5f, .5f, .1f});
+    require(patchFor(low, positions, triangles, 100, 1).indices.size() == 6, "A cover leaves out what lies under its blood");
+    // Vertex 105: y -10, z 20: a quarter in across, and a quarter down.
+    require(std::fabs(patch.uv[2] - .25f) < 1e-5f && std::fabs(patch.uv[3] - .25f) < 1e-5f, "A cover's coordinates are off");
+    require(patchFor(cover, positions, triangles, 100, -1).indices.size() != 6 ||
+                patchFor(cover, positions, triangles, 100, -1).low == 100,
+            "A cover takes faces from within");
+  }
+  {
+    // Blood on a body: known by its triangles' coordinates wherever they are.
+    BodyBlood body;
+    const auto square = [](float x, float shift, bool lying) {
+      std::vector<BodyBlood::Piece> pieces(2);
+      const float corner[4][2] = {{0, 0}, {1, 0}, {1, 1}, {0, 1}};
+      const int of[2][3] = {{0, 1, 2}, {0, 2, 3}};
+      for (int t = 0; t < 2; ++t)
+        for (int c = 0; c < 3; ++c) {
+          const float *q = corner[of[t][c]];
+          pieces[t].uv[c][0] = q[0] + shift, pieces[t].uv[c][1] = q[1];
+          pieces[t].position[c][0] = x + q[0] * 20;                       // 20 units wide; its rows go down
+          pieces[t].position[c][lying ? 1 : 2] = 100 - q[1] * 20;
+        }
+      return pieces;
+    };
+    const auto first = body.sort(square(0, 0, false));
+    require(first[0] == first[1] && body.size() == 1, "One stain is not one canvas");
+    const auto *canvas = body.find(first[0]);
+    require(std::fabs(canvas->radius - 10) < .01f && std::fabs(canvas->down[1] - 1) < .01f &&
+                std::fabs(canvas->down[0]) < .01f,
+            "A stain's size, or which way it runs, is wrong");
+    require(body.sort(square(300, 0, true))[0] == first[0], "A stain was lost as its body moved");
+    require(std::fabs(canvas->down[0]) + std::fabs(canvas->down[1]) < .01f, "Blood runs on a body lying level");
+    auto both = square(0, 0, false);
+    for (const auto &p : square(0, .01f, false))
+      both.push_back(p);
+    const auto two = body.sort(both);
+    require(two[0] == first[0] && two[2] != first[0] && two[2] == two[3], "A second stain is not its own");
+    body.find(first[0])->handle = 7;
+    for (int i = 0; i < 100; ++i) {
+      const auto gone = body.update(1);
+      require(gone.empty() || (gone.size() == 1 && gone[0] == 7), "Another's canvas went");
+    }
+    require(body.size() == 0, "Stains long unseen were kept");
+  }
+  {
     // Blood: decal pieces in the page's rectangle are one stain, a bullet hole's none.
     require(bloodDecalMaterial("decals/blood3_subrect") && !bloodDecalMaterial("decals/concrete/shot1") &&
                 bloodSpriteMaterial("effects/blood_core"),

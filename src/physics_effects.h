@@ -24,6 +24,7 @@
 
 #include <cstdint>
 #include <map>
+#include <unordered_map>
 #include <mutex>
 #include <string>
 #include <vector>
@@ -136,6 +137,8 @@ public:
   void refuse(uint64_t key);
   void clear();
   size_t size() const;
+  // Blood sprites were seen about here a moment ago.
+  bool wounded(const float position[3], float reach) const;
   static constexpr double kWound = .5, kWait = .07; // s: a wound's sprites count; a stain waits for them
   static constexpr double kGone = .12;              // s: a stain in plain view and not drawn is gone
   static constexpr float kReach = 500;              // units, from the wound to the stain
@@ -157,6 +160,80 @@ private:
   std::map<uint64_t, Stain> m_stains;
   std::vector<Wound> m_wounds;
 };
+
+// Blood on what moves (characters, props): the engine draws each stain on the
+// model's own triangles, one picture across coordinates 0..1. Each becomes a
+// canvas of the runtime's (REMIXAPI_SPLATTER_CANVAS_EXT), known again by its
+// triangles' coordinates, which stay as the model moves or turns ragdoll.
+class BodyBlood {
+public:
+  struct Piece {
+    float position[3][3] = {}; // world
+    float uv[3][2] = {};       // in the picture
+  };
+  struct Canvas {
+    uint64_t key = 0, handle = 0; // handle: the runtime's (0: not yet)
+    float radius = 0;             // units, half the picture's size on the model
+    float middle[3] = {};         // world
+    float down[2] = {}, told[2] = {-9, -9}; // gravity along the picture, and as the runtime last heard
+    float low[2] = {}, high[2] = {}; // what its triangles span of the picture
+    double age = 0, unseen = 0;
+    bool refused = false;
+    uint64_t material = 0;
+    // On the model's own mesh instead (BodyCover): which, where it was struck
+    // in the model's bind pose, and how often it was drawn without one.
+    uint64_t cover = 0;
+    float bind[3] = {};
+    uint32_t waited = 0;
+    std::vector<uint64_t> pieces;
+  };
+  static constexpr size_t kMost = 96;
+  static constexpr double kKeep = 90; // s: a stain not drawn (its model out of view) is kept
+  // One draw's triangles: each one's canvas (by key), and those canvases'
+  // place now. New triangles are one new stain.
+  std::vector<uint64_t> sort(const std::vector<Piece> &pieces);
+  Canvas *find(uint64_t key);
+  // Each Present: the runtime's handles of those gone.
+  std::vector<uint64_t> update(double seconds);
+  void clear();
+  size_t size() const { return m_canvases.size(); }
+  std::mutex mutex; // held by the callers of all of these
+
+private:
+  std::map<uint64_t, Canvas> m_canvases;
+  std::unordered_map<uint64_t, uint64_t> m_pieces; // a triangle's coordinates: its canvas
+  uint64_t m_next = 1;
+};
+
+// A square over a model about where it was struck, in its bind pose: blood
+// spreads and runs further there than the engine's small stains reach.
+struct BodyCover {
+  uint64_t id = 0, handle = 0, material = 0; // the runtime's canvas
+  float centre[3] = {}, normal[3] = {0, 0, 1}, across[3] = {1, 0, 0}, along[3] = {0, 1, 0}; // bind pose
+  float half = 20;        // units
+  float anchor[3] = {};   // a place on the model (bind), and where its stain was last drawn (world)
+  float at[3] = {};
+  uint64_t anchorStain = 0, seen = 0; // the frame any stain of it was last drawn in
+  double unseen = 0;
+  float told[2] = {-9, -9};
+  // What of it blood may reach: about each splash, and below it.
+  struct Splash {
+    float u = 0, v = 0, radius = 0; // shares of its width
+  };
+  std::vector<Splash> splashes; // (none: all of it)
+  void place(const float bind[3], float (&uv)[2], float &off) const;
+};
+// The triangles of a part of a model that a cover lies on (all of a triangle,
+// or none), with their vertices' coordinates on it.
+struct BodyPatch {
+  std::vector<uint32_t> indices; // as the draw's
+  std::vector<float> uv;         // two for each vertex from `low` on
+  uint32_t low = 0, count = 0;
+};
+// positions: the part's vertices from `low` on, three floats each; winding:
+// +1 when a triangle's (b - a) x (c - a) points out of the model, else -1.
+BodyPatch patchFor(const BodyCover &cover, const std::vector<float> &positions, const std::vector<uint32_t> &triangles,
+                   uint32_t low, float winding);
 
 struct Settings {
   float candidateRadius = 120;   // units: a dlight at least this wide may be an explosion
