@@ -63,6 +63,10 @@ bool textureRgba(const std::string &name, uint32_t &width, uint32_t &height, std
 bool textureRgbaFrames(const std::string &name, uint32_t &width, uint32_t &height,
                        std::vector<std::vector<uint8_t>> &frames);
 
+// A "Subrect" material: the material whose texture it is a rectangle of, and
+// the rectangle in that texture's coordinates (0 to 1). False: not one.
+bool subRectMaterial(const std::string &name, std::string &page, float low[2], float high[2]);
+
 // Loads `maps/<mapName>.bsp` from the search paths; an empty name unloads.
 // Returns whether the map's world is now provided from the BSP. The host
 // enables styled lights only when it can supply current engine lightstyles.

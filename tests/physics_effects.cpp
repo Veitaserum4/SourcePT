@@ -2,6 +2,7 @@
 // grenade, a muzzle flash, sprites alone, the cooldown, material names, and
 // sprites as volume sources and their groups.
 #include "physics_effects.h"
+#include <array>
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -301,6 +302,84 @@ int main() {
     t.note(rings);
     const auto again = t.update(.01);
     require(again.size() == 1 && again[0].position[0] == 200, "Another strike at the same place was missed");
+  }
+  {
+    // Blood: decal pieces in the page's rectangle are one stain, a bullet hole's none.
+    require(bloodDecalMaterial("decals/blood3_subrect") && !bloodDecalMaterial("decals/concrete/shot1") &&
+                bloodSpriteMaterial("effects/blood_core"),
+            "Blood's materials told wrongly");
+    bool yellow = false;
+    require(bloodDecalMaterial("decals/YBlood2", &yellow) && yellow, "An alien's blood was not told");
+    const std::vector<BloodPicture> pictures = {{{.25f, 0}, {.5f, .25f}, false}};
+    // On the floor, 32 units across around (100, 50), split into two triangles.
+    const auto paint = [&](BloodTracker &t, float x, bool hole) {
+      const auto corner = [&](int c, float(&p)[3], float(&uv)[2]) {
+        const float a = c == 1 || c == 2 ? 1.f : 0.f, b = c >= 2 ? 1.f : 0.f;
+        p[0] = x - 16 + 32 * a, p[1] = 34 + 32 * b, p[2] = 0;
+        uv[0] = (hole ? .75f : .25f) + .25f * a, uv[1] = .25f * b;
+      };
+      bool taken = true;
+      for (const auto &tri : {std::array{0, 1, 2}, std::array{0, 2, 3}}) {
+        float p[3][3], uv[3][2];
+        for (int c = 0; c < 3; ++c)
+          corner(tri[c], p[c], uv[c]);
+        taken &= t.note(p, uv, pictures);
+      }
+      return taken;
+    };
+    const float eye[3] = {0, 0, 64}, forward[3] = {1, 0, 0}, turned[3] = {0, 1, 0};
+    bool cleared = false;
+    BloodTracker t;
+    require(!paint(t, 100, true) && t.size() == 0, "A bullet hole was taken for blood");
+    // A hit with its wound's sprites: thrown from there, once.
+    t.noteSprites({{{100, 0, 50}, 4, 1}});
+    require(paint(t, 100, false) && t.size() == 1, "A stain's pieces were not one stain");
+    const auto hits = t.update(.016, eye, forward, cleared);
+    require(hits.size() == 1 && !hits[0].settled && hits[0].origin[2] == 50 && hits[0].normal[2] > .99f &&
+                std::fabs(hits[0].position[0] - 100) < .01f && std::fabs(hits[0].position[1] - 50) < .01f &&
+                std::fabs(hits[0].radius - 16) < .01f,
+            "A hit was not where its stain is");
+    for (int i = 0; i < 50; ++i)
+      require(paint(t, 100, false) && t.update(.016, eye, forward, cleared).empty() && !cleared, "A stain was thrown again");
+    // One without a wound was there before it was seen.
+    size_t settled = 0;
+    for (int i = 0; i < 20; ++i) {
+      paint(t, 100, false), paint(t, 300, false);
+      for (const auto &h : t.update(.016, eye, forward, cleared))
+        settled += h.settled;
+    }
+    require(settled == 1, "An old stain was not told as one");
+    t.refuse(hits[0].key);
+    require(!paint(t, 100, false) && paint(t, 300, false), "A stain the runtime refused stayed hidden");
+    t.update(.016, eye, forward, cleared);
+    // Out of view: kept. In plain view and none drawn: cleared, though the view moves.
+    const float at[3] = {180, 50, 300}, down[3] = {0, 0, -1}, up[3] = {0, 0, 1};
+    paint(t, 100, false), paint(t, 300, false);
+    t.update(.016, at, down, cleared);
+    for (int i = 0; i < 30; ++i)
+      t.update(.016, at, up, cleared), require(!cleared, "Turning away cleared the blood");
+    require(t.size() == 2, "Turning away lost stains");
+    // The oldest going alone (the engine makes room) clears nothing.
+    BloodTracker room;
+    paint(room, 100, false);
+    room.update(.016, at, down, cleared);
+    for (int i = 0; i < 30; ++i) {
+      paint(room, 100, false), paint(room, 300, false);
+      room.update(.016, at, down, cleared);
+    }
+    for (int i = 0; i < 30; ++i)
+      paint(room, 100, false), room.update(.016, at, down, cleared), require(!cleared, "One stain less cleared all");
+    int clearings = 0;
+    size_t again = 0;
+    for (int i = 0; i < 30; ++i) {
+      const float moved[3] = {180 + float(i), 50, 300};
+      paint(t, 200, false); // made since
+      const auto out = t.update(.016, moved, down, cleared);
+      clearings += cleared;
+      if (clearings)
+        again += out.size();
+    }
+    require(clearings == 1 && t.size() == 1 && again == 1, "Cleared decals left their blood, or took newer blood along");
   }
   std::puts("physics effects ok");
 }

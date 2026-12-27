@@ -5391,6 +5391,24 @@ static void loadSkyFace(KeyValues &values, SkyboxFace &image) {
 
 const SkyboxImages &skyboxImages() { return g_world.skyboxImages; }
 
+bool subRectMaterial(const std::string &name, std::string &page, float low[2], float high[2]) {
+  KeyValues kv, of;
+  if (!loadMaterial(name, kv) || kv.shader != "subrect")
+    return false;
+  float at[2], size[2];
+  page = lower(kv.values["$material"]);
+  if (std::sscanf(kv.values["$pos"].c_str(), "%f %f", at, at + 1) != 2 ||
+      std::sscanf(kv.values["$size"].c_str(), "%f %f", size, size + 1) != 2 || !loadMaterial(page, of))
+    return false;
+  uint32_t width = 0, height = 0;
+  std::vector<uint8_t> pixels;
+  if (!textureRgba(of.values["$basetexture"], width, height, pixels) || !width || !height)
+    return false;
+  low[0] = at[0] / width, low[1] = at[1] / height;
+  high[0] = (at[0] + size[0]) / width, high[1] = (at[1] + size[1]) / height;
+  return true;
+}
+
 bool textureRgba(const std::string &name, uint32_t &width, uint32_t &height, std::vector<uint8_t> &rgba) {
   ensureFileSystem();
   std::vector<std::vector<uint8_t>> frames;

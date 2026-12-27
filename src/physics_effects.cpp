@@ -106,6 +106,207 @@ std::vector<SplashTracker::Splash> SplashTracker::update(double seconds) {
   return out;
 }
 
+bool bloodDecalMaterial(const char *name, bool *yellow) {
+  static const std::string prefixes = [] {
+    const char *v = std::getenv("OPENREMIX_PROXY_BLOOD_DECALS");
+    return std::string(v && *v ? v : "decals/blood,decals/yblood,decals/flesh/blood");
+  }();
+  if (!matchesPrefixes(name, prefixes))
+    return false;
+  if (yellow)
+    *yellow = matchesPrefixes(name, "decals/yblood");
+  return true;
+}
+
+bool bloodSpriteMaterial(const char *name) {
+  return matchesPrefixes(name, "effects/blood,particle/blood,sprites/blood");
+}
+
+bool BloodTracker::note(const float (&position)[3][3], const float (&uv)[3][2],
+                        const std::vector<BloodPicture> &pictures) {
+  const float middle[2] = {(uv[0][0] + uv[1][0] + uv[2][0]) / 3, (uv[0][1] + uv[1][1] + uv[2][1]) / 3};
+  const auto picture = std::find_if(pictures.begin(), pictures.end(), [&](const BloodPicture &p) {
+    return middle[0] >= p.low[0] && middle[0] <= p.high[0] && middle[1] >= p.low[1] && middle[1] <= p.high[1];
+  });
+  if (picture == pictures.end())
+    return false;
+  // Where the picture's middle lies on the triangle's plane, and how large it
+  // is: the same for every piece the engine clipped the decal into there.
+  float e1[3], e2[3];
+  for (int k = 0; k < 3; ++k)
+    e1[k] = position[1][k] - position[0][k], e2[k] = position[2][k] - position[0][k];
+  const float u1 = uv[1][0] - uv[0][0], v1 = uv[1][1] - uv[0][1], u2 = uv[2][0] - uv[0][0], v2 = uv[2][1] - uv[0][1];
+  const float det = u1 * v2 - u2 * v1;
+  Hit hit;
+  hit.normal[0] = e1[1] * e2[2] - e1[2] * e2[1];
+  hit.normal[1] = e1[2] * e2[0] - e1[0] * e2[2];
+  hit.normal[2] = e1[0] * e2[1] - e1[1] * e2[0];
+  const float area = std::sqrt(hit.normal[0] * hit.normal[0] + hit.normal[1] * hit.normal[1] + hit.normal[2] * hit.normal[2]);
+  // A sliver tells neither: it goes the way of the stain it is part of, which other pieces tell.
+  if (!(area > 1e-2f) || !(std::fabs(det) > 1e-9f))
+    return true;
+  const float half = (picture->high[0] - picture->low[0]) * .5f;
+  const float u = (picture->low[0] + picture->high[0]) * .5f - uv[0][0], v = (picture->low[1] + picture->high[1]) * .5f - uv[0][1];
+  const float a = (u * v2 - v * u2) / det, b = (v * u1 - u * v1) / det;
+  float across = 0;
+  for (int k = 0; k < 3; ++k) {
+    hit.normal[k] /= area;
+    hit.position[k] = position[0][k] + e1[k] * a + e2[k] * b;
+    const float along = (e1[k] * v2 - e2[k] * v1) / det;
+    across += along * along;
+  }
+  hit.radius = std::sqrt(across) * half;
+  hit.yellow = picture->yellow;
+  if (!(hit.radius > .5f) || !(hit.radius < 256))
+    return true;
+  uint64_t key = 14695981039346656037ull;
+  const auto mix = [&](int64_t value) { key = (key ^ uint64_t(value)) * 1099511628211ull; };
+  for (int k = 0; k < 3; ++k)
+    mix(int64_t(std::floor(hit.position[k] / 2 + .5f)));
+  mix(int64_t(picture - pictures.begin()));
+
+  std::lock_guard<std::mutex> lock(m_mutex);
+  auto found = m_stains.find(key);
+  if (found == m_stains.end())
+    // Rounded to the next place, or on a surface beside the stain's own.
+    found = std::find_if(m_stains.begin(), m_stains.end(), [&](const auto &s) {
+      return s.second.hit.seed == uint32_t(picture - pictures.begin()) &&
+             distanceSquared(s.second.hit.position, hit.position) < hit.radius * hit.radius * .3f && s.second.age < .2;
+    });
+  if (found == m_stains.end()) {
+    if (m_stains.size() >= 8192)
+      return false;
+    hit.key = key;
+    hit.seed = uint32_t(picture - pictures.begin()); // (which picture, until it is sent)
+    Stain stain;
+    stain.hit = hit;
+    m_stains.emplace(key, stain);
+    return true;
+  }
+  found->second.drawn = true;
+  return !found->second.refused;
+}
+
+void BloodTracker::noteSprites(const std::vector<SpriteSource> &sprites) {
+  std::lock_guard<std::mutex> lock(m_mutex);
+  for (const auto &s : sprites) {
+    // (A wound's sprites fly apart: those near one of a moment ago are its.)
+    const auto near_ = std::find_if(m_wounds.begin(), m_wounds.end(), [&](const Wound &w) {
+      return distanceSquared(w.position, s.position) < 60.f * 60.f && w.since < .1;
+    });
+    if (near_ != m_wounds.end()) {
+      near_->since = 0;
+      continue;
+    }
+    if (m_wounds.size() >= 256)
+      break;
+    Wound w;
+    std::copy(s.position, s.position + 3, w.position);
+    m_wounds.push_back(w);
+  }
+}
+
+std::vector<BloodTracker::Hit> BloodTracker::update(double seconds, const float eye[3], const float forward[3],
+                                                    bool &cleared) {
+  std::lock_guard<std::mutex> lock(m_mutex);
+  std::vector<Hit> out;
+  cleared = false;
+  // A stain drawn from about here before, near and well within the view, and
+  // not drawn now, is gone. The engine lets its oldest go one by one as it
+  // makes new ones: only when none that is as old is left were they cleared.
+  double oldestDrawn = -1, youngestGone = 1e30;
+  for (auto &[key, stain] : m_stains) {
+    if (stain.drawn) {
+      std::copy(eye, eye + 3, stain.from);
+      stain.missing = 0;
+      oldestDrawn = std::max(oldestDrawn, stain.age);
+      continue;
+    }
+    float to[3], ahead = 0;
+    for (int k = 0; k < 3; ++k)
+      to[k] = stain.hit.position[k] - eye[k], ahead += to[k] * forward[k];
+    const float distance = std::sqrt(distanceSquared(stain.hit.position, eye));
+    if (distanceSquared(eye, stain.from) < 96.f * 96.f && distance < 1500 && ahead > distance * .85f)
+      stain.missing += seconds;
+    else
+      stain.missing = 0;
+    if (stain.missing > kGone)
+      youngestGone = std::min(youngestGone, stain.age);
+  }
+  cleared = youngestGone < 1e30 && oldestDrawn < youngestGone;
+  if (cleared)
+    for (auto it = m_stains.begin(); it != m_stains.end();) {
+      if (!it->second.drawn) {
+        it = m_stains.erase(it);
+        continue;
+      }
+      it->second.sent = it->second.refused = false;
+      ++it;
+    }
+  for (auto &[key, stain] : m_stains)
+    stain.drawn = false;
+  for (auto &w : m_wounds)
+    w.age += seconds, w.since += seconds;
+  m_wounds.erase(std::remove_if(m_wounds.begin(), m_wounds.end(), [](const Wound &w) { return w.age > kWound; }),
+                 m_wounds.end());
+  for (auto &[key, stain] : m_stains) {
+    stain.age += seconds;
+    if (stain.sent || stain.refused)
+      continue;
+    const Wound *from = nullptr;
+    float best = kReach * kReach;
+    for (const auto &w : m_wounds) {
+      float off[3], ahead = 0;
+      for (int k = 0; k < 3; ++k)
+        off[k] = w.position[k] - stain.hit.position[k], ahead += off[k] * stain.hit.normal[k];
+      const float distance = distanceSquared(w.position, stain.hit.position);
+      if (std::fabs(ahead) > 4 && distance < best)
+        best = distance, from = &w;
+    }
+    if (!from && stain.age < kWait)
+      continue; // the wound's sprites may come a frame later
+    stain.sent = true;
+    Hit hit = stain.hit;
+    hit.settled = !from;
+    std::copy_n(from ? from->position : hit.position, 3, hit.origin);
+    if (from) {
+      // (The triangle's winding does not tell its front.)
+      float ahead = 0;
+      for (int k = 0; k < 3; ++k)
+        ahead += (from->position[k] - hit.position[k]) * hit.normal[k];
+      if (ahead < 0)
+        for (float &n : hit.normal)
+          n = -n;
+    } else {
+      // Seen from its front.
+      float ahead = 0;
+      for (int k = 0; k < 3; ++k)
+        ahead += (eye[k] - hit.position[k]) * hit.normal[k];
+      if (ahead < 0)
+        for (float &n : hit.normal)
+          n = -n;
+    }
+    hit.seed = uint32_t(key ^ key >> 32) | 1;
+    out.push_back(hit);
+  }
+  return out;
+}
+
+void BloodTracker::refuse(uint64_t key) {
+  std::lock_guard<std::mutex> lock(m_mutex);
+  if (const auto found = m_stains.find(key); found != m_stains.end())
+    found->second.refused = true;
+}
+void BloodTracker::clear() {
+  std::lock_guard<std::mutex> lock(m_mutex);
+  m_stains.clear();
+  m_wounds.clear();
+}
+size_t BloodTracker::size() const {
+  std::lock_guard<std::mutex> lock(m_mutex);
+  return m_stains.size();
+}
+
 bool emberMaterial(const char *name) {
   static const std::string prefixes = [] {
     const char *v = std::getenv("OPENREMIX_PROXY_FLOW_EMBERS");

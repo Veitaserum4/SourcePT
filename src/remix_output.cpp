@@ -6057,6 +6057,9 @@ struct PhysicsExports {
   PFN_remixapi_CreateExplosionEXT create = nullptr;
   PFN_remixapi_GetPhysicsStatisticsEXT statistics = nullptr;
   PFN_remixapi_EmitVolumeSourcesEXT emit = nullptr;
+  PFN_remixapi_CreateSplatterEXT splatter = nullptr;
+  PFN_remixapi_GetSplatterStateEXT splatterState = nullptr;
+  PFN_remixapi_ClearSplattersEXT clearSplatters = nullptr;
 };
 const PhysicsExports &physicsExports() {
   static const PhysicsExports exports = [] {
@@ -6077,6 +6080,14 @@ const PhysicsExports &physicsExports() {
     if (!GetEnvironmentVariableA("OPENREMIX_PROXY_FLOW_SPRITES", sprites, sizeof(sprites)) || sprites[0] != '0')
       e.emit = reinterpret_cast<PFN_remixapi_EmitVolumeSourcesEXT>(
           reinterpret_cast<void *>(GetProcAddress(runtime, "remixapi_EmitVolumeSourcesEXT")));
+    if (!GetEnvironmentVariableA("OPENREMIX_PROXY_BLOOD", v, sizeof(v)) || v[0] != '0') {
+      e.splatter = reinterpret_cast<PFN_remixapi_CreateSplatterEXT>(
+          reinterpret_cast<void *>(GetProcAddress(runtime, "remixapi_CreateSplatterEXT")));
+      e.splatterState = reinterpret_cast<PFN_remixapi_GetSplatterStateEXT>(
+          reinterpret_cast<void *>(GetProcAddress(runtime, "remixapi_GetSplatterStateEXT")));
+      e.clearSplatters = reinterpret_cast<PFN_remixapi_ClearSplattersEXT>(
+          reinterpret_cast<void *>(GetProcAddress(runtime, "remixapi_ClearSplattersEXT")));
+    }
     if (!e.capabilities || !e.create)
       e = {};
     return e;
@@ -6097,6 +6108,38 @@ std::atomic<bool> g_waterSplashes{false}; // the runtime takes them (WATER_SPLAS
 #define REMIXAPI_PHYSICS_WATER_SPLASHES_EXT 0x8u
 #define REMIXAPI_VOLUME_SOURCE_SPLASH_EXT 0x8u
 #endif
+// Blood: the engine's stains on the world are the runtime's to throw, run and
+// dry (SPLATTERS); OPENREMIX_PROXY_BLOOD=0: the engine's own.
+physics_effects::BloodTracker g_blood;
+std::atomic<bool> g_bloodReplaced{false};
+std::map<uint64_t, remixapi_SplatterHandleEXT> g_bloodPending; // Present's thread: by the tracker's key
+uint64_t g_bloodHits = 0, g_bloodRefused = 0;
+std::atomic<size_t> g_bloodPagePictures{0};
+// The blood among the pictures a decal material draws: its rectangles of a
+// page the engine batches decals in, or all of a texture. Render thread.
+const std::vector<physics_effects::BloodPicture> &bloodPictures(const std::string &material) {
+  static std::map<std::string, std::vector<physics_effects::BloodPicture>> pages, whole;
+  static bool read = false;
+  static const std::vector<physics_effects::BloodPicture> none;
+  if (!read) {
+    read = true;
+    for (const auto &[stem, count] : {std::pair{"decals/blood", 8}, {"decals/yblood", 6}, {"decals/flesh/blood", 5}})
+      for (int i = 1; i <= count; ++i) {
+        const std::string name = stem + std::to_string(i) + "_subrect";
+        physics_effects::BloodPicture picture;
+        std::string page;
+        if (physics_effects::bloodDecalMaterial(name.c_str(), &picture.yellow) &&
+            bsp::subRectMaterial(name, page, picture.low, picture.high))
+          pages[page].push_back(picture), ++g_bloodPagePictures;
+      }
+  }
+  if (const auto found = pages.find(material); found != pages.end())
+    return found->second;
+  physics_effects::BloodPicture picture;
+  if (!physics_effects::bloodDecalMaterial(material.c_str(), &picture.yellow))
+    return none;
+  return whole.try_emplace(material, 1, picture).first->second;
+}
 std::atomic<bool> g_flowFires{false};
 bool flowFires() { return g_flowFires.load(std::memory_order_relaxed); }
 // This frame's replaced sprites as volume sources, sent at Present.
@@ -6632,6 +6675,9 @@ bool submitParticles(const Draw &d, ParticleKind kind, uint64_t viewKey, const f
     if (g_waterSplashes.load(std::memory_order_relaxed) &&
         physics_effects::splashMaterial(engine_materials::currentName()))
       g_splashes.note(physics_effects::spriteSources(expanded.data(), count, cameraToWorld, float(result.gain), false, true));
+    if (g_bloodReplaced.load(std::memory_order_relaxed) &&
+        physics_effects::bloodSpriteMaterial(engine_materials::currentName()))
+      g_blood.noteSprites(physics_effects::spriteSources(expanded.data(), count, cameraToWorld, float(result.gain), false, true));
     // A steady fire's flames, and its smoke, likewise (FireTracker).
     if (flowFires()) {
       const char *name = engine_materials::currentName();
@@ -7035,6 +7081,60 @@ const void *shardTexture(const std::string &mask, const std::string &glass, cons
 // A ShatteredGlass edge piece's quads, each drawn with its composed texture
 // (shardTexture). False when the draw is not quads of the two coordinate sets.
 void onDraw(const Draw &d);
+
+// The triangles of a world decal draw that are not blood the runtime shows.
+// False: it has none of that.
+bool withoutBlood(const Draw &d, std::vector<uint32_t> &rest) {
+  const auto &bound = engine_materials::bound();
+  // (Bound last may be the page itself, or any rectangle of it.)
+  std::string name = engine_materials::currentName();
+  if (bound.subRect) {
+    float low[2], high[2];
+    static std::map<std::string, std::string> pageOf;
+    const auto [found, added] = pageOf.try_emplace(name);
+    if (added)
+      bsp::subRectMaterial(name, found->second, low, high);
+    name = found->second;
+  }
+  const auto &pictures = bloodPictures(name);
+  if (pictures.empty() || d.type != D3DPT_TRIANGLELIST || !d.indices.data)
+    return false;
+  const auto *pos = findElement(d.elements, D3DDECLUSAGE_POSITION, 0);
+  const auto *tex = findElement(d.elements, D3DDECLUSAGE_TEXCOORD, 0);
+  if (!pos || !tex || pos->Type != D3DDECLTYPE_FLOAT3 || tex->Type < D3DDECLTYPE_FLOAT2 || tex->Type > D3DDECLTYPE_FLOAT4)
+    return false;
+  const auto &ps = d.streams[pos->Stream], &ts = d.streams[tex->Stream];
+  if (!ps.data || !ts.data)
+    return false;
+  rest.clear();
+  const size_t wide = d.indices.is32 ? 4 : 2;
+  bool any = false;
+  for (uint32_t t = 0; t < d.primCount; ++t) {
+    uint32_t index[3] = {};
+    float position[3][3], uv[3][2];
+    bool read = true;
+    for (int c = 0; c < 3 && read; ++c) {
+      const size_t at = (size_t(d.startIndex) + t * 3 + c) * wide;
+      if (!(read = at + wide <= d.indices.size))
+        break;
+      std::memcpy(&index[c], d.indices.data + at, wide);
+      const int64_t vertex = int64_t(d.baseVertex) + index[c];
+      const size_t p = size_t(ps.offset) + size_t(vertex) * ps.stride + pos->Offset,
+                   u = size_t(ts.offset) + size_t(vertex) * ts.stride + tex->Offset;
+      if (!(read = vertex >= 0 && p + 12 <= ps.size && u + 8 <= ts.size))
+        break;
+      std::memcpy(position[c], ps.data + p, 12);
+      std::memcpy(uv[c], ts.data + u, 8);
+    }
+    if (!read)
+      return false;
+    if (g_blood.note(position, uv, pictures))
+      any = true;
+    else
+      rest.insert(rest.end(), index, index + 3);
+  }
+  return any;
+}
 bool drawShardQuads(const Draw &d, const std::string &mask, const std::string &glass) {
   const auto *maskCoord = findElement(d.elements, D3DDECLUSAGE_TEXCOORD, 0);
   const auto *glassCoord = findElement(d.elements, D3DDECLUSAGE_TEXCOORD, 2);
@@ -8301,6 +8401,28 @@ void onDraw(const Draw &d) {
     ++g_stats.decalNotItsBlend;
   const bool decal = decalKind == kDecalAlpha || decalKind == kDecalMod2x || decalKind == kDecalMultiply;
   const bool lifted = decalKind != kDecalNone;
+  // Blood on the world: the runtime's (g_blood). One draw holds many stains,
+  // and bullet holes with them: the rest of it is drawn without the blood.
+  static bool bloodless = false; // this is that rest
+  if (decal && !bloodless && g_worldLists > 0 && g_portalWorldLists == 0 && d.mainTarget && bound.known &&
+      g_bloodReplaced.load(std::memory_order_relaxed)) {
+    static std::vector<uint32_t> rest;
+    if (withoutBlood(d, rest)) {
+      if (rest.empty())
+        return;
+      Draw left = d;
+      left.indices.data = reinterpret_cast<const uint8_t *>(rest.data());
+      left.indices.size = uint32_t(rest.size() * 4);
+      left.indices.is32 = true;
+      left.indices.dynamic = true;
+      left.startIndex = 0;
+      left.primCount = uint32_t(rest.size() / 3);
+      bloodless = true;
+      onDraw(left);
+      bloodless = false;
+      return;
+    }
+  }
   if (decal && !(categories & kDecalCategories))
     categories |= REMIXAPI_INSTANCE_CATEGORY_BIT_DECAL_STATIC;
   // Dev aid (OPENREMIX_PROXY_DUMP_DECALS=1): each blended or depth-biased
@@ -10475,6 +10597,66 @@ void discardFrame() {
 
 void onPresent();
 
+// Each Present: the engine's new blood stains become the runtime's, and what
+// became of the last ones is asked.
+void serviceBlood(const PhysicsExports &physics, bool offered, const float *view, const float *projection) {
+  const bool replaced = offered && physics.splatter && physics.splatterState && physics.clearSplatters;
+  const bool before = g_bloodReplaced.exchange(replaced, std::memory_order_relaxed);
+  static std::string map;
+  const bool another = map != bsp::mapName();
+  if (before != replaced || another) {
+    map = bsp::mapName();
+    g_blood.clear();
+    g_bloodPending.clear();
+    if (physics.clearSplatters)
+      physics.clearSplatters();
+  }
+  if (!replaced || !view || !projection)
+    return;
+  for (auto it = g_bloodPending.begin(); it != g_bloodPending.end();) {
+    uint32_t state = REMIXAPI_SPLATTER_PENDING_EXT;
+    if (physics.splatterState(it->second, &state) == REMIXAPI_ERROR_CODE_SUCCESS && state != REMIXAPI_SPLATTER_PENDING_EXT) {
+      if (state == REMIXAPI_SPLATTER_FAILED_EXT) {
+        g_blood.refuse(it->first);
+        ++g_bloodRefused;
+      }
+      it = g_bloodPending.erase(it);
+    } else
+      ++it;
+  }
+  float eye[3], forward[3];
+  const float side = projection[11] < 0 ? -1.f : 1.f;
+  for (int i = 0; i < 3; ++i) {
+    eye[i] = -(view[12] * view[i * 4] + view[13] * view[i * 4 + 1] + view[14] * view[i * 4 + 2]);
+    forward[i] = side * view[i * 4 + 2];
+  }
+  bool cleared = false;
+  const auto hits = g_blood.update(g_frameIntervalMs / 1000, eye, forward, cleared);
+  if (cleared) {
+    g_bloodPending.clear();
+    physics.clearSplatters();
+  }
+  for (const auto &h : hits) {
+    remixapi_SplatterInfoEXT s = {};
+    s.sType = REMIXAPI_STRUCT_TYPE_SPLATTER_INFO_EXT;
+    s.flags = h.settled ? REMIXAPI_SPLATTER_SETTLED_EXT : 0;
+    s.position = {h.position[0], h.position[1], h.position[2]};
+    s.normal = {h.normal[0], h.normal[1], h.normal[2]};
+    s.origin = {h.origin[0], h.origin[1], h.origin[2]};
+    s.radius = h.radius;
+    s.amount = 1;
+    // The colours of the engine's own (decals/blood*, decals/yblood*), linear.
+    s.thinColor = h.yellow ? remixapi_Float3D{.8f, .62f, .1f} : remixapi_Float3D{.25f, .003f, .0028f};
+    s.deepColor = h.yellow ? remixapi_Float3D{.55f, .38f, .03f} : remixapi_Float3D{.042f, .0004f, .0004f};
+    s.seed = h.seed;
+    remixapi_SplatterHandleEXT handle = 0;
+    if (physics.splatter(&s, &handle) == REMIXAPI_ERROR_CODE_SUCCESS)
+      g_bloodPending[h.key] = handle, ++g_bloodHits;
+    else
+      g_blood.refuse(h.key);
+  }
+}
+
 // Each Present, with the frame's engine lights: the explosions the tracker
 // confirms become the runtime's (CreateExplosionEXT). The request file
 // shaderapi_proxy_physics.request writes the tracker's last decisions to
@@ -10508,6 +10690,7 @@ void servicePhysicsEffects(const engine_lights::Snapshot *lights, const float *v
     if (!struck.empty() && physics.emit(struck.data(), uint32_t(struck.size())) == REMIXAPI_ERROR_CODE_SUCCESS)
       g_splashesSent += struck.size();
   }
+  serviceBlood(physics, (caps.flags & REMIXAPI_PHYSICS_SPLATTERS_EXT) != 0, view, projection);
   static const bool firesAllowed = [] {
     char v[8] = {};
     return !GetEnvironmentVariableA("OPENREMIX_PROXY_FLOW_FIRES", v, sizeof(v)) || v[0] != '0';
@@ -10586,6 +10769,10 @@ void servicePhysicsEffects(const engine_lights::Snapshot *lights, const float *v
     fprintf(out, "physics effects at frame %llu: %s, %u confirmed; %u sources sent, %u sprites dropped outside the particle path%s; this frame's dlights:\n",
             static_cast<unsigned long long>(g_frame), active ? "Flow on" : "Flow off", g_explosions.confirmed(),
             g_stats.flowSources.load(), g_stats.flowSpritesDropped.load(), physics.emit ? "" : " (no EmitVolumeSourcesEXT)");
+    fprintf(out, "blood: %s (calls %d, offered %d) | stains %zu, sent %llu, refused %llu, waiting %zu | pictures on the decals' page %zu\n",
+            g_bloodReplaced.load() ? "the runtime's" : "the engine's", int(physics.splatter && physics.splatterState && physics.clearSplatters),
+            int((caps.flags & REMIXAPI_PHYSICS_SPLATTERS_EXT) != 0), g_blood.size(), static_cast<unsigned long long>(g_bloodHits),
+            static_cast<unsigned long long>(g_bloodRefused), g_bloodPending.size(), g_bloodPagePictures.load());
     for (const auto &d : samples)
       fprintf(out, "  dlight %016llX at (%.0f %.0f %.0f) radius %.0f colour %.2f %.2f %.2f%s\n",
               static_cast<unsigned long long>(d.hash), d.position[0], d.position[1], d.position[2], d.radius,

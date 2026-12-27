@@ -23,6 +23,7 @@
 #include "particles.h"
 
 #include <cstdint>
+#include <map>
 #include <mutex>
 #include <string>
 #include <vector>
@@ -98,6 +99,63 @@ private:
   std::mutex m_mutex;
   std::vector<SpriteSource> m_sprites;
   std::vector<Place> m_places;
+};
+
+// decals/blood*, decals/yblood*, decals/flesh/blood*, decals/bloodyflesh/blood*
+// (or OPENREMIX_PROXY_BLOOD_DECALS's prefixes): the stains the engine paints
+// where blood strikes; yellow: an alien's.
+bool bloodDecalMaterial(const char *name, bool *yellow = nullptr);
+// effects/blood*, particle/blood*, sprites/blood*: what flies from the wound.
+bool bloodSpriteMaterial(const char *name);
+// A stain's picture within the texture it is drawn with (all of it, or a
+// rectangle of the page the engine batches its decals in), in its coordinates.
+struct BloodPicture {
+  float low[2] = {0, 0}, high[2] = {1, 1};
+  bool yellow = false;
+};
+// The engine's blood stains, seen in the triangles that draw them each frame:
+// each new one is a hit, from the wound whose sprites were seen a moment ago,
+// or, without any, one that was there before it came into view.
+class BloodTracker {
+public:
+  struct Hit {
+    uint64_t key = 0;
+    float position[3] = {}, normal[3] = {}, origin[3] = {};
+    float radius = 0; // units, half the picture's size
+    bool yellow = false, settled = false;
+    uint32_t seed = 0;
+  };
+  // A triangle of a decal. True: it is blood that the runtime shows instead.
+  bool note(const float (&position)[3][3], const float (&uv)[3][2], const std::vector<BloodPicture> &pictures);
+  void noteSprites(const std::vector<SpriteSource> &sprites);
+  // Each Present in which the world was drawn from `eye` along `forward`: the
+  // new hits. cleared: the engine's stains went at once (its decals were
+  // cleared); those made since are hits again, there before.
+  std::vector<Hit> update(double seconds, const float eye[3], const float forward[3], bool &cleared);
+  // The runtime could not place a hit: its stain is the engine's to draw.
+  void refuse(uint64_t key);
+  void clear();
+  size_t size() const;
+  static constexpr double kWound = .5, kWait = .07; // s: a wound's sprites count; a stain waits for them
+  static constexpr double kGone = .12;              // s: a stain in plain view and not drawn is gone
+  static constexpr float kReach = 500;              // units, from the wound to the stain
+
+private:
+  struct Stain {
+    Hit hit;
+    double age = 0;
+    bool sent = false, refused = false;
+    bool drawn = true;       // this frame
+    float from[3] = {};      // the eye it was last drawn for
+    double missing = 0;      // seconds it was not, though it lies in view as it did then
+  };
+  struct Wound {
+    float position[3] = {};
+    double age = 0, since = 0; // since its first sprite, and its last
+  };
+  mutable std::mutex m_mutex;
+  std::map<uint64_t, Stain> m_stains;
+  std::vector<Wound> m_wounds;
 };
 
 struct Settings {
