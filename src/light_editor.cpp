@@ -67,6 +67,8 @@ struct ImGuiApi {
   int (*beginPanel)(const char *, int) = nullptr;
   void (*endPanel)() = nullptr;
   int (*optionCheckbox)(const char *, int *) = nullptr;
+  int (*optionSliderFloat)(const char *, float *, float, float, const char *) = nullptr;
+  int (*optionColorEdit3)(const char *, float *) = nullptr;
 
   bool load(HMODULE runtime) {
     bool ok = true;
@@ -109,6 +111,13 @@ struct ImGuiApi {
     get(beginPanel, "remixapi_imgui_BeginPanel");
     get(endPanel, "remixapi_imgui_EndPanel");
     get(optionCheckbox, "remixapi_imgui_OptionCheckbox");
+    get(optionSliderFloat, "remixapi_imgui_OptionSliderFloat");
+    get(optionColorEdit3, "remixapi_imgui_OptionColorEdit3");
+    // (An older runtime's plain ones.)
+    if (!optionSliderFloat)
+      optionSliderFloat = sliderFloat;
+    if (!optionColorEdit3)
+      optionColorEdit3 = colorEdit3;
     if (!beginPanel || !endPanel)
       beginPanel = nullptr, endPanel = nullptr;
     return required;
@@ -200,6 +209,42 @@ std::atomic<bool> g_particleLights{false}; // off until the tab turns them on
 std::atomic<bool> g_toPbr{true}, g_roughnessOverride{false}, g_metallicOverride{false};
 std::atomic<int> g_roughness{50}, g_metallic{0};
 std::atomic<uint32_t> g_pbrRevision{0};
+// Fire, smoke and steam: switches (0, 1) and amounts (in hundredths), by the
+// name they are saved with and the runtime's setting they are, if any.
+struct EffectOption {
+  const char *name, *key, *label, *tip;
+  float standard, most; // most 0: a switch
+  std::atomic<int> value;
+  bool told = false;
+  EffectOption(const char *name, const char *key, const char *label, const char *tip, float standard, float most)
+      : name(name), key(key), label(label), tip(tip), standard(standard), most(most), value(initial()) {}
+  int initial() const { return int(std::lround(standard * (most > 0 ? 100 : 1))); }
+};
+enum { kExplosions, kFires, kSteam, kWaterSteam, kPush, kSmokeThickness, kSmokeRed, kSmokeGreen, kSmokeBlue,
+       kSteamThickness, kFireHeat, kFireBrightness, kFireLight, kEffectOptions };
+#define FLOW_KEY(name) "rtx.native.physics.flow." name
+EffectOption g_effects[kEffectOptions] = {
+    {"flow_explosions", nullptr, "Explosions", "Off: the game's own sprites.", 1, 0},
+    {"flow_fires", FLOW_KEY("fire.enabled"), "Fires",
+     "Burning props and characters, campfires, vFire. Off: the game's own sprites.", 1, 0},
+    {"flow_steam", FLOW_KEY("vapour.enabled"), "Steam and light smoke",
+     "Pipes, chimneys, smoke grenades, dust. Off: the game's own sprites.", 1, 0},
+    {"flow_water_steam", FLOW_KEY("waterSteam"), "Water throws steam",
+     "Blasts under water throw up a plume, and fire that meets water goes out in steam.", 1, 0},
+    {"flow_push", FLOW_KEY("push"), "Things push smoke",
+     "Props, people, the player, explosions and shots move smoke and fire; 0: nothing does.", 1, 4},
+    {"flow_smoke_thickness", FLOW_KEY("smokeDensity"), "Smoke thickness", "Of explosions and fires.", 3.5f, 10},
+    {"flow_smoke_red", FLOW_KEY("smokeColor.r"), nullptr, nullptr, .38f, 1},
+    {"flow_smoke_green", FLOW_KEY("smokeColor.g"), nullptr, nullptr, .35f, 1},
+    {"flow_smoke_blue", FLOW_KEY("smokeColor.b"), nullptr, nullptr, .31f, 1},
+    {"flow_steam_thickness", FLOW_KEY("vapour.density"), "Steam thickness", nullptr, 3, 10},
+    {"flow_fire_heat", FLOW_KEY("fire.glow"), "Flame heat", "How hot flames look: dim red to bright yellow.", 1.15f, 2},
+    {"flow_fire_brightness", FLOW_KEY("emissionScale"), "Fire brightness", nullptr, 40, 200},
+    {"flow_fire_light", FLOW_KEY("lightScale"), "Light on the scene",
+     "How much a fire or a blast lights what is around it.", 1, 4},
+};
+#undef FLOW_KEY
+std::atomic<bool> g_effectsAvailable{false};
 std::once_flag g_optionsRead;
 bool g_particleLightsForcedOff = false;
 std::filesystem::path optionsFile() { return lightsDirectory().parent_path() / L"options.txt"; }
@@ -227,6 +272,10 @@ void readOptions() {
         g_roughness = std::clamp(value, 0, 100);
       else if (std::strcmp(name, "metallic") == 0)
         g_metallic = std::clamp(value, 0, 100);
+      else
+        for (auto &option : g_effects)
+          if (std::strcmp(name, option.name) == 0)
+            option.value = std::clamp(value, 0, option.most > 0 ? int(option.most * 100) : 1);
     std::fclose(f);
   });
 }
@@ -242,6 +291,8 @@ bool saveOptions() {
                "metallic_override %d\nmetallic %d\n",
                g_particleLights.load() ? 1 : 0, g_toPbr.load() ? 1 : 0, g_roughnessOverride.load() ? 1 : 0,
                g_roughness.load(), g_metallicOverride.load() ? 1 : 0, g_metallic.load());
+  for (const auto &option : g_effects)
+    std::fprintf(f, "%s %d\n", option.name, option.value.load());
   std::fclose(f);
   return true;
 }
@@ -298,7 +349,7 @@ void drawMaterialOptions() {
       if (!on)
         continue;
       float value = o.value.load() / 100.0f;
-      if (g_ui.sliderFloat(o.slider, &value, 0, 1, "%.2f")) {
+      if (g_ui.optionSliderFloat(o.slider, &value, 0, 1, "%.2f")) {
         const int hundredths = std::clamp(int(std::lround(value * 100)), 0, 100);
         changed |= o.value.exchange(hundredths) != hundredths;
       }
@@ -309,6 +360,56 @@ void drawMaterialOptions() {
     if (!saveOptions())
       g_status = "could not write " + optionsFile().string();
   }
+}
+
+// The Fire, smoke and steam section. (How fine it is, the runtime's own panel
+// says: that is the machine's to decide, not the game's.)
+void drawEffectOptions() {
+  readOptions();
+  if (!g_effectsAvailable.load(std::memory_order_relaxed)) {
+    g_ui.textWrapped("The game's own sprites: the runtime does not simulate fire and smoke\n"
+                     "(Sky & effects, Physics), or cannot here.");
+    return;
+  }
+  const auto checkbox = g_ui.optionCheckbox ? g_ui.optionCheckbox : g_ui.checkbox;
+  bool changed = false;
+  const auto set = [&](EffectOption &option, int value) {
+    if (option.value.exchange(value) != value)
+      option.told = false, changed = true;
+  };
+  const auto tip = [&](const char *text) {
+    if (text && g_ui.isItemHovered(0))
+      g_ui.setTooltip(text);
+  };
+  for (int i = 0; i < kEffectOptions; ++i) {
+    auto &option = g_effects[i];
+    if (i == kSmokeRed) {
+      float colour[3];
+      for (int k = 0; k < 3; ++k)
+        colour[k] = g_effects[kSmokeRed + k].value.load() / 100.0f;
+      if (g_ui.optionColorEdit3("Smoke colour", colour))
+        for (int k = 0; k < 3; ++k)
+          set(g_effects[kSmokeRed + k], std::clamp(int(std::lround(colour[k] * 100)), 0, 100));
+      tip("Of explosions and fires. Too dark, and the smoke loses its shape.");
+    }
+    if (!option.label)
+      continue;
+    if (option.most > 0) {
+      float value = option.value.load() / 100.0f;
+      if (g_ui.optionSliderFloat(option.label, &value, 0, option.most, "%.2f"))
+        set(option, std::clamp(int(std::lround(value * 100)), 0, int(option.most * 100)));
+    } else {
+      int on = option.value.load();
+      if (checkbox(option.label, &on))
+        set(option, on != 0);
+    }
+    tip(option.tip);
+  }
+  if (g_ui.button("Defaults", 0, 0))
+    for (auto &option : g_effects)
+      set(option, option.initial());
+  if (changed && !saveOptions())
+    g_status = "could not write " + optionsFile().string();
 }
 
 std::filesystem::path mapFile(const std::string &map) {
@@ -745,6 +846,9 @@ void drawPanel(void *) {
   if (beginSection("Materials"))
     drawMaterialOptions();
   endSection();
+  if (beginSection("Fire, smoke and steam"))
+    drawEffectOptions();
+  endSection();
   if (beginSection("Map lights"))
     drawMapLights();
   endSection();
@@ -845,6 +949,36 @@ bool particleLights() {
   readOptions();
   return g_particleLights.load(std::memory_order_relaxed) && !g_particleLightsForcedOff;
 }
+
+EffectOptions effectOptions() {
+  readOptions();
+  EffectOptions o;
+  o.explosions = g_effects[kExplosions].value.load(std::memory_order_relaxed) != 0;
+  o.fires = g_effects[kFires].value.load(std::memory_order_relaxed) != 0;
+  o.steam = g_effects[kSteam].value.load(std::memory_order_relaxed) != 0;
+  return o;
+}
+
+bool takeSetting(std::string &key, std::string &value) {
+  readOptions();
+  std::lock_guard<std::mutex> lock(g_lock);
+  for (auto &option : g_effects) {
+    if (!option.key || option.told)
+      continue;
+    option.told = true;
+    char text[32];
+    if (option.most > 0)
+      std::snprintf(text, sizeof(text), "%.2f", option.value.load() / 100.0);
+    else
+      std::snprintf(text, sizeof(text), "%d", option.value.load());
+    key = option.key;
+    value = text;
+    return true;
+  }
+  return false;
+}
+
+void setEffectsAvailable(bool available) { g_effectsAvailable.store(available, std::memory_order_relaxed); }
 
 bool edited(uint64_t hash, LightParams &out, uint64_t &revision) {
   std::lock_guard<std::mutex> lock(g_lock);

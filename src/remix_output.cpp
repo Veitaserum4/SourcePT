@@ -11498,7 +11498,10 @@ void servicePhysicsEffects(const engine_lights::Snapshot *lights, const float *v
   caps.sType = REMIXAPI_STRUCT_TYPE_PHYSICS_CAPABILITIES_EXT;
   const bool active = physics.capabilities(&caps) == REMIXAPI_ERROR_CODE_SUCCESS &&
                       (caps.flags & REMIXAPI_PHYSICS_FLOW_VOLUMES_EXT);
-  g_flowActive.store(active, std::memory_order_relaxed);
+  // (The plugin tab's switches: which of the game's effects are the runtime's.)
+  light_editor::setEffectsAvailable(active);
+  const auto chosen = light_editor::effectOptions();
+  g_flowActive.store(active && chosen.explosions, std::memory_order_relaxed);
   const bool splashes = physics.emit && (caps.flags & REMIXAPI_PHYSICS_WATER_SPLASHES_EXT);
   g_waterSplashes.store(splashes, std::memory_order_relaxed);
   if (splashes) {
@@ -11521,7 +11524,7 @@ void servicePhysicsEffects(const engine_lights::Snapshot *lights, const float *v
     char v[8] = {};
     return !GetEnvironmentVariableA("OPENREMIX_PROXY_FLOW_FIRES", v, sizeof(v)) || v[0] != '0';
   }();
-  const bool fires = active && firesAllowed && physics.emit && (caps.flags & REMIXAPI_PHYSICS_FLAME_SOURCES_EXT);
+  const bool fires = active && chosen.fires && firesAllowed && physics.emit && (caps.flags & REMIXAPI_PHYSICS_FLAME_SOURCES_EXT);
   if (!fires && flowFires())
     g_fires.clear();
   g_flowFires.store(fires, std::memory_order_relaxed);
@@ -11529,7 +11532,7 @@ void servicePhysicsEffects(const engine_lights::Snapshot *lights, const float *v
     char v[8] = {};
     return !GetEnvironmentVariableA("OPENREMIX_PROXY_FLOW_STEAM", v, sizeof(v)) || v[0] != '0';
   }();
-  const bool steam = active && steamAllowed && physics.emit && (caps.flags & REMIXAPI_PHYSICS_VAPOUR_SOURCES_EXT);
+  const bool steam = active && chosen.steam && steamAllowed && physics.emit && (caps.flags & REMIXAPI_PHYSICS_VAPOUR_SOURCES_EXT);
   if (!steam && flowSteam())
     g_steam.clear();
   g_flowSteam.store(steam, std::memory_order_relaxed);
@@ -11613,7 +11616,7 @@ void servicePhysicsEffects(const engine_lights::Snapshot *lights, const float *v
       g_stats.flowSources += uint32_t(g_volumeSources.size());
     g_volumeSources.clear();
   }
-  if (active)
+  if (active && chosen.explosions)
     for (const auto &e : confirmed) {
       remixapi_ExplosionInfoEXT info = {};
       info.sType = REMIXAPI_STRUCT_TYPE_EXPLOSION_INFO_EXT;
@@ -12660,6 +12663,8 @@ void onPresent() {
       static const float lightScale = envScale("OPENREMIX_PROXY_LIGHT_SCALE", 1.0f);
       static const float sunScale = envScale("OPENREMIX_PROXY_SUN_SCALE", 1.0f);
       light_editor::sync(lightScale, sunScale);
+      for (std::string key, value; light_editor::takeSetting(key, value);)
+        g_api.SetConfigVariable(key.c_str(), value.c_str());
     }
     // Dlights the engine also handed to a model (SetLight): one light.
     // Likewise a projected texture (the flashlight) given to the models in

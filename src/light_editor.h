@@ -15,8 +15,8 @@
 //
 // The tab (named "SourcePT" where the runtime lets a plugin name it, and
 // "Plugin" in older ones) is in sections, the runtime's panels where it has
-// them for a plugin: Lighting and Materials hold the wrapper's options
-// (particleLights, pbrOptions; saved as they change, to openremix/options.txt
+// them for a plugin: Lighting, Materials and Fire, smoke and steam hold the
+// wrapper's options (particleLights, pbrOptions, effectOptions; saved as they change, to openremix/options.txt
 // beside the lights directory), Map lights the editor.
 //
 // Everything but takeCommand and particleLights runs on the thread that presents (the light
@@ -64,6 +64,20 @@ struct PbrOptions {
   uint32_t revision = 0;
 };
 PbrOptions pbrOptions();
+
+// Any thread: which of the game's effects the runtime simulates in place of
+// their sprites (the tab's Fire, smoke and steam). Their look goes to the
+// runtime as its settings: takeSetting.
+struct EffectOptions {
+  bool explosions = true, fires = true, steam = true;
+};
+EffectOptions effectOptions();
+// The thread that presents: the next of the runtime's settings the tab holds
+// that it has yet to be told (all of them at first, over its profile's: the tab
+// is where they are set); false when none. available: whether the runtime
+// simulates any, for the tab to say so.
+bool takeSetting(std::string &key, std::string &value);
+void setEffectsAvailable(bool available);
 
 // Statistics thread: the editor's state (shaderapi_proxy_slots.txt).
 void dumpStatistics(FILE *out);
