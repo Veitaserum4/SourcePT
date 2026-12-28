@@ -4624,16 +4624,20 @@ bool build(const Bsp &bsp) {
   // behindOf: a 3D skybox geometry's counterpart for its pieces inside the
   // map's space (role 2), where the backdrop is on.
   std::unordered_map<const Geometry *, Geometry *> behindOf;
+  // terrain: the face at hand is a displacement, whose groups are the runtime's
+  // TERRAIN (waves break on that alone: waterShoreTerrain).
+  bool terrain = false;
   std::function<Geometry &(const float *, bool, int, bool, int)> groupFor =
       [&](const float *centroid, bool sky, int materialIndex, bool skybox, int role) -> Geometry & {
     // (The skybox's unlit faces are lit by the path tracer, as its props: PropPart::skyMaterial.)
     if (skybox)
       materialIndex = litMaterial(materialIndex);
     const auto &m = g_world.materials[materialIndex];
+    const uint32_t categories = m.categories | (terrain ? uint32_t(REMIXAPI_INSTANCE_CATEGORY_BIT_TERRAIN) : 0u);
     std::array<int32_t, 6> key = {int32_t(std::floor(centroid[0] / kCell)), int32_t(std::floor(centroid[1] / kCell)),
                                   int32_t(std::floor(centroid[2] / kCell)),
                                   int32_t(sky) | (skybox ? 2 : 0) | (m.noCull ? 4 : 0) | role << 3,
-                                  m.alphaTest ? m.alphaRef + 1 : 0, int32_t(m.categories)};
+                                  m.alphaTest ? m.alphaRef + 1 : 0, int32_t(categories)};
     auto &group = g_world.groups[key];
     if (!group.id) {
       group.sky = sky;
@@ -4642,7 +4646,7 @@ bool build(const Bsp &bsp) {
       group.noCull = m.noCull;
       group.alphaTest = m.alphaTest;
       group.alphaRef = m.alphaRef;
-      group.categories = m.categories;
+      group.categories = categories;
       group.id = XXH3_64bits_withSeed(key.data(), sizeof(key), 0x6273707764ull) | 1;
     }
     Geometry &geometry = group.surfaces[uint32_t(materialIndex)];
@@ -4991,6 +4995,7 @@ bool build(const Bsp &bsp) {
       }
     };
 
+    terrain = face.dispInfo >= 0 && !sky && !skyboxFace;
     if (face.dispInfo >= 0 && dispInfos && size_t(face.dispInfo) < dispInfoCount && corners.size() == 4) {
       // Displacement: a (2^power+1)^2 grid over the face, offset per vertex;
       // the corners start at the one nearest the displacement's start.

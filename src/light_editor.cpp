@@ -228,7 +228,7 @@ struct EffectOption {
 };
 enum { kSimulate, kExplosions, kFires, kSteam, kWaterSteam, kPush, kCollide, kSmokeThickness, kSmokeRed, kSmokeGreen,
        kSmokeBlue, kSteamThickness, kFireHeat, kFireBrightness, kFireLight,
-       kWater, kWaveStrength, kWaveDamping, kFoam, kSpray, kSurf, kWade,
+       kWater, kWaveStrength, kWaveDamping, kFoam, kSpray, kSurf, kSurfTerrain, kWade,
        kBlood, kBloodAmount, kBloodDry, kBloodRun, kBloodFly, kEffectOptions };
 #define FLOW_KEY(name) "rtx.native.physics.flow." name
 #define TRACE_KEY(name) "rtx.native.pathtrace." name
@@ -261,7 +261,9 @@ EffectOption g_effects[kEffectOptions] = {
     {"water_foam", TRACE_KEY("waterFoam"), "Foam", nullptr, 1, 2, kWater},
     {"water_spray", TRACE_KEY("waterSpray"), "Spray", nullptr, 1, 2, kWater},
     {"water_beaches", TRACE_KEY("waterShore"), "Waves on beaches",
-     "How high the waves are that break where ground rises gently out of wide water; 0: none.", 1, 3, kWater},
+     "How high the waves are that break where terrain (displacements) rises gently out of wide water;\n"
+     "0: none. Pools and other brushwork have none.", 1, 3, kWater},
+    {"water_terrain", TRACE_KEY("waterShoreTerrain"), nullptr, nullptr, 1, 0, kWater}, // (not in the tab)
     {"water_player", TRACE_KEY("waterWavePlayer"), "The player makes waves",
      "The camera stands for the player: flying low over the water makes waves too.", 1, 0, kWater},
     {"blood", nullptr, "Blood splatter",
