@@ -238,6 +238,16 @@ int main() {
       t.noteFlames(spark(200 + 150.f * float(i), 12));
     t.update(.016, camera);
     require(!t.noteFlames(spark(1500, 12)), "A fire past the most was not drawn");
+    // Thrown: the smoke it left on its way is not drawn either, for a while.
+    t.clear();
+    for (int i = 0; i < 40; ++i)
+      t.noteFlames(spark(300 + 25.f * float(i), 12)), t.update(.016, camera);
+    const float left[3] = {320, 0, 60};
+    require(t.ownsSmoke(left), "A thrown fire's smoke was drawn");
+    for (int i = 0; i < 250; ++i)
+      t.noteFlames(spark(1275, 12)), t.update(.016, camera);
+    require(!t.ownsSmoke(left), "Smoke where a fire once passed was never drawn again");
+    require(flameMaterial("particle\\vfire\\vfire_flame"), "vFire's flames were not flames");
     // Small ones that never grow are the engine's soon.
     t.clear();
     for (int i = 0; i < 12; ++i)
@@ -556,6 +566,13 @@ int main() {
     hits.noteDust({dust});
     shots = hits.update(.02, camera);
     require(shots.empty(), "One hit was two shots");
+    // Another on the same place as the last one's puff goes: as many, but smaller.
+    dust.radius = 3;
+    hits.noteDust({dust});
+    require(hits.update(.05, camera).empty(), "A puff that grew was a shot");
+    dust.radius = 1.5f;
+    hits.noteDust({dust});
+    require(hits.update(.05, camera).size() == 1, "A second hit on one place was missed");
     dust.position[1] = 400;
     hits.noteDust({dust});
     shots = hits.update(.02, camera);

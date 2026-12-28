@@ -13,7 +13,7 @@ const char *const kDefaultPrefixes = "sprites/zerogxplode,sprites/fexplo,effects
 const char *const kDefaultSmoke = "particle/smokesprites,particle/particle_smokegrenade,particle/particle_noisesphere";
 const char *const kDefaultEmbers = "effects/fire_embers";
 const char *const kDefaultFlames = "particle/fire_burning_character/,particle/fire_particle_,particle/tinyfiresprites/,"
-                                   "particles/flamelet,particles/fire1,sprites/flamelet,sprites/flames1/,sprites/fire1,sprites/fire2";
+                                   "particle/vfire/,particles/flamelet,particles/fire1,sprites/flamelet,sprites/flames1/,sprites/fire1,sprites/fire2";
 const char *const kDefaultFireSmoke = "particle/smoke1/,particle/smoke2/,particle/vistasmokev1/";
 
 float distanceSquared(const float a[3], const float b[3]) {
@@ -512,6 +512,8 @@ bool flameMaterial(const char *name) {
   return matchesPrefixes(name, prefixes);
 }
 
+bool fireGlowMaterial(const char *name) { return matchesPrefixes(name, "sprites/light_ignorez"); }
+
 bool bodyFlameMaterial(const char *name) {
   return matchesPrefixes(name, "particle/fire_burning_character/fire_burning_character");
 }
@@ -904,6 +906,13 @@ bool FireTracker::ownsSmoke(const float p[3]) const {
         p[2] < f.high[2] + m_settings.smokeHeight)
       return true;
   }
+  // Where one was a moment ago: thrown, it leaves its smoke behind.
+  for (const auto &t : m_trail) {
+    const float d[2] = {p[0] - t.position[0], p[1] - t.position[1]};
+    if (d[0] * d[0] + d[1] * d[1] < t.reach * t.reach && p[2] > t.position[2] - t.reach &&
+        p[2] < t.position[2] + t.reach + m_settings.smokeHeight)
+      return true;
+  }
   return false;
 }
 
@@ -1052,6 +1061,28 @@ std::vector<FlameSource> FireTracker::update(double seconds, const Camera &camer
         if (flame.density > .05f)
           out.push_back(flame);
     }
+  for (auto &t : m_trail)
+    t.age += seconds;
+  m_trail.erase(std::remove_if(m_trail.begin(), m_trail.end(), [&](const Passed &t) { return t.age > s.trailSeconds; }),
+                m_trail.end());
+  for (const auto &f : m_fires) {
+    if (!f.shown || f.unseen > 0 || m_trail.size() >= 512)
+      continue;
+    Passed now;
+    for (int a = 0; a < 3; ++a) {
+      now.position[a] = f.centre(a);
+      now.reach = std::max(now.reach, (f.high[a] - f.low[a]) * .5f);
+    }
+    now.reach += s.smokeReach;
+    now.group = f.group;
+    // (Every so often, if it moves at all.)
+    const auto last = std::find_if(m_trail.rbegin(), m_trail.rend(), [&](const Passed &t) { return t.group == f.group; });
+    if (last != m_trail.rend() && distanceSquared(last->position, now.position) < s.smokeReach * s.smokeReach * .25f) {
+      last->age = 0;
+      continue;
+    }
+    m_trail.push_back(now);
+  }
   m_taken = taken;
   std::copy(camera.eye, camera.eye + 3, m_eye);
   return out;
@@ -1069,6 +1100,7 @@ void FireTracker::clear() {
   std::lock_guard<std::mutex> lock(m_mutex);
   m_sprites.clear();
   m_fires.clear();
+  m_trail.clear();
   m_taken = 0;
 }
 
@@ -1135,7 +1167,7 @@ std::vector<Shot> ShotTracker::update(double seconds, const Camera &camera) {
   std::lock_guard<std::mutex> lock(m_mutex);
   std::vector<Shot> shots;
   for (auto &p : m_places)
-    p.before = p.young, p.young = 0, p.since += seconds, p.unseen += seconds;
+    p.before = p.young, p.young = 0, p.since += seconds, p.unseen += seconds, p.smallestBefore = p.smallest, p.smallest = 1e30f;
   for (const auto &d : m_dust) {
     auto at = std::find_if(m_places.begin(), m_places.end(), [&](const Place &p) {
       return distanceSquared(p.position, d.position) < kReach * kReach;
@@ -1149,11 +1181,13 @@ std::vector<Shot> ShotTracker::update(double seconds, const Camera &camera) {
     }
     at->unseen = 0;
     ++at->young;
+    at->smallest = std::min(at->smallest, d.radius);
   }
   m_dust.clear();
   for (auto &p : m_places) {
-    // More of them than the frame before: something struck here.
-    if (p.young <= p.before || p.since < .04 || shots.size() >= 16)
+    // More of them than the frame before, or a smaller one (they only grow,
+    // and the last shot's may be going as this one's come): something struck here.
+    if ((p.young <= p.before && !(p.smallest < p.smallestBefore * .9f)) || p.since < .04 || shots.size() >= 16)
       continue;
     p.since = 0;
     Shot shot;

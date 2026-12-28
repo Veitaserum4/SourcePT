@@ -6939,6 +6939,18 @@ bool submitParticles(const Draw &d, ParticleKind kind, uint64_t viewKey, const f
         }
       }
     }
+    // The glow an add-on lays over its fire (vFire's: metres wide, over the
+    // flames too): the simulated fire lights the scene itself.
+    if (flowFires() && additive && physics_effects::fireGlowMaterial(engine_materials::currentName())) {
+      const auto glows = physics_effects::spriteSources(expanded.data(), count, cameraToWorld, float(result.gain), true, true);
+      const float warm[3] = {1, .6f, .2f};
+      if (!glows.empty() && std::all_of(glows.begin(), glows.end(), [&](const physics_effects::SpriteSource &g) {
+            return g_fires.ownsLight(g.position, warm);
+          })) {
+        outcome = kParticleReplaced;
+        break;
+      }
+    }
     // Its other smoke and steam (SteamTracker): not an explosion's or a fire's,
     // which were taken above.
     if (flowSteam()) {

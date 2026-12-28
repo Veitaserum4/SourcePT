@@ -47,6 +47,8 @@ bool emberMaterial(const char *name);
 // (or OPENREMIX_PROXY_FLOW_FLAMES's): the flames of a fire that goes on
 // burning (env_fire, a burning prop or character), see FireTracker.
 bool flameMaterial(const char *name);
+// sprites/light_ignorez: a glow; at a fire the runtime shows it is not needed.
+bool fireGlowMaterial(const char *name);
 // Those of them that a burning model wears (burning_character): each stays
 // where it is on the model, none has risen from another.
 bool bodyFlameMaterial(const char *name);
@@ -252,7 +254,7 @@ struct Settings {
   float cooldownDistance = 160;   // units
   double cooldownSeconds = 1.5;
   double repeatSeconds = .25;     // but a new dlight with its material after this is another explosion
-  double groupSeconds = 8;        // an explosion's smoke is taken over this long (groupAt)
+  double groupSeconds = 4;        // an explosion's smoke is taken over this long (groupAt)
   float defaultRadius = 150;      // units: a material-only explosion's radius
 };
 
@@ -381,6 +383,7 @@ struct FireSettings {
   double growSeconds = .5; // and so long its flames are no smaller than this
   float growRadius = 4.5f;
   double warmupSeconds = .18, graceSeconds = .25, holdSeconds = 20;
+  double trailSeconds = 3; // the smoke where a fire was so long ago is its own
 };
 struct Camera {
   float eye[3] = {}, forward[3] = {};
@@ -435,6 +438,12 @@ private:
   std::vector<SpriteSource> m_sprites; // this frame's
   std::vector<Fire> m_fires;
   uint32_t m_taken = 0;     // of them
+  struct Passed {
+    float position[3] = {}, reach = 0;
+    double age = 0;
+    uint64_t group = 0;
+  };
+  std::vector<Passed> m_trail; // where those shown were lately
   float m_eye[3] = {};      // the last frame's
   uint64_t m_nextGroup = 1;
 };
@@ -490,6 +499,7 @@ private:
   struct Place {
     float position[3] = {};
     uint32_t young = 0, before = 0;
+    float smallest = 1e30f, smallestBefore = 1e30f; // radii of its puffs, this frame and the last
     double since = 1, unseen = 0;
   };
   std::mutex m_mutex;
