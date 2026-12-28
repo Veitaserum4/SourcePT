@@ -76,9 +76,12 @@ uint32_t targetFormat(uint32_t d3d) {
   case D3DFMT_X8B8G8R8: return kFormatR8G8B8A8Unorm;
   case D3DFMT_A16B16G16R16F: return kFormatR16G16B16A16Sfloat;
   case D3DFMT_A32B32G32R32F: return kFormatR32G32B32A32Sfloat;
+  case D3DFMT_G32R32F: return kFormatR32G32Sfloat;
   case D3DFMT_G16R16F: return kFormatR16G16Sfloat;
   case D3DFMT_R16F: return kFormatR16Sfloat;
   case D3DFMT_R32F: return kFormatR32Sfloat;
+  case D3DFMT_A2B10G10R10: return 64; // VK_FORMAT_A2B10G10R10_UNORM_PACK32
+  case D3DFMT_A2R10G10B10: return 58; // VK_FORMAT_A2R10G10B10_UNORM_PACK32
   case D3DFMT_A16B16G16R16: return kFormatR16G16B16A16Unorm;
   case D3DFMT_L8: return kFormatR8Unorm;
   case D3DFMT_A8L8: return kFormatR8G8B8A8Unorm;
@@ -130,6 +133,9 @@ struct Shader {
   };
   std::vector<Input> inputs;
   std::vector<remixapi_HostShaderBindingEXT> bindings;
+  // Inline `def cN, ...` float constants embedded in the shader bytecode
+  // (used by relative-indexed lookups such as FIR filter kernel tables).
+  ::dxvk::DxsoDefinedConstants definedConstants;
   bool unsupported = false; // a storage buffer binding, or no compile
 };
 std::unordered_map<uint64_t, Shader> g_shaders;
@@ -219,9 +225,9 @@ std::unordered_map<const void *, float> g_depthTargets;
 uint32_t g_depthAtClear = 0; // since the last dump
 
 // A 2D texture's level 0 read through D3D (a managed texture the proxy keeps
-// no CPU copy of: large compressed ones): RGBA or BGRA, 8 bits a channel.
-bool lockPixels(const void *object, uint32_t &width, uint32_t &height, bool &bgra, std::vector<uint8_t> &pixels,
-                char why[64]) {
+// no CPU copy of: large compressed ones or float LUTs): returns the VkFormat.
+bool lockPixels(const void *object, uint32_t &width, uint32_t &height, uint32_t &vkFormat,
+                std::vector<uint8_t> &pixels, char why[64]) {
   auto *texture = const_cast<IDirect3DTexture9 *>(static_cast<const IDirect3DTexture9 *>(object));
   D3DSURFACE_DESC desc = {};
   if (FAILED(texture->GetLevelDesc(0, &desc)) || !desc.Width || !desc.Height ||
@@ -229,10 +235,21 @@ bool lockPixels(const void *object, uint32_t &width, uint32_t &height, bool &bgr
     snprintf(why, 64, "no level description or too large");
     return false;
   }
-  const bool wide = desc.Format == D3DFMT_A8R8G8B8 || desc.Format == D3DFMT_X8R8G8B8;
+  const bool bgra8 = desc.Format == D3DFMT_A8R8G8B8 || desc.Format == D3DFMT_X8R8G8B8;
+  const bool rgba8 = desc.Format == D3DFMT_A8B8G8R8 || desc.Format == D3DFMT_X8B8G8R8;
   const bool bc1 = desc.Format == D3DFMT_DXT1, bc3 = desc.Format == D3DFMT_DXT5;
   const bool luminance = desc.Format == D3DFMT_L8, luminanceAlpha = desc.Format == D3DFMT_A8L8;
-  if (!wide && !bc1 && !bc3 && !luminance && !luminanceAlpha) {
+  uint32_t rawBytes = 0, rawFormat = 0;
+  switch (desc.Format) {
+  case D3DFMT_R16F: rawBytes = 2; rawFormat = kFormatR16Sfloat; break;
+  case D3DFMT_G16R16F: rawBytes = 4; rawFormat = kFormatR16G16Sfloat; break;
+  case D3DFMT_A16B16G16R16F: rawBytes = 8; rawFormat = kFormatR16G16B16A16Sfloat; break;
+  case D3DFMT_R32F: rawBytes = 4; rawFormat = kFormatR32Sfloat; break;
+  case D3DFMT_G32R32F: rawBytes = 8; rawFormat = kFormatR32G32Sfloat; break;
+  case D3DFMT_A32B32G32R32F: rawBytes = 16; rawFormat = kFormatR32G32B32A32Sfloat; break;
+  default: break;
+  }
+  if (!bgra8 && !rgba8 && !bc1 && !bc3 && !luminance && !luminanceAlpha && !rawBytes) {
     snprintf(why, 64, "format %u pool %u", unsigned(desc.Format), unsigned(desc.Pool));
     return false;
   }
@@ -244,16 +261,23 @@ bool lockPixels(const void *object, uint32_t &width, uint32_t &height, bool &bgr
   }
   width = desc.Width;
   height = desc.Height;
-  bgra = wide;
   const auto *source = static_cast<const uint8_t *>(locked.pBits);
-  if (wide) {
+  if (rawBytes) {
+    vkFormat = rawFormat;
+    pixels.resize(size_t(width) * height * rawBytes);
+    for (uint32_t y = 0; y < height; ++y)
+      std::memcpy(pixels.data() + size_t(y) * width * rawBytes, source + size_t(y) * locked.Pitch,
+                  size_t(width) * rawBytes);
+  } else if (bgra8 || rgba8) {
+    vkFormat = bgra8 ? kFormatB8G8R8A8Unorm : kFormatR8G8B8A8Unorm;
     pixels.resize(size_t(width) * height * 4);
     for (uint32_t y = 0; y < height; ++y)
       std::memcpy(pixels.data() + size_t(y) * width * 4, source + size_t(y) * locked.Pitch, size_t(width) * 4);
-    if (desc.Format == D3DFMT_X8R8G8B8)
+    if (desc.Format == D3DFMT_X8R8G8B8 || desc.Format == D3DFMT_X8B8G8R8)
       for (size_t i = 3; i < pixels.size(); i += 4)
         pixels[i] = 255;
   } else if (luminance || luminanceAlpha) {
+    vkFormat = kFormatR8G8B8A8Unorm;
     const uint32_t bytes = luminance ? 1 : 2;
     pixels.resize(size_t(width) * height * 4);
     for (uint32_t y = 0; y < height; ++y)
@@ -264,6 +288,7 @@ bool lockPixels(const void *object, uint32_t &width, uint32_t &height, bool &bgr
         out[3] = luminance ? 255 : texel[1];
       }
   } else {
+    vkFormat = kFormatR8G8B8A8Unorm;
     const uint32_t blockBytes = bc1 ? 8 : 16, rowBytes = ((width + 3) / 4) * blockBytes, rows = (height + 3) / 4;
     std::vector<uint8_t> blocks(size_t(rowBytes) * rows);
     for (uint32_t y = 0; y < rows; ++y)
@@ -382,6 +407,10 @@ const Shader *shaderFor(const void *object) {
     // type and sample another, which the driver could not run. (First seen in
     // Source SDK 2013 Singleplayer; the same in every game.)
     std::memset(&info.options, 0, sizeof(info.options));
+    info.options.strictConstantCopies = true;
+    info.options.strictPow = true;
+    info.options.d3d9FloatEmulation = ::dxvk::D3D9FloatEmulation::Enabled;
+    info.options.invariantPosition = true;
     const auto analysis = module.analyze();
     shader.vertex = module.info().type() == ::dxvk::DxsoProgramTypes::VertexShader;
     ::dxvk::D3D9ConstantLayout layout = {};
@@ -401,6 +430,7 @@ const Shader *shaderFor(const void *object) {
         shader.unsupported = true;
     }
     shader.inputMask = compiled->info().inputMask;
+    shader.definedConstants = module.constants();
     const auto &isgn = module.isgn();
     for (uint32_t i = 0; i < isgn.elemCount; ++i)
       shader.inputs.push_back({uint32_t(isgn.elems[i].semantic.usage), isgn.elems[i].semantic.usageIndex,
@@ -740,28 +770,43 @@ static bool record(const remix::Draw &d, const float projection[16], bool always
   } else if (d.type == D3DPT_TRIANGLESTRIP) {
     info.topology = 1;
     indexCount = d.primCount + 2;
+  } else if (d.type == D3DPT_POINTLIST) {
+    info.topology = 2;
+    indexCount = d.primCount;
   } else {
     ++g_stats.badPrimitive;
     return false;
   }
   const uint32_t indexBytes = d.indices.is32 ? 4 : 2;
-  if (!d.indices.data || uint64_t(d.startIndex + indexCount) * indexBytes > d.indices.size || !d.numVertices ||
-      indexCount > (1u << 20)) {
-    noData("indices: data %d, start %u count %u of %u bytes (%u-bit), vertices %u", int(d.indices.data != nullptr),
-           d.startIndex, indexCount, unsigned(d.indices.size), indexBytes * 8, d.numVertices);
+  if (!d.numVertices || !indexCount || indexCount > (1u << 20)) {
+    noData("indices: count %u, vertices %u", indexCount, d.numVertices);
     return false;
   }
   pass.indices.resize(indexCount);
-  for (uint32_t i = 0; i < indexCount; ++i) {
-    uint32_t index = 0;
-    if (d.indices.is32)
-      std::memcpy(&index, d.indices.data + (d.startIndex + i) * 4, 4);
-    else {
-      uint16_t narrow = 0;
-      std::memcpy(&narrow, d.indices.data + (d.startIndex + i) * 2, 2);
-      index = narrow;
+  if (d.indices.data) {
+    if (uint64_t(d.startIndex + indexCount) * indexBytes > d.indices.size) {
+      noData("indices: data 1, start %u count %u of %u bytes (%u-bit), vertices %u", d.startIndex, indexCount,
+             unsigned(d.indices.size), indexBytes * 8, d.numVertices);
+      return false;
     }
-    pass.indices[i] = index >= d.minIndex && index - d.minIndex < d.numVertices ? index - d.minIndex : 0;
+    for (uint32_t i = 0; i < indexCount; ++i) {
+      uint32_t index = 0;
+      if (d.indices.is32)
+        std::memcpy(&index, d.indices.data + (d.startIndex + i) * 4, 4);
+      else {
+        uint16_t narrow = 0;
+        std::memcpy(&narrow, d.indices.data + (d.startIndex + i) * 2, 2);
+        index = narrow;
+      }
+      pass.indices[i] = index >= d.minIndex && index - d.minIndex < d.numVertices ? index - d.minIndex : 0;
+    }
+  } else {
+    if (indexCount > d.numVertices) {
+      noData("non-indexed count %u > vertices %u", indexCount, d.numVertices);
+      return false;
+    }
+    for (uint32_t i = 0; i < indexCount; ++i)
+      pass.indices[i] = i;
   }
   int bindingOf[4] = {-1, -1, -1, -1};
   for (const D3DVERTEXELEMENT9 *e = d.elements; e && e->Stream != 0xFF; ++e) {
@@ -925,11 +970,13 @@ static bool record(const remix::Draw &d, const float projection[16], bool always
               uploaded.lastUse + kReuploadFrames < g_frame) {
             std::vector<uint8_t> pixels;
             char why[64] = "unsupported copy";
-            if (!(copied ? remix::texturePixels(texture, width, height, version, bgra, &pixels)
-                         : lockPixels(texture, width, height, bgra, pixels, why)) ||
-                g_updateTarget(reinterpret_cast<uint64_t>(texture), width, height,
-                               bgra ? kFormatB8G8R8A8Unorm : kFormatR8G8B8A8Unorm, pixels.data(),
-                               pixels.size()) != REMIXAPI_ERROR_CODE_SUCCESS) {
+            uint32_t vkFormat = 0;
+            const bool ok = copied ? remix::texturePixels(texture, width, height, version, bgra, &pixels)
+                                   : lockPixels(texture, width, height, vkFormat, pixels, why);
+            if (copied)
+              vkFormat = bgra ? kFormatB8G8R8A8Unorm : kFormatR8G8B8A8Unorm;
+            if (!ok || g_updateTarget(reinterpret_cast<uint64_t>(texture), width, height, vkFormat, pixels.data(),
+                                      pixels.size()) != REMIXAPI_ERROR_CODE_SUCCESS) {
               ++g_stats.plainTexture;
               if (g_dump)
                 fprintf(g_dump, "host skip %s: sampler %u plain texture %p (%s)\n", engine_materials::currentName(), n,
@@ -950,7 +997,10 @@ static bool record(const remix::Draw &d, const float projection[16], bool always
         if (states && states[D3DSAMP_SRGBTEXTURE] && srgbStates())
           sampler.linear |= REMIXAPI_HOST_SAMPLER_SRGB_EXT;
         auto address = [](DWORD mode) -> uint32_t {
-          return mode == D3DTADDRESS_WRAP ? 0 : (mode == D3DTADDRESS_MIRROR || mode == D3DTADDRESS_MIRRORONCE) ? 2 : 1;
+          return mode == D3DTADDRESS_WRAP                                       ? 0
+                 : (mode == D3DTADDRESS_MIRROR || mode == D3DTADDRESS_MIRRORONCE) ? 2
+                 : mode == D3DTADDRESS_BORDER                                   ? 3
+                                                                                : 1;
         };
         sampler.addressU = states ? address(states[D3DSAMP_ADDRESSU]) : 1;
         sampler.addressV = states ? address(states[D3DSAMP_ADDRESSV]) : 1;
@@ -982,6 +1032,9 @@ static bool record(const remix::Draw &d, const float projection[16], bool always
           std::memcpy(data.data(), d.vsConstantsI, 16 * 16);
         if (d.vsConstants)
           std::memcpy(data.data() + 16 * 16, d.vsConstants, 256 * 16);
+        for (const auto &c : vs->definedConstants)
+          if (c.uboIdx < 256)
+            std::memcpy(data.data() + 16 * 16 + size_t(c.uboIdx) * 16, c.float32, 16);
       } else if (b.binding == ::dxvk::computeResourceSlotId(::dxvk::DxsoProgramTypes::PixelShader,
                                                            ::dxvk::DxsoBindingType::ConstantBuffer,
                                                            ::dxvk::PSConstantBuffer)) {
@@ -990,6 +1043,9 @@ static bool record(const remix::Draw &d, const float projection[16], bool always
           std::memcpy(data.data(), d.psConstantsI, 16 * 16);
         if (d.psConstants)
           std::memcpy(data.data() + 16 * 16, d.psConstants, 224 * 16);
+        for (const auto &c : ps->definedConstants)
+          if (c.uboIdx < 224)
+            std::memcpy(data.data() + 16 * 16 + size_t(c.uboIdx) * 16, c.float32, 16);
       } else if (b.binding == ::dxvk::getSpecConstantBufferSlot()) {
         data.resize(::dxvk::D3D9SpecializationInfo::MaxSpecDwords * 4);
         std::memcpy(data.data(), spec.data.data(), data.size());
@@ -1000,6 +1056,9 @@ static bool record(const remix::Draw &d, const float projection[16], bool always
       pass.buffers.push_back(std::move(data));
     }
   ::dxvk::D3D9RenderStateInfo renderState = {};
+  renderState.pointSize = 1.0f;
+  renderState.pointSizeMin = 1.0f;
+  renderState.pointSizeMax = 64.0f;
   renderState.alphaRef = d.alphaRef & 0xff;
   pass.push.assign(reinterpret_cast<const uint8_t *>(&renderState),
                    reinterpret_cast<const uint8_t *>(&renderState) + sizeof(renderState));
@@ -1123,13 +1182,18 @@ void recordCopy(const void *source, const RECT *sourceRect, const void *target, 
 }
 
 void recordClear(const void *target, uint32_t argb, bool partial) {
-  if (!enabled() || !target)
+  if (!enabled())
+    return;
+  // Back-buffer clears: only replay once post-processing host passes have
+  // started this frame (avoids wiping the 3D scene at start-of-frame while
+  // preserving post-process clears such as 4:3 / 1:1 pillarbox black bars).
+  if (!target && g_passes.empty())
     return;
   // A painted target's (cleared by D3D, taken from there); and a clear of
   // part of any other is not replayed: the runtime's clears the whole target
   // (an addon's paint map, cleared a tile at a time, was wiped several
   // hundred times a frame and only the last tile's paint was left).
-  if (proxy::d3d::paintedNative(target) || partial)
+  if ((target && proxy::d3d::paintedNative(target)) || partial)
     return;
   Pass pass;
   auto &info = pass.info;
@@ -1140,12 +1204,14 @@ void recordClear(const void *target, uint32_t argb, bool partial) {
   info.clearColor[1] = ((argb >> 8) & 0xff) / 255.f;
   info.clearColor[2] = (argb & 0xff) / 255.f;
   info.clearColor[3] = (argb >> 24) / 255.f;
-  g_clearColor[target] = argb;
+  if (target)
+    g_clearColor[target] = argb;
   g_passes.push_back(std::move(pass));
   // A depth pass's target: the pass follows its clear (g_depthTargets).
-  if (auto depth = g_depthTargets.find(target); depth != g_depthTargets.end() && depthShaders() &&
-                                                depthPass(target, depth->second))
-    ++g_depthAtClear;
+  if (target)
+    if (auto depth = g_depthTargets.find(target); depth != g_depthTargets.end() && depthShaders() &&
+                                                  depthPass(target, depth->second))
+      ++g_depthAtClear;
 }
 
 void submit(FILE *dump) {

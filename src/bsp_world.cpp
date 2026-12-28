@@ -793,6 +793,10 @@ engine_materials::Shading materialShading(KeyValues &kv, std::vector<uint64_t> &
     out.mask = lower(kv.values["$envmapmask"]);
     out.maskScale = 8;
   }
+  if (out.mode == Shading::SelfIllumMask && ambientSelfIllumination(out.mask, out.tint, out.maskScale)) {
+    out.mode = Shading::Lit;
+    out.mask.clear();
+  }
   if (!out.mask.empty())
     maskCandidates = textureHashes(out.mask);
   return out;
@@ -5548,6 +5552,31 @@ float textureLuminance(const std::string &name) {
     known.clear();
   known[name] = value;
   return value;
+}
+
+bool ambientSelfIllumination(const std::string &mask, const float tint[3], float maskScale) {
+  if (mask.empty() || !(std::max({tint[0], tint[1], tint[2]}) * maskScale <= 0.125f))
+    return false;
+  static std::mutex lock;
+  static std::unordered_map<std::string, bool> known;
+  {
+    std::lock_guard<std::mutex> guard(lock);
+    if (auto it = known.find(mask); it != known.end())
+      return it->second;
+  }
+  ensureFileSystem();
+  uint32_t width = 0, height = 0;
+  std::vector<uint8_t> rgba;
+  std::string error;
+  bool flat = textureImage(mask, width, height, rgba, error) && rgba.size() >= 4;
+  for (size_t at = 4; flat && at + 3 < rgba.size(); at += 4)
+    for (int c = 0; c < 3; ++c)
+      flat &= std::abs(int(rgba[at + c]) - int(rgba[c])) <= 8; // DXT's rounding
+  std::lock_guard<std::mutex> guard(lock);
+  if (known.size() > 8192)
+    known.clear();
+  known[mask] = flat;
+  return flat;
 }
 
 static void loadSkyFace(KeyValues &values, SkyboxFace &image) {

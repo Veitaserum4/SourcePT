@@ -56,6 +56,14 @@ float textureLuminance(const std::string &name);
 // A texture's mean colour and alpha as stored (0..1; sRGB values for colour
 // textures), from its VTF. False for a missing file or a format not read.
 bool textureMeanColor(const std::string &name, float rgba[4]);
+// Whether a $selfillummask material's glow only stands in for ambient light: a
+// mask of one value throughout and a dim $selfillumtint. Portal 2's container
+// ride has every wall and piece of furniture so ("[0.025 0.025 0.025]" under a
+// flat grey or white mask), against the black of an unlit model. A light has a
+// mask that says where it is, or is bright. Such a surface is path traced as
+// lit: its glow showed instead of the room's light (all of it, under a white
+// mask), and every triangle of the moving container was a light.
+bool ambientSelfIllumination(const std::string &mask, const float tint[3], float maskScale);
 // A texture's largest mip (first frame) as RGBA8, R in the lowest byte, from
 // its VTF. False for a missing file or a format not read.
 bool textureRgba(const std::string &name, uint32_t &width, uint32_t &height, std::vector<uint8_t> &rgba);

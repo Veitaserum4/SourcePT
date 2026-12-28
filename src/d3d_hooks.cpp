@@ -2421,11 +2421,21 @@ HRESULT STDMETHODCALLTYPE setIndices(IDirect3DDevice9 *dev, IDirect3DIndexBuffer
   return g_setIndices(dev, ib);
 }
 
+bool captureDraw(D3DPRIMITIVETYPE type, INT baseVertex, UINT minIndex, UINT numVertices, UINT startIndex,
+                 UINT primCount, bool indexed = true);
+
 HRESULT STDMETHODCALLTYPE drawPrimitive(IDirect3DDevice9 *dev, D3DPRIMITIVETYPE type, UINT start, UINT count) {
   ++g_stats.dp;
   // Rasterized as it is; a painted target's contents change with it.
   if (g_renderTargetTexture)
     paintedDraw();
+  const Painted *painted = g_renderTargetTexture ? paintedTarget(g_renderTargetTexture) : nullptr;
+  if (!(painted && painted->native) && count > 0 && remix::enabled() && hostpass::enabled() &&
+      (g_renderTargetTexture || g_textureTargets) && g_vertexShader && g_pixelShader &&
+      (type == D3DPT_POINTLIST || type == D3DPT_TRIANGLELIST || type == D3DPT_TRIANGLESTRIP)) {
+    const UINT numVerts = type == D3DPT_POINTLIST ? count : type == D3DPT_TRIANGLELIST ? count * 3 : count + 2;
+    captureDraw(type, INT(start), 0, numVerts, 0, count, false);
+  }
   ensureRealTexturesForD3D(dev);
   return g_drawPrimitive(dev, type, start, count);
 }
@@ -2668,6 +2678,7 @@ bool paintedDraw() {
     return false;
   if (remix::drawIsPerspective() || (g_textureTargets & pixelSamplers(g_pixelShader)) != 0) {
     painted->valid = false;
+    painted->native = false;
     return false;
   }
   if (!painted->valid)
@@ -2704,6 +2715,19 @@ HRESULT STDMETHODCALLTYPE clear(IDirect3DDevice9 *dev, DWORD count, const D3DREC
         paintedOp(*painted, partial);
     }
     hostpass::recordClear(g_renderTargetTexture, color, partial);
+  } else if ((flags & D3DCLEAR_TARGET) && g_renderTarget0 == g_backBuffer) {
+    bool partial = count != 0;
+    uint32_t w = 0, h = 0;
+    if (backBufferSize(w, h)) {
+      const LONG width = LONG(w), height = LONG(h);
+      if (g_renderStates[D3DRS_SCISSORTESTENABLE] &&
+          (g_scissor.left > 0 || g_scissor.top > 0 || g_scissor.right < width || g_scissor.bottom < height))
+        partial = true;
+      if (g_viewport.Width && (g_viewport.X || g_viewport.Y || LONG(g_viewport.Width) < width ||
+                               LONG(g_viewport.Height) < height))
+        partial = true;
+    }
+    hostpass::recordClear(nullptr, color, partial);
   }
   if (flags & D3DCLEAR_ZBUFFER) {
     auto it = g_occludersDrawn.find(g_renderTarget0);
@@ -2725,7 +2749,7 @@ HRESULT STDMETHODCALLTYPE createQuery(IDirect3DDevice9 *dev, D3DQUERYTYPE type, 
 // Hands the draw to the Remix output; returns whether it is a 2D skybox
 // draw instead (captured into the sky faces, not submitted).
 bool captureDraw(D3DPRIMITIVETYPE type, INT baseVertex, UINT minIndex, UINT numVertices, UINT startIndex,
-                 UINT primCount) {
+                 UINT primCount, bool indexed) {
   // No vertex shader, where the game draws that way: its fixed-function state
   // goes along, and the layout may be SetFVF's.
   const bool fixedFunction = game::kFixedFunction && !g_vertexShader;
@@ -2908,10 +2932,12 @@ bool captureDraw(D3DPRIMITIVETYPE type, INT baseVertex, UINT minIndex, UINT numV
     s.version = it->second.version;
     s.dynamic = it->second.dynamic;
   }
-  auto it = g_indices ? g_shadows.find(g_indices) : g_shadows.end();
-  if (it != g_shadows.end())
-    d.indices = {it->second.data.data(), uint32_t(it->second.data.size()), it->second.is32, g_indices,
-                 it->second.version, it->second.dynamic};
+  if (indexed) {
+    auto it = g_indices ? g_shadows.find(g_indices) : g_shadows.end();
+    if (it != g_shadows.end())
+      d.indices = {it->second.data.data(), uint32_t(it->second.data.size()), it->second.is32, g_indices,
+                   it->second.version, it->second.dynamic};
+  }
   if (!fixedFunction && remix::isSkyDraw(d)) { // the capture replays the draw with its shader's constants
 #if defined(PROXY_GAME_SDK2013SP_X32)
     // Half-Life 2 RTX's sky in HL2VR: a sky instance with its LDR face, as

@@ -472,6 +472,93 @@ void splitOutlineHulls(const Vertices &vertices, std::vector<uint32_t> &indices,
   }
   indices = std::move(kept);
 }
+#if defined(PROXY_GAME_PORTAL2)
+// Thin closed sheets turned inside out (the painting in Portal 2's container
+// ride, the only one among its models): D3D shows the far side, and the near
+// one, culled, faces it a hair away. No light reached the picture: every ray
+// leaving it met the near side's front. Moved out into `hull` as well: the
+// camera sees them, no other ray does.
+template <typename Vertices>
+void splitInsideOutSheets(const Vertices &vertices, std::vector<uint32_t> &indices, std::vector<uint32_t> &hull) {
+  constexpr double kThickness = 1.5, kSlender = 24; // inches; the extent in thicknesses
+  std::vector<uint32_t> first, partOf;
+  for (size_t i = 0; i + 2 < indices.size(); i += 3)
+    first.push_back(uint32_t(i));
+  const std::vector<ShellPart> parts = shellParts(vertices, indices, first, partOf);
+  struct Sheet {
+    double axis[3] = {0, 0, 0}, largest = 0; // the largest triangle's normal
+    double low = 1e30, high = -1e30, along = 0, net = 0;
+    bool taken = false;
+  };
+  std::vector<Sheet> sheets(parts.size());
+  const auto candidate = [&](const ShellPart &p) { return p.triangles >= 4 && p.area > 0 && p.flux > 0; };
+  if (std::none_of(parts.begin(), parts.end(), candidate))
+    return;
+  const auto cross = [&](uint32_t at, double n[3]) {
+    const float *a = vertices[indices[at]].position, *b = vertices[indices[at + 1]].position,
+                *c = vertices[indices[at + 2]].position;
+    const double e1[3] = {double(b[0]) - a[0], double(b[1]) - a[1], double(b[2]) - a[2]},
+                 e2[3] = {double(c[0]) - a[0], double(c[1]) - a[1], double(c[2]) - a[2]};
+    for (int j = 0; j < 3; ++j)
+      n[j] = e1[(j + 1) % 3] * e2[(j + 2) % 3] - e1[(j + 2) % 3] * e2[(j + 1) % 3];
+  };
+  for (size_t t = 0; t < first.size(); ++t) {
+    if (!candidate(parts[partOf[t]]))
+      continue;
+    Sheet &s = sheets[partOf[t]];
+    double n[3];
+    cross(first[t], n);
+    const double length = std::sqrt(n[0] * n[0] + n[1] * n[1] + n[2] * n[2]);
+    if (length > s.largest) {
+      s.largest = length;
+      for (int j = 0; j < 3; ++j)
+        s.axis[j] = n[j] / length;
+    }
+  }
+  for (size_t t = 0; t < first.size(); ++t) {
+    if (!candidate(parts[partOf[t]]))
+      continue;
+    Sheet &s = sheets[partOf[t]];
+    double n[3];
+    cross(first[t], n);
+    const double along = n[0] * s.axis[0] + n[1] * s.axis[1] + n[2] * s.axis[2];
+    s.along += std::abs(along);
+    s.net += along;
+    for (int k = 0; k < 3; ++k) {
+      const float *p = vertices[indices[first[t] + k]].position;
+      const double height = p[0] * s.axis[0] + p[1] * s.axis[1] + p[2] * s.axis[2];
+      s.low = std::min(s.low, height);
+      s.high = std::max(s.high, height);
+    }
+  }
+  bool any = false;
+  for (size_t i = 0; i < parts.size(); ++i) {
+    const ShellPart &p = parts[i];
+    Sheet &s = sheets[i];
+    if (!candidate(p))
+      continue;
+    // Flat, with two sides of one size, and of the volume such a sheet
+    // encloses (flux / area is 1.5 thicknesses for a slab).
+    const double thickness = s.high - s.low, volume = p.flux / p.area;
+    s.taken = thickness <= kThickness && thickness * kSlender <= p.extent() && s.along > 0.9 * p.area &&
+              std::abs(s.net) < 0.1 * p.area && volume > 0.15 * thickness && volume < 1.6 * thickness;
+    any |= s.taken;
+  }
+  if (!any)
+    return;
+  std::vector<uint32_t> kept;
+  kept.reserve(indices.size());
+  for (size_t t = 0; t < first.size(); ++t) {
+    auto &to = sheets[partOf[t]].taken ? hull : kept;
+    to.insert(to.end(), indices.begin() + first[t], indices.begin() + first[t] + 3);
+  }
+  // (A mesh of nothing else stays whole.)
+  if (kept.empty())
+    hull.clear();
+  else
+    indices = std::move(kept);
+}
+#endif
 // Flexed meshes (faces, see flexScale): one runtime mesh per draw whose
 // vertices are refreshed in place when the flex deltas change
 // (remixapi_MeshInfoDeformEXT), so the face stays the same mesh and
@@ -1888,11 +1975,13 @@ EmissiveMaterial *ensureEmissive(RemixTexture &t, const engine_materials::Shadin
   using engine_materials::Shading;
   const bool emits = s.mode != Shading::Lit;
   static const float scale = envScale("OPENREMIX_PROXY_EMISSIVE_SCALE", 1.0f);
-  // Tints are continuous (proxies animate them): 1/64 steps bound the variants.
+  // Tints are continuous (proxies animate them): steps of 1/64, and of 1/64 of
+  // the tint's own size below one (a dim tint kept its hue in no other way),
+  // bound the variants.
   struct Key {
     uint64_t mask;
     float maskScale;
-    uint16_t tint[3];
+    float tint[3];
     uint8_t mode, lights;
     // The PBR conversion: its maps; roughness, metallic, then per map
     // exponent, bias, scale; in use | ssbump << 1, then per map invert | curve
@@ -1911,8 +2000,18 @@ EmissiveMaterial *ensureEmissive(RemixTexture &t, const engine_materials::Shadin
   std::memset(&key, 0, sizeof(key)); // hashed as bytes
   key.mask = maskHash;
   key.maskScale = s.maskScale;
-  for (int c = 0; c < 3; ++c)
-    key.tint[c] = uint16_t(std::lround(std::clamp(std::isfinite(s.tint[c]) ? s.tint[c] : 0.0f, 0.0f, 64.0f) * 64));
+  {
+    float tint[3], brightest = 0;
+    for (int c = 0; c < 3; ++c) {
+      tint[c] = std::clamp(std::isfinite(s.tint[c]) ? s.tint[c] : 0.0f, 0.0f, 64.0f);
+      brightest = std::max(brightest, tint[c]);
+    }
+    float steps = 64;
+    while (brightest > 0 && brightest * steps < 32 && steps < 65536)
+      steps *= 2;
+    for (int c = 0; c < 3; ++c)
+      key.tint[c] = float(std::lround(tint[c] * steps)) / steps;
+  }
   key.mode = uint8_t(s.mode);
   key.lights = lights;
   key.nearest = nearest ? 1 : 0;
@@ -2063,7 +2162,7 @@ EmissiveMaterial *ensureEmissive(RemixTexture &t, const engine_materials::Shadin
     info.emissiveTexture = maskPath;
   if (emits) {
     info.emissiveIntensity = scale;
-    info.emissiveColorConstant = {key.tint[0] / 64.0f, key.tint[1] / 64.0f, key.tint[2] / 64.0f};
+    info.emissiveColorConstant = {key.tint[0], key.tint[1], key.tint[2]};
   }
   info.filterMode = nearest ? 0 : 1;
   info.wrapModeU = info.wrapModeV = 1;
@@ -2133,6 +2232,11 @@ remixapi_MaterialHandle materialFor(const void *texture, const engine_materials:
   if (const int slot = screenSlot(texture); slot >= 0) {
     d3d::noteSceneSample(texture); // stays a screen camera's (d3d::nativeTarget)
     return screenMaterial(slot, boundScreenLook(), g_drawModulation);
+  }
+  if (s.mode == Shading::SelfIllumMask && bsp::ambientSelfIllumination(s.mask, s.tint, s.maskScale)) {
+    Shading lit = s;
+    lit.mode = Shading::Lit;
+    return materialFor(texture, lit, nearest, skinned);
   }
   const bool tinted = s.albedo[0] != 1 || s.albedo[1] != 1 || s.albedo[2] != 1;
   if (s.mode == Shading::Lit && !s.pbr.active && !tinted)
@@ -4432,6 +4536,10 @@ remixapi_MeshHandle buildMesh(const Draw &d, uint64_t hash, uint32_t bonesPerVer
   if (d.cullMode == D3DCULL_CCW && !g_builtInsideOut && (bonesPerVertex || kind == kBuildFlex) && normalOffset == 0 && !vertexColors &&
       !eyeProjection && outlineHullsEnabled()) {
     splitOutlineHulls(vertices, indices, hullIndices);
+#if defined(PROXY_GAME_PORTAL2)
+    if (hullIndices.empty() && !refresh && !topology && kind == kBuildCached)
+      splitInsideOutSheets(vertices, indices, hullIndices);
+#endif
     if (!hullIndices.empty()) {
       ++g_hullsSplit;
       g_hullTriangles += uint32_t(hullIndices.size() / 3);
