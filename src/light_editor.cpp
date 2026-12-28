@@ -220,10 +220,12 @@ struct EffectOption {
       : name(name), key(key), label(label), tip(tip), standard(standard), most(most), value(initial()) {}
   int initial() const { return int(std::lround(standard * (most > 0 ? 100 : 1))); }
 };
-enum { kExplosions, kFires, kSteam, kWaterSteam, kPush, kSmokeThickness, kSmokeRed, kSmokeGreen, kSmokeBlue,
+enum { kSimulate, kExplosions, kFires, kSteam, kWaterSteam, kPush, kSmokeThickness, kSmokeRed, kSmokeGreen, kSmokeBlue,
        kSteamThickness, kFireHeat, kFireBrightness, kFireLight, kEffectOptions };
 #define FLOW_KEY(name) "rtx.native.physics.flow." name
 EffectOption g_effects[kEffectOptions] = {
+    {"flow", FLOW_KEY("enabled"), "Simulate fire, smoke and steam",
+     "All of the below, as fluids that move and light the scene. Off: the game's own sprites.", 0, 0},
     {"flow_explosions", nullptr, "Explosions", "Off: the game's own sprites.", 1, 0},
     {"flow_fires", FLOW_KEY("fire.enabled"), "Fires",
      "Burning props and characters, campfires, vFire. Off: the game's own sprites.", 1, 0},
@@ -234,9 +236,9 @@ EffectOption g_effects[kEffectOptions] = {
     {"flow_push", FLOW_KEY("push"), "Things push smoke",
      "Props, people, the player, explosions and shots move smoke and fire; 0: nothing does.", 1, 4},
     {"flow_smoke_thickness", FLOW_KEY("smokeDensity"), "Smoke thickness", "Of explosions and fires.", 3.5f, 10},
-    {"flow_smoke_red", FLOW_KEY("smokeColor.r"), nullptr, nullptr, .38f, 1},
-    {"flow_smoke_green", FLOW_KEY("smokeColor.g"), nullptr, nullptr, .35f, 1},
-    {"flow_smoke_blue", FLOW_KEY("smokeColor.b"), nullptr, nullptr, .31f, 1},
+    {"flow_smoke_red", FLOW_KEY("smokeColor.r"), nullptr, nullptr, .06f, 1},
+    {"flow_smoke_green", FLOW_KEY("smokeColor.g"), nullptr, nullptr, .06f, 1},
+    {"flow_smoke_blue", FLOW_KEY("smokeColor.b"), nullptr, nullptr, .06f, 1},
     {"flow_steam_thickness", FLOW_KEY("vapour.density"), "Steam thickness", nullptr, 3, 10},
     {"flow_fire_heat", FLOW_KEY("fire.glow"), "Flame heat", "How hot flames look: dim red to bright yellow.", 1.15f, 2},
     {"flow_fire_brightness", FLOW_KEY("emissionScale"), "Fire brightness", nullptr, 40, 200},
@@ -366,11 +368,6 @@ void drawMaterialOptions() {
 // says: that is the machine's to decide, not the game's.)
 void drawEffectOptions() {
   readOptions();
-  if (!g_effectsAvailable.load(std::memory_order_relaxed)) {
-    g_ui.textWrapped("The game's own sprites: the runtime does not simulate fire and smoke\n"
-                     "(Sky & effects, Physics), or cannot here.");
-    return;
-  }
   const auto checkbox = g_ui.optionCheckbox ? g_ui.optionCheckbox : g_ui.checkbox;
   bool changed = false;
   const auto set = [&](EffectOption &option, int value) {
@@ -404,10 +401,16 @@ void drawEffectOptions() {
         set(option, on != 0);
     }
     tip(option.tip);
+    // (One switch for them all: nothing else to set while it is off.)
+    if (i == kSimulate && !option.value.load())
+      break;
+    if (i == kSimulate && !g_effectsAvailable.load(std::memory_order_relaxed))
+      g_ui.textWrapped("The game's own sprites are shown: this runtime or graphics card cannot simulate them.");
   }
-  if (g_ui.button("Defaults", 0, 0))
+  if (g_effects[kSimulate].value.load() && g_ui.button("Defaults", 0, 0))
     for (auto &option : g_effects)
-      set(option, option.initial());
+      if (&option != &g_effects[kSimulate])
+        set(option, option.initial());
   if (changed && !saveOptions())
     g_status = "could not write " + optionsFile().string();
 }
@@ -953,9 +956,10 @@ bool particleLights() {
 EffectOptions effectOptions() {
   readOptions();
   EffectOptions o;
-  o.explosions = g_effects[kExplosions].value.load(std::memory_order_relaxed) != 0;
-  o.fires = g_effects[kFires].value.load(std::memory_order_relaxed) != 0;
-  o.steam = g_effects[kSteam].value.load(std::memory_order_relaxed) != 0;
+  const auto on = [](int option) {
+    return g_effects[kSimulate].value.load(std::memory_order_relaxed) && g_effects[option].value.load(std::memory_order_relaxed);
+  };
+  o.explosions = on(kExplosions), o.fires = on(kFires), o.steam = on(kSteam);
   return o;
 }
 

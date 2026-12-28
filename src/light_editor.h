@@ -69,7 +69,7 @@ PbrOptions pbrOptions();
 // their sprites (the tab's Fire, smoke and steam). Their look goes to the
 // runtime as its settings: takeSetting.
 struct EffectOptions {
-  bool explosions = true, fires = true, steam = true;
+  bool explosions = false, fires = false, steam = false; // (off until the tab turns them on)
 };
 EffectOptions effectOptions();
 // The thread that presents: the next of the runtime's settings the tab holds
