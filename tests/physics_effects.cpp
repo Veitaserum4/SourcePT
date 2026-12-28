@@ -221,6 +221,28 @@ int main() {
     t.noteFlames(campfire(300));
     t.update(.1, camera);
     require(t.update(60, away).empty(), "A fire out of view burnt for ever");
+    // One that begins in view: never the engine's sprites, its light until the
+    // simulation burns; a ninth fire stays the engine's.
+    t.clear();
+    auto spark = [](float x, float radius) { return std::vector<SpriteSource>{{{x, 0, 20}, radius, .3f}}; };
+    require(t.noteFlames(spark(300, 3)), "A new fire's first sprite was drawn");
+    t.update(.016, camera);
+    require(t.noteFlames(spark(300, 12)), "A new fire's sprites were drawn while it was undecided");
+    t.update(.016, camera);
+    require(t.noteFlames(spark(300, 12)) && !t.ownsLight(at, warm), "A new fire was not the runtime's, or dark");
+    for (int i = 0; i < 40; ++i)
+      t.noteFlames(spark(300, 12)), t.update(.016, camera);
+    require(t.ownsLight(at, warm), "A burning fire's light was still the engine's");
+    t.clear();
+    for (int i = 0; i < 8; ++i)
+      t.noteFlames(spark(200 + 150.f * float(i), 12));
+    t.update(.016, camera);
+    require(!t.noteFlames(spark(1500, 12)), "A fire past the most was not drawn");
+    // Small ones that never grow are the engine's soon.
+    t.clear();
+    for (int i = 0; i < 12; ++i)
+      t.noteFlames(spark(300, 3)), t.update(.016, camera);
+    require(!t.noteFlames(spark(300, 3)), "A candle was never drawn");
   }
   {
     // Budgets: the nearest fires, two apart are two, tiny and far ones none.
@@ -281,9 +303,9 @@ int main() {
     }
     // Sprites the engine only fades in light the runtime's fire at once.
     FireTracker lit;
-    for (int step = 0; step < 8; ++step) {
+    for (int step = 0; step < 7; ++step) {
       const bool replaced = lit.noteFlames({{{0, 0, 20}, 10, .04f}, {{10, 0, 20}, 10, .03f}});
-      require(replaced == (step >= 6), "A new fire's sprites were not kept until it burnt");
+      require(replaced, "A new fire's sprites were drawn");
       const auto out = lit.update(.04, Camera{});
       require(!out.empty() && out[0].density > .5f, "A new fire was as faint as its sprites");
     }

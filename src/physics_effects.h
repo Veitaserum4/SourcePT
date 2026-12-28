@@ -144,7 +144,7 @@ public:
   size_t size() const;
   // Blood sprites were seen about here a moment ago.
   bool wounded(const float position[3], float reach) const;
-  static constexpr double kWound = .5, kWait = .07; // s: a wound's sprites count; a stain waits for them
+  static constexpr double kWound = .5, kWait = .01; // s: a wound's sprites count; a stain waits for them
   static constexpr double kGone = .12;              // s: a stain in plain view and not drawn is gone
   static constexpr float kNear = 1200;              // units from the eye: stains there before are the runtime's
   static constexpr float kReach = 500;              // units, from the wound to the stain
@@ -156,6 +156,7 @@ private:
     bool sent = false, refused = false;
     bool far_ = false;       // too far to be the runtime's yet: the engine's to draw
     bool drawn = true;       // this frame
+    bool waited = false;     // a frame, for its wound
     float from[3] = {};      // the eye it was last drawn for
     double missing = 0;      // seconds it was not, though it lies in view as it did then
   };
@@ -343,9 +344,11 @@ private:
 // alone, its simulation makes the flames. So each Present the frame's flame
 // sprites are gathered into fires, a fire's into a few flames (the sprites
 // with nothing burning below them count, those above little), and the fires
-// near enough are the runtime's, up to maxFires. A fire's sprites go on being
-// drawn until its simulation has had warmupSeconds at full strength (longer
-// at less) to show flames.
+// near enough are the runtime's, up to maxFires. A new fire's sprites are not
+// drawn at all: the simulation's flames are its first. One that burned already
+// when it came into view (kBurning sprites at once) keeps them until its
+// simulation has had warmupSeconds at full strength (longer at less), and every
+// fire keeps the engine's light as long.
 //
 // Out of the camera's view the engine draws no sprites, so a fire there is
 // kept as it was last seen (its light still reaches what is in view), for
@@ -373,8 +376,10 @@ struct FireSettings {
   // The engine fades a new fire's sprites in: at their strength it would
   // hardly catch. For its first kindleSeconds its strongest flame has at
   // least this, the others in proportion.
-  float kindleStrength = .8f;
-  double kindleSeconds = .5;
+  float kindleStrength = .9f;
+  double kindleSeconds = .3;
+  double growSeconds = .5; // and so long its flames are no smaller than this
+  float growRadius = 4.5f;
   double warmupSeconds = .18, graceSeconds = .25, holdSeconds = 20;
 };
 struct Camera {
@@ -399,6 +404,8 @@ public:
   bool ownsLight(const float position[3], const float color[3]) const;
   // Each Present, after the frame's draws: this frame's sources.
   std::vector<FlameSource> update(double seconds, const Camera &camera);
+  static constexpr uint32_t kBurning = 12;   // sprites
+  static constexpr double kUndecided = .1;   // s: a new fire of tiny sprites may yet grow into the runtime's
   struct Status {
     float position[3] = {};
     uint32_t sprites = 0, flames = 0;
@@ -416,7 +423,10 @@ private:
     uint32_t sprites = 0;
     double unseen = 0, burning = 0; // seconds since last drawn; since taken over
     double fed = 0;                 // of those, as many at full strength
+    double age = 0;                 // since first seen
     bool taken = false, shown = false, held = false;
+    bool warm = false; // its simulation burns
+    bool young = false; // it began in view
     float centre(int axis) const { return (low[axis] + high[axis]) * .5f; }
   };
   float beside(const Fire &fire, const float position[3]) const; // distance to its bounds
@@ -424,6 +434,8 @@ private:
   mutable std::mutex m_mutex;
   std::vector<SpriteSource> m_sprites; // this frame's
   std::vector<Fire> m_fires;
+  uint32_t m_taken = 0;     // of them
+  float m_eye[3] = {};      // the last frame's
   uint64_t m_nextGroup = 1;
 };
 

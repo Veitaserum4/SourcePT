@@ -273,8 +273,10 @@ std::vector<BloodTracker::Hit> BloodTracker::update(double seconds, const float 
       if (std::fabs(ahead) > 4 && distance < best)
         best = distance, from = &w;
     }
-    if (!from && stain.age < kWait)
+    if (!from && (stain.age < kWait || !stain.waited)) {
+      stain.waited = true;
       continue; // the wound's sprites may come a frame later
+    }
     stain.far_ = !from && distanceSquared(stain.hit.position, eye) > kNear * kNear;
     if (stain.far_)
       continue;
@@ -880,10 +882,16 @@ bool FireTracker::noteFlames(const std::vector<SpriteSource> &sprites) {
   for (const auto &p : sprites)
     if (m_sprites.size() < 4096)
       m_sprites.push_back(p);
+  const bool room = m_taken < m_settings.maxFires;
   for (const auto &f : m_fires)
-    if (f.shown && beside(f, mean) < m_settings.reach)
+    if (beside(f, mean) < m_settings.reach && (f.shown || (room && f.young && !f.taken && f.age < kUndecided)))
       return true;
-  return false;
+  for (const auto &f : m_fires)
+    if (beside(f, mean) < m_settings.reach)
+      return false;
+  // Nobody's: a new fire, or one that comes into view.
+  return room && sprites.size() < kBurning &&
+         distanceSquared(mean, m_eye) < m_settings.farthest * m_settings.farthest;
 }
 
 bool FireTracker::ownsSmoke(const float p[3]) const {
@@ -904,7 +912,7 @@ bool FireTracker::ownsLight(const float position[3], const float color[3]) const
     return false;
   std::lock_guard<std::mutex> lock(m_mutex);
   for (const auto &f : m_fires)
-    if (f.shown && beside(f, position) < m_settings.reach)
+    if (f.warm && beside(f, position) < m_settings.reach)
       return true;
   return false;
 }
@@ -948,6 +956,9 @@ std::vector<FlameSource> FireTracker::update(double seconds, const Camera &camer
   for (size_t i = 0; i < m_fires.size(); ++i) {
     auto &f = m_fires[i];
     f.sprites = uint32_t(of[i].size());
+    f.age += i < known ? seconds : 0;
+    if (i >= known)
+      f.young = f.sprites < kBurning;
     f.held = false;
     if (of[i].empty()) {
       f.unseen += seconds;
@@ -977,7 +988,13 @@ std::vector<FlameSource> FireTracker::update(double seconds, const Camera &camer
     float largest = 0;
     for (const auto &p : of[i])
       largest = std::max(largest, p.radius);
-    f.flames = largest < s.smallest ? std::vector<FlameSource>{} : flamesOf(of[i], s, f.group);
+    // The engine's new flames start as points: one that has several is a fire
+    // of its later size from the start, or its flames came a third of a second late.
+    const bool growing = f.young && f.age < s.growSeconds && f.sprites > 1;
+    f.flames = largest < s.smallest && !growing ? std::vector<FlameSource>{} : flamesOf(of[i], s, f.group);
+    if (growing)
+      for (auto &flame : f.flames)
+        flame.radius = std::max(flame.radius, s.growRadius);
     const float speed = std::sqrt(f.velocity[0] * f.velocity[0] + f.velocity[1] * f.velocity[1] + f.velocity[2] * f.velocity[2]);
     if (speed > s.slowest)
       for (auto &flame : f.flames)
@@ -1003,7 +1020,7 @@ std::vector<FlameSource> FireTracker::update(double seconds, const Camera &camer
   uint32_t taken = 0;
   for (auto &f : m_fires) {
     if (f.taken && (f.flames.empty() || distance(f) > s.farthest * 1.25f))
-      f.taken = f.shown = false, f.burning = f.fed = 0;
+      f.taken = f.shown = f.warm = f.young = false, f.burning = f.fed = 0;
     taken += f.taken;
   }
   while (taken < s.maxFires) {
@@ -1029,11 +1046,14 @@ std::vector<FlameSource> FireTracker::update(double seconds, const Camera &camer
         strongest = s.kindleStrength;
       }
       f.fed += seconds * std::min(strongest, 1.f);
-      f.shown = f.shown || f.fed >= s.warmupSeconds;
+      f.warm = f.warm || f.fed >= s.warmupSeconds;
+      f.shown = f.shown || f.warm || f.young;
       for (const auto &flame : f.flames)
         if (flame.density > .05f)
           out.push_back(flame);
     }
+  m_taken = taken;
+  std::copy(camera.eye, camera.eye + 3, m_eye);
   return out;
 }
 
@@ -1049,6 +1069,7 @@ void FireTracker::clear() {
   std::lock_guard<std::mutex> lock(m_mutex);
   m_sprites.clear();
   m_fires.clear();
+  m_taken = 0;
 }
 
 bool steamMaterial(const char *name) {
