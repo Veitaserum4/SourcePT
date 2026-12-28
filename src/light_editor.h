@@ -15,7 +15,7 @@
 //
 // The tab (named "SourcePT" where the runtime lets a plugin name it, and
 // "Plugin" in older ones) is in sections, the runtime's panels where it has
-// them for a plugin: Lighting, Materials and Fire, smoke and steam hold the
+// them for a plugin: Lighting, Materials and FreeFlow hold the
 // wrapper's options (particleLights, pbrOptions, effectOptions; saved as they change, to openremix/options.txt
 // beside the lights directory), Map lights the editor.
 //
@@ -66,10 +66,10 @@ struct PbrOptions {
 PbrOptions pbrOptions();
 
 // Any thread: which of the game's effects the runtime simulates in place of
-// their sprites (the tab's Fire, smoke and steam). Their look goes to the
+// their sprites and decals (the tab's FreeFlow). Their look goes to the
 // runtime as its settings: takeSetting.
 struct EffectOptions {
-  bool explosions = false, fires = false, steam = false; // (off until the tab turns them on)
+  bool explosions = false, fires = false, steam = false, blood = false; // (off until the tab turns them on)
 };
 EffectOptions effectOptions();
 // The thread that presents: the next of the runtime's settings the tab holds

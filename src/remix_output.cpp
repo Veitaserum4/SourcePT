@@ -11647,7 +11647,7 @@ void servicePhysicsEffects(const engine_lights::Snapshot *lights, const float *v
     if (!struck.empty() && physics.emit(struck.data(), uint32_t(struck.size())) == REMIXAPI_ERROR_CODE_SUCCESS)
       g_splashesSent += struck.size();
   }
-  serviceBlood(physics, (caps.flags & REMIXAPI_PHYSICS_SPLATTERS_EXT) != 0,
+  serviceBlood(physics, chosen.blood && (caps.flags & REMIXAPI_PHYSICS_SPLATTERS_EXT) != 0,
                (caps.flags & REMIXAPI_PHYSICS_SPLATTER_CANVASES_EXT) != 0, view, projection);
   static const bool firesAllowed = [] {
     char v[8] = {};
