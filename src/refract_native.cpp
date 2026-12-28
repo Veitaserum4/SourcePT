@@ -44,10 +44,12 @@ remixapi_ErrorCode create(PFN_remixapi_CreateMaterial createMaterial, const Desc
   sheet.refractiveIndex = 1.5f;
   // The same virtual length for both gives the authored transmittance at
   // normal incidence. Screen-space $refractamount is intentionally unrelated.
-  // A sixteenth of a Source unit: the runtime starts the transmitted ray that
-  // far behind the sheet, and a sheet lying on a floor (Portal 2's fractured
-  // glass, its shards within a unit of the ground) would start it under the map.
-  constexpr float kSheetThickness = 0.0625f;
+  // Next to nothing: the runtime starts the transmitted ray that far behind
+  // the sheet, past whatever is nearer. A sheet lying on a floor (Portal 2's
+  // fractured glass, its shards within a unit of the ground) started it under
+  // the map; at a sixteenth of a unit the portal gun's barrel, whose ring
+  // touches its glass tube, still had a gap showing the room behind it.
+  constexpr float kSheetThickness = 0.001f;
   sheet.transmittanceMeasurementDistance = kSheetThickness;
   sheet.thinWallThickness_hasvalue = 1;
   sheet.thinWallThickness_value = kSheetThickness;

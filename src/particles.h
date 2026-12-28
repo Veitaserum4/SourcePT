@@ -55,6 +55,9 @@ struct Result {
   // The colours are stored divided by this (1, 2 or 4): brighter than white
   // (overbright), shown with a modulate-2x / 4x texture stage.
   uint32_t gain = 1;
+  // Above a gain of 4 (Spritecard's $overbrightfactor 15): the colours are
+  // divided by this power of two as well.
+  uint32_t boost = 1;
   bool anyColor = false, anyAlpha = false; // some vertex has rgb / alpha above zero
   uint32_t secondFrames = 0;               // vertices whose second sheet frame leads
   bool frames = false, sequences = false;  // Request::sprites: the shader writes a second frame / a second sequence

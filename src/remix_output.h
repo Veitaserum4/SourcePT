@@ -214,6 +214,10 @@ bool insideWorldLists();
 bool modelViewImage(uint64_t id, uint32_t width, uint32_t height, const uint8_t *bgra, uint32_t pitch, bool update);
 void freeModelViewImage(uint64_t id);
 void drawModelViewImage(uint64_t id, float x0, float y0, float x1, float y1);
+// Appends a quad of one colour (RGBA, as the engine has it: gamma values) over
+// the whole screen to this frame's 2D draws. `modulate`: it multiplies the
+// picture, by its colour as far as its alpha says, instead of covering it.
+void drawScreenFade(const float color[4], bool modulate);
 // The engine is drawing world lists (IVRenderView::DrawWorldLists: the
 // world's surfaces) or static props, not entities (props, NPCs, doors...).
 bool drawOfWorldOrStaticProp();

@@ -40,6 +40,7 @@ payloads over 1/8 of the ring go in chunked blobs.
 | `GetUIState`, `GetHostPassesEnabledEXT`, `GetHostPassStatisticsEXT` | answered from shared memory, no round trip: the host refreshes the values after `Startup`, every `Present` and every setting change, so they describe the last frame the host executed (up to the queued frames behind the game). |
 | `Get*StatisticsEXT`, `GetBackendCapabilitiesEXT`, `GetFramePerformanceEXT`, `GetFrameBreakdownEXT`, `GetGpuPassTimingsEXT`, `GetDenoisingCapabilitiesEXT` | synchronous (diagnostics; avoid calling them every frame) |
 | `SetVisibilityPartitionEXT`, `ConfigureUSDModsEXT`, `GetUSDModsDiagnosticEXT`, `PollInputEvents`, `GetWindowMetrics`, `GetPresentationCount` | synchronous |
+| `SpriteLinearAddSupportedEXT` | answered from shared memory. The bridge always exports it: call it, `FEATURE_UNAVAILABLE` means the runtime refuses the flag |
 | `SetFogState`, `SetScreenTint`, `RegisterUITexture`, `SubmitUIDrawList`, `SetTextInputEnabled`, ... | asynchronous |
 
 Exports for optional runtime functions that the loaded `remix.dll` lacks

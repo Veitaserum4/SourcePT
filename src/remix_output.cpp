@@ -139,6 +139,8 @@ struct Stats {
   // Particle draws lit by the traced scene (REMIXAPI_SPRITE_LIT_EXT), and
   // those left unlit because they glow by themselves (glowingParticle).
   std::atomic<uint32_t> particleLit{0}, particleGlowing{0};
+  // Additive particle draws blended in linear light (REMIXAPI_SPRITE_LINEAR_ADD_EXT).
+  std::atomic<uint32_t> particleLinear{0};
   // Particle draws that light the scene, and the lights made of them.
   std::atomic<uint32_t> particleLightDraws{0}, particleLights{0};
   // Candidates that made none: too weak, too young, a light beside them.
@@ -611,6 +613,7 @@ struct RemixTexture {
   remixapi_MaterialHandle material = nullptr;
   remixapi_MaterialHandle pointMaterial = nullptr; // nearest filter variant (pixel-art)
   remixapi_MaterialHandle skyMaterial = nullptr; // tinted by rtx.skyBrightness
+  remixapi_MaterialHandle boostMaterials[4][2] = {}; // tinted 2, 4, 8, 16 (overbright particles); point sampled
   remixapi_MaterialHandle clampMaterial = nullptr; // clamp-to-edge variant (an eye's iris)
   remixapi_MaterialHandle pointClampMaterial = nullptr; // nearest clamp variant
   float skyBrightness = 0;
@@ -1208,13 +1211,20 @@ bool isPointSampler(const DWORD (*samplerStates)[16], uint32_t sampler = 0) {
 
 // `skyBrightness` > 0 selects the sky variant, whose tint scales the texture.
 // Caller holds g_textureLock.
-remixapi_MaterialHandle ensureMaterial(RemixTexture &t, float skyBrightness, bool nearest = false) {
+// `boost` (2 to 16, a power of two): the variant of an overbright particle
+// (particles::Result::boost). The raster pass limits texture x colour x 4 to 1
+// and multiplies it by the tint; its target limits that to 1 again, which is
+// where Source's back buffer limited texture x colour x $overbrightfactor.
+remixapi_MaterialHandle ensureMaterial(RemixTexture &t, float skyBrightness, bool nearest = false, uint32_t boost = 1) {
   const bool sky = skyBrightness > 0;
+  const int boosted = sky || boost < 2 ? -1 : boost < 4 ? 0 : boost < 8 ? 1 : boost < 16 ? 2 : 3;
   if (sky && t.skyMaterial && t.skyBrightness != skyBrightness) {
     g_api.DestroyMaterial(t.skyMaterial);
     t.skyMaterial = nullptr;
   }
-  remixapi_MaterialHandle &slot = sky ? t.skyMaterial : (nearest ? t.pointMaterial : t.material);
+  remixapi_MaterialHandle &slot = sky            ? t.skyMaterial
+                                  : boosted >= 0 ? t.boostMaterials[boosted][nearest]
+                                                 : (nearest ? t.pointMaterial : t.material);
   if (!slot) {
     wchar_t path[32];
     swprintf(path, 32, L"0x%llX", static_cast<unsigned long long>(t.hash));
@@ -1223,7 +1233,8 @@ remixapi_MaterialHandle ensureMaterial(RemixTexture &t, float skyBrightness, boo
     opaque.roughnessConstant = 1; // A plain Source surface has no authored glossy lobe.
     // The runtime multiplies texture gamma values by the tint (then linearizes),
     // so a linear brightness B is B^(1/2.2).
-    const float tint = sky ? std::pow(skyBrightness, 1.0f / 2.2f) : 1.0f;
+    // (A particle is only rasterized, where the tint multiplies linear values.)
+    const float tint = sky ? std::pow(skyBrightness, 1.0f / 2.2f) : boosted >= 0 ? float(2 << boosted) : 1.0f;
     opaque.albedoConstant = {tint, tint, tint};
     opaque.opacityConstant = 1;
     opaque.alphaTestType = 7; // always pass (0 would discard everything)
@@ -1240,6 +1251,8 @@ remixapi_MaterialHandle ensureMaterial(RemixTexture &t, float skyBrightness, boo
     info.sType = REMIXAPI_STRUCT_TYPE_MATERIAL_INFO;
     info.pNext = &opaque;
     info.hash = sky ? t.hash ^ 0x5ca1ab1e5ca1ab1eull : (nearest ? (t.hash ^ 0x701475a1701475a1ull ? t.hash ^ 0x701475a1701475a1ull : ~t.hash) : t.hash);
+    if (boosted >= 0)
+      info.hash ^= 0xb005700000000000ull + uint64_t(boosted) + 1;
     info.albedoTexture = path;
     info.filterMode = nearest ? 0 : 1; // linear (0 is nearest)
     info.wrapModeU = info.wrapModeV = 1;
@@ -1479,7 +1492,8 @@ const float *g_drawTexcoord = nullptr;
 uint32_t g_partialRecordsDropped = 0; // unused scene records let go at a partial write, since launch
 std::unordered_set<const void *> g_partialStale; // written in part since the scene took them (g_textureLock)
 
-remixapi_MaterialHandle materialFor(const void *texture, float skyBrightness = 0, bool nearest = false) {
+remixapi_MaterialHandle materialFor(const void *texture, float skyBrightness = 0, bool nearest = false,
+                                    uint32_t boost = 1) {
   if (const int slot = screenSlot(texture); slot >= 0) {
     d3d::noteSceneSample(texture); // stays a screen camera's (d3d::nativeTarget)
     return screenMaterial(slot);
@@ -1487,11 +1501,11 @@ remixapi_MaterialHandle materialFor(const void *texture, float skyBrightness = 0
   std::lock_guard<std::recursive_mutex> lock(g_textureLock);
 #if defined(PROXY_GAME_SDK2013SP_X32)
   auto t = findOrRealizeTexture(texture);
-  return t ? ensureMaterial(*t, skyBrightness, nearest) : nullptr;
+  return t ? ensureMaterial(*t, skyBrightness, nearest, boost) : nullptr;
 #else
   refreshPartialTexture(texture);
   auto t = resolveTexture(texture);
-  return t ? ensureMaterial(*t, skyBrightness, nearest) : nullptr;
+  return t ? ensureMaterial(*t, skyBrightness, nearest, boost) : nullptr;
 #endif
 }
 
@@ -1541,6 +1555,10 @@ RemixTexture::~RemixTexture() {
     g_api.DestroyMaterial(pointMaterial);
   if (skyMaterial)
     g_api.DestroyMaterial(skyMaterial);
+  for (auto &row : boostMaterials)
+    for (remixapi_MaterialHandle handle : row)
+      if (handle)
+        g_api.DestroyMaterial(handle);
   if (clampMaterial)
     g_api.DestroyMaterial(clampMaterial);
   if (pointClampMaterial)
@@ -2562,6 +2580,7 @@ struct Instance {
   float texcoord[4] = {1, 1, 0, 0};
   bool texcoordSet = false;
   bool persistent;          // mesh from static buffers (cached across frames)
+  bool viewModelDepth = false; // a particle drawn in the view model's depth range (submitParticles)
   bool singleSided = false; // D3D culls its back faces (opaque models, blended draws by choice): not seen by any ray
   bool cameraCullBack = false; // D3D culls its back faces: hidden from the camera only
   bool cameraOnly = false; // an outline hull: no shadow, light or bounce ray meets it
@@ -3912,6 +3931,41 @@ bool modelViewImage(uint64_t id, uint32_t width, uint32_t height, const uint8_t 
 void freeModelViewImage(uint64_t id) {
   if (g_ready)
     g_api.FreeUITexture(id);
+}
+
+void drawScreenFade(const float color[4], bool modulate) {
+  if (!g_ready || !g_displayWidth || !g_displayHeight)
+    return;
+  const float alpha = std::clamp(color[3], 0.0f, 1.0f);
+  uint32_t packed = 0; // R in the low byte
+  for (int c = 0; c < 4; ++c) {
+    float value = std::clamp(color[c], 0.0f, 1.0f);
+    if (modulate)
+      value = c < 3 ? 1 + (value - 1) * alpha : 1;
+    packed |= uint32_t(std::lround(value * 255)) << (8 * c);
+  }
+  if (modulate ? packed == 0xffffffff : packed >> 24 == 0)
+    return; // changes nothing
+  const uint32_t base = uint32_t(g_uiVertices.size());
+  const float width = float(g_displayWidth), height = float(g_displayHeight);
+  const float corners[4][2] = {{0, 0}, {width, 0}, {width, height}, {0, height}};
+  for (const auto &corner : corners) {
+    remixapi_UIVertex v = {};
+    v.x = corner[0], v.y = corner[1];
+    v.color = packed;
+    g_uiVertices.push_back(v);
+  }
+  remixapi_UIDrawCommand command = {};
+  if (modulate) // ZERO, SRC_COLOR
+    command.flags = REMIXAPI_UI_NATIVE_CUSTOM_BLEND | 0u << REMIXAPI_UI_NATIVE_SRC_BLEND_SHIFT |
+                    2u << REMIXAPI_UI_NATIVE_DST_BLEND_SHIFT;
+  command.indexCount = 6;
+  command.indexOffset = uint32_t(g_uiIndices.size());
+  for (uint32_t i : {0u, 1u, 2u, 0u, 2u, 3u})
+    g_uiIndices.push_back(base + i);
+  g_uiCommands.push_back(command);
+  g_uiCommandMasks.push_back({-1, false});
+  ++g_stats.uiDraws;
 }
 
 void drawModelViewImage(uint64_t id, float x0, float y0, float x1, float y1) {
@@ -6122,7 +6176,7 @@ bool lightingParticle(bool selfLit) {
 // texture's mean colour (linear) times its coverage; `gain`: what the stored
 // colours were divided by; `toWorld`: the vertices' space to world, or null.
 void gatherParticleLight(const std::vector<remixapi_HardcodedVertex> &vertices, const std::vector<uint32_t> &indices,
-                         const float texture[3], float gain, const float (*toWorld)[4], uint64_t view) {
+                         const float texture[3], float gain, float boost, const float (*toWorld)[4], uint64_t view) {
   // Whether the triangle before this one made a piece that waits for its
   // quad's other half, and its area.
   bool paired = false;
@@ -6143,9 +6197,9 @@ void gatherParticleLight(const std::vector<remixapi_HardcodedVertex> &vertices, 
                                 toWorld[r][2] * v.position[2] + toWorld[r][3]
                           : v.position[r];
       // D3DCOLOR: B, G, R, A in memory; sRGB-encoded rgb.
-      colour[0] += std::pow(float((v.color >> 16) & 255) / 255, 2.2f) / 3;
-      colour[1] += std::pow(float((v.color >> 8) & 255) / 255, 2.2f) / 3;
-      colour[2] += std::pow(float(v.color & 255) / 255, 2.2f) / 3;
+      colour[0] += std::min(std::pow(float((v.color >> 16) & 255) / 255, 2.2f) * boost, 1.0f) / 3;
+      colour[1] += std::min(std::pow(float((v.color >> 8) & 255) / 255, 2.2f) * boost, 1.0f) / 3;
+      colour[2] += std::min(std::pow(float(v.color & 255) / 255, 2.2f) * boost, 1.0f) / 3;
       alpha += float(v.color >> 24) / 255 / 3;
     }
     if (!valid) {
@@ -6580,7 +6634,7 @@ bool particleTriangles(const Draw &d, std::vector<uint32_t> &indices, uint32_t &
 }
 
 // Dev aid (OPENREMIX_PROXY_DUMP_PARTICLES=1): everything about a particle
-// draw, once per (declaration, vertex shader, material shader, kind), to
+// draw, once per (declaration, vertex shader, material, kind), to
 // bin/particles.txt.
 void dumpParticleDraw(const Draw &d, ParticleKind kind, const char *outcome, const char *failure, bool cameraSpace,
                       uint32_t spriteFlags, const float *spriteSoft, bool softConfirmed,
@@ -6630,6 +6684,10 @@ void dumpParticleDraw(const Draw &d, ParticleKind kind, const char *outcome, con
           spriteFlags & REMIXAPI_SPRITE_MODULATE_EXT
               ? (spriteFlags & REMIXAPI_SPRITE_MODULATE_FADE_EXT ? " modulate, fading to neutral" : " modulate")
               : "");
+  if (spriteFlags & REMIXAPI_SPRITE_LINEAR_ADD_EXT)
+    fprintf(f, " added in linear light");
+  if (d.samplerStates)
+    fprintf(f, " | sampler 0 sRGB read %u, target sRGB write %u", unsigned(d.samplerStates[0][D3DSAMP_SRGBTEXTURE]), unsigned(d.srgbWrite));
   if (spriteFlags & REMIXAPI_SPRITE_SOFT_DEPTH_EXT)
     fprintf(f, " soft depth over %.3f units of view depth, removed between depths %.2f and %.2f (%s)", spriteSoft[0],
             spriteSoft[1], spriteSoft[2],
@@ -6653,6 +6711,8 @@ void dumpParticleDraw(const Draw &d, ParticleKind kind, const char *outcome, con
           int(d.alphaTest), d.alphaFunc, d.alphaRef, int(d.zEnable), d.zFunc, int(d.zWrite), int(d.depthBias), d.cullMode,
           int(d.stencil), d.stencilFunc, d.colorWrite, static_cast<unsigned long long>(textureHash(d.texture0)),
           bsp::materialName(textureHash(d.texture0)).c_str(), d.texture0 ? "" : "(none)");
+  fprintf(f, "   viewport %lu,%lu %lux%lu, depth %g to %g\n", d.viewport.X, d.viewport.Y, d.viewport.Width,
+          d.viewport.Height, d.viewport.MinZ, d.viewport.MaxZ);
   fprintf(f, "   declaration: %s\n", describeDeclaration(d.elements).c_str());
   for (int i = 0; i < 4; ++i)
     if (d.streams[i].data)
@@ -6728,9 +6788,9 @@ void dumpParticleDraw(const Draw &d, ParticleKind kind, const char *outcome, con
         }
     }
     if (expanded)
-      fprintf(f, "     -> %s %.4f %.4f %.4f uv %.5f %.5f colour (A R G B, sRGB bytes%s) %08X\n",
+      fprintf(f, "     -> %s %.4f %.4f %.4f uv %.5f %.5f colour (A R G B, sRGB bytes, / %u) %08X\n",
               cameraSpace ? "camera" : "world", expanded[v].position[0], expanded[v].position[1], expanded[v].position[2], expanded[v].uv[0], expanded[v].uv[1],
-              result && result->gain > 1 ? (result->gain == 4 ? ", / 4" : ", / 2") : "", expanded[v].color);
+              result ? result->gain * result->boost : 1, expanded[v].color);
     if (expanded && sprites)
       fprintf(f, "     -> second frame uv %.5f %.5f weight %.4f; second sequence uv %.5f %.5f / %.5f %.5f weight %.4f\n",
               sprites[v].frame[0], sprites[v].frame[1], sprites[v].frame[2], sprites[v].sequence[0],
@@ -6785,7 +6845,16 @@ bool submitParticles(const Draw &d, ParticleKind kind, uint64_t viewKey, const f
   bool premultiplied = false, built = false;
   remixapi_MeshHandle mesh = nullptr;
   const bool additive = d.blend && d.dstBlend == D3DBLEND_ONE;
-  const bool traced = traceBlended && d.blend && !additive;
+  // A rope (SplineRope: its shader builds the strip along the curve) is an
+  // opaque thing in the scene, not a sprite: traced and lit. Rasterized over
+  // the picture it was in front of the glass before it. Its vertex colours
+  // are the engine's light on it, and are left out.
+#if defined(PROXY_GAME_SDK2013SP_X32) // its ropes are Cable draws (onDraw)
+  const bool rope = false;
+#else
+  const bool rope = kind == kParticleExpanded && !d.blend && bound.known && nameStarts(bound.shader, "splinerope");
+#endif
+  const bool traced = rope || (traceBlended && d.blend && !additive);
   const bool spritecard = nameStarts(bound.shader, "spritecard");
   // dst x src (x 2): the frame buffer multiplied.
   const bool multiplies = d.blend && d.blendOp == D3DBLENDOP_ADD &&
@@ -7101,6 +7170,17 @@ bool submitParticles(const Draw &d, ParticleKind kind, uint64_t viewKey, const f
       std::memcpy(out.normal, normal, sizeof(out.normal));
       std::memcpy(out.texcoord, expanded[v].uv, sizeof(out.texcoord));
       out.color = expanded[v].color;
+      if (rope) { // long: the eye's direction at each vertex, the strip facing it all along
+        float toEye[3], squared = 0;
+        for (int c = 0; c < 3; ++c) {
+          toEye[c] = eye[c] - expanded[v].position[c];
+          squared += toEye[c] * toEye[c];
+        }
+        if (squared > 1e-12f)
+          for (int c = 0; c < 3; ++c)
+            out.normal[c] = toEye[c] / std::sqrt(squared);
+        out.color = 0xffffffff;
+      }
       if (spriteVertices) { // remixapi_MeshInfoSpriteVerticesEXT: instead of a normal, and in the padding
         const particles::SpriteVertex &sprite = sprites[v];
         std::memcpy(out.normal, sprite.frame, sizeof(out.normal));
@@ -7179,14 +7259,21 @@ bool submitParticles(const Draw &d, ParticleKind kind, uint64_t viewKey, const f
     Shading shading;
     if (traced) {
 #else
-    if (traced) {
+    if (rope) {
+      // Lit, its picture by name: the shader samples a normal map too.
+      inst.blend.textureColorOperation = inst.blend.textureAlphaOperation = 1; // the texture alone
+      inst.material = materialForName(engine_materials::current().base, nearest);
+      if (!inst.material && d.texture0)
+        inst.material = materialFor(d.texture0, 0, nearest);
+      ++(inst.material ? g_stats.cableDraws : g_stats.cableNoBase);
+    } else if (traced) {
       Shading shading;
 #endif
       shading.mode = Shading::Unlit;
       shading.vertexColor = shading.vertexAlpha = true;
       inst.material = d.texture0 ? materialFor(d.texture0, shading, nearest) : nullptr;
     } else {
-      inst.material = d.texture0 ? materialFor(d.texture0, 0, nearest) : nullptr;
+      inst.material = d.texture0 ? materialFor(d.texture0, 0, nearest, result.boost) : nullptr;
       inst.rasterOnly = true;
 #if defined(PROXY_GAME_SDK2013SP_X32)
     }
@@ -7243,7 +7330,7 @@ bool submitParticles(const Draw &d, ParticleKind kind, uint64_t viewKey, const f
       // shows it by its coverage.
       for (int k = 0; k < 3; ++k)
         texture[k] = std::pow(std::max(mean[k], 0.f), 2.2f) * (additive ? 1.f : mean[3]);
-      gatherParticleLight(vertices, indices, texture, float(result.gain), cameraToWorld, viewKey);
+      gatherParticleLight(vertices, indices, texture, float(result.gain), float(result.boost), cameraToWorld, viewKey);
       ++g_stats.particleLightDraws;
     }
     // Not what glows by itself though it blends as smoke does (fire: dim in a
@@ -7278,6 +7365,27 @@ bool submitParticles(const Draw &d, ParticleKind kind, uint64_t viewKey, const f
     const bool marks = g_views[viewKey].portal || stencilRole(d, inst);
     inst.depthTest = d.depthTest && inst.depthTest;
     inst.depthWrite = d.zWrite && !d.blend;
+    // The engine draws the view model in the first tenth of the depth range.
+    inst.viewModelDepth = inst.rasterOnly && d.viewport.MinZ == 0 && d.viewport.MaxZ > 0 && d.viewport.MaxZ < 0.11f;
+    // The engine blends in linear light where it writes sRGB; the runtime
+    // blends an overlay's display values, in which the many faint additive
+    // layers of the gun's glow are all but lost on its dark parts. Where the
+    // runtime has it (REMIXAPI_SPRITE_LINEAR_ADD_EXT) those are added as the
+    // engine adds them; the world's effects keep the look they have.
+    // OPENREMIX_PROXY_PARTICLES_LINEAR=0: none, 2: every additive particle.
+    static const int linearParticles = [] {
+      char v[8] = {};
+      const int wanted = GetEnvironmentVariableA("OPENREMIX_PROXY_PARTICLES_LINEAR", v, sizeof(v)) ? atoi(v) : 1;
+      const auto supported = reinterpret_cast<PFN_remixapi_SpriteLinearAddSupportedEXT>(
+          reinterpret_cast<void *>(GetProcAddress(game::runtimeModule(), "remixapi_SpriteLinearAddSupportedEXT")));
+      return supported && supported() == REMIXAPI_ERROR_CODE_SUCCESS ? wanted : 0;
+    }();
+    if (linearParticles && inst.rasterOnly && additive && d.blendOp == D3DBLENDOP_ADD && d.srgbWrite &&
+        (inst.viewModelDepth || linearParticles >= 2)) {
+      spriteFlags |= REMIXAPI_SPRITE_LINEAR_ADD_EXT;
+      inst.spriteFlags = spriteFlags;
+      ++g_stats.particleLinear;
+    }
     if (!marks) {
       outcome = kParticleStencil;
       break;
@@ -7328,11 +7436,9 @@ bool submitParticles(const Draw &d, ParticleKind kind, uint64_t viewKey, const f
     }
     if (dumpAll && g_particlesDumped.size() < 512) {
       uint64_t dumpKey = rowKey ^ (outcome == kParticleFailed ? 0x5a5a5a5a5a5a5a5aull : 0);
-#if defined(PROXY_GAME_SDK2013SP_X32)
       // Once per material too (one layout and shader carries many effects).
       const char *material = engine_materials::currentName();
       dumpKey = fnv(material, std::strlen(material), dumpKey);
-#endif
       dump = g_particlesDumped.insert(dumpKey).second;
     }
   }
@@ -12192,6 +12298,17 @@ void onPresent() {
     const bool rasterViewModel = !worldViewModel; // sent with its own camera
     View world = *main;
     float viewModelTransform[3][4] = {};
+    // Particles of the view model that the engine draws with the world's field
+    // of view (Portal 2's gun: the glow in its barrel and on its top), told by
+    // their depth range: they are the view model's too, but the runtime draws
+    // those with its camera, so they are scaled to land where the world's
+    // camera shows them. As the world's they were behind the gun.
+    float effectTransform[3][4] = {};
+    const bool viewModelEffects = viewModel && rasterViewModel && viewModel->projection[0] > 0 &&
+                                  viewModel->projection[5] > 0;
+    if (viewModelEffects)
+      viewScaleTransform(main->view, main->projection[0] / viewModel->projection[0],
+                         main->projection[5] / viewModel->projection[5], effectTransform);
     if (viewModel && !rasterViewModel) {
       viewScaleTransform(main->view, viewModel->projection[0] / main->projection[0],
                          viewModel->projection[5] / main->projection[5], viewModelTransform);
@@ -12467,6 +12584,9 @@ void onPresent() {
           for (auto &bone : inst.bones)
             premultiply(viewModelTransform, bone.matrix);
       }
+      const bool viewModelEffect = viewModelEffects && role == Role::Main && inst.viewModelDepth;
+      if (viewModelEffect)
+        premultiply(effectTransform, inst.transform);
       if (inst.stencilGroup >= 0 && inst.stencilRole != kStencilCut) {
         assignStencilMasks();
         const StencilGroup &group = g_stencilGroups[inst.stencilGroup];
@@ -12653,7 +12773,7 @@ void onPresent() {
       // only reflection-only receivers).
       if (role == Role::Screen || portalBody || inst.primaryHidden)
         info.categoryFlags |= REMIXAPI_INSTANCE_CATEGORY_BIT_THIRD_PERSON_PLAYER_BODY;
-      if (role == Role::ViewModel && rasterViewModel)
+      if ((role == Role::ViewModel && rasterViewModel) || viewModelEffect)
         info.categoryFlags |= REMIXAPI_INSTANCE_CATEGORY_BIT_VIEW_MODEL;
       else if (role == Role::Sky && !skyInWorld)
         info.categoryFlags |= REMIXAPI_INSTANCE_CATEGORY_BIT_SKY;
@@ -16082,6 +16202,8 @@ void dumpStatistics(FILE *out) {
           g_stats.particleLit.exchange(0) / f);
   fprintf(out, "   alpha-blended particle draws per frame left unlit (they glow by themselves: $addself, overbright): %.1f\n",
           g_stats.particleGlowing.exchange(0) / f);
+  fprintf(out, "   additive particle draws per frame blended in linear light (OPENREMIX_PROXY_PARTICLES_LINEAR): %.1f\n",
+          g_stats.particleLinear.exchange(0) / f);
   fprintf(out, "   ParticleSphere (smoke) draws per frame, coloured by their vertices: %.1f\n",
           g_stats.particleSphere.exchange(0) / f);
   fprintf(out, "   cable (rope) back passes left out per frame: %.1f\n", g_stats.cableBack.exchange(0) / f);

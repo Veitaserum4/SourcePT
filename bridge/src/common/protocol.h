@@ -90,6 +90,7 @@ enum RuntimeExport : uint32_t {
   kExportHostPasses = 1u << 4,     // RegisterHostShader, DestroyHostShader, SubmitHostPasses, UpdateHostTarget
   kExportHostVolume = 1u << 5,
   kExportHostPassStatistics = 1u << 6,
+  kExportSpriteLinearAdd = 1u << 7, // REMIXAPI_SPRITE_LINEAR_ADD_EXT is accepted
 };
 static_assert(std::atomic<uint64_t>::is_always_lock_free);
 

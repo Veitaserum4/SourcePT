@@ -738,6 +738,25 @@ static void paintedUpload(const void *texture) {
   ++g_paintedUploads;
 }
 
+// Portal 2 (and the engine branches near it) fades the screen in engine_post
+// itself, with no draw of its own ($fade: 1 towards $fadecolor by its alpha, 2
+// multiplied by it; the white of the opening's sleep, a map's env_fade). That
+// pass is dropped, so its fade is a 2D quad over the traced picture, under the
+// 2D draws that follow it (subtitles).
+static void screenFade(const remix::Draw &d) {
+  if (_strnicmp(engine_materials::currentName(), "dev/engine_post", 15) != 0 || d.target)
+    return;
+  float type = 0, color[4] = {};
+  if (!engine_materials::currentFloat("$fade", type) || type < 0.5f ||
+      !engine_materials::currentVector4("$fadecolor", color))
+    return;
+  static uint64_t last = ~0ull; // once a frame
+  if (last == g_frame)
+    return;
+  last = g_frame;
+  remix::drawScreenFade(color, type > 1.5f);
+}
+
 static bool record(const remix::Draw &d, const float projection[16], bool always, float depthScale) {
   if (always ? !available() : !enabled())
     return false;
@@ -746,6 +765,7 @@ static bool record(const remix::Draw &d, const float projection[16], bool always
     return true;
   if (!always && enginePost(engine_materials::currentName())) {
     ++g_stats.enginePost;
+    screenFade(d);
     return true; // handled: nothing to replay or draw
   }
   const Shader *vs = shaderFor(d.vertexShader), *ps = shaderFor(d.pixelShader);

@@ -27,8 +27,9 @@ remixapi_ErrorCode REMIXAPI_CALL capture(const remixapi_MaterialInfo *info, remi
   const auto &boundary = *static_cast<const remixapi_MaterialBakeBoundaryEXT *>(scroll.pNext);
   require(boundary.smoothBoundary == 1, "Animated normals use a stationary bake boundary");
   const auto &sheet = *static_cast<const remixapi_MaterialInfoTranslucentEXT *>(boundary.pNext);
-  require(sheet.thinWallThickness_hasvalue && sheet.thinWallThickness_value == 1 &&
-          sheet.transmittanceMeasurementDistance == 1 && sheet.refractiveIndex == 1.5f &&
+  require(sheet.thinWallThickness_hasvalue && sheet.thinWallThickness_value > 0 &&
+          sheet.thinWallThickness_value <= 0.001f && // what lies closer behind the sheet is not seen
+          sheet.transmittanceMeasurementDistance == sheet.thinWallThickness_value && sheet.refractiveIndex == 1.5f &&
           sheet.transmittanceColor.x == 1, "Physical sheet is independent of Source screen warp");
   const auto &normal = *static_cast<const remixapi_MaterialNormalScrollEXT *>(sheet.pNext);
   require(normal.layers == 1 && normal.base[0] == scroll.rate[0], "Normal and tint scroll together");

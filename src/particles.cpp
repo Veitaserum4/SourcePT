@@ -144,6 +144,9 @@ bool expand(const Request &r, Vertex *out, Result &result, const char **failure)
     anyAlpha |= to[3] > 0;
   }
   result.gain = brightest > 2.004f ? 4 : brightest > 1.002f ? 2 : 1;
+  result.boost = 1;
+  while (result.boost < 16 && brightest > 4.008f * float(result.boost))
+    result.boost *= 2;
   result.anyColor = anyColor;
   result.anyAlpha = anyAlpha;
   result.secondFrames = 0;
@@ -151,7 +154,7 @@ bool expand(const Request &r, Vertex *out, Result &result, const char **failure)
   result.sequences = sequences;
 
   const uint8_t *encode = encodeTable();
-  const float toIndex = 4096.0f / float(result.gain);
+  const float toIndex = 4096.0f / float(result.gain * result.boost);
   float low[3] = {3.4e38f, 3.4e38f, 3.4e38f}, high[3] = {-3.4e38f, -3.4e38f, -3.4e38f};
   bool finite = true;
   for (uint32_t v = 0; v < r.count; ++v) {

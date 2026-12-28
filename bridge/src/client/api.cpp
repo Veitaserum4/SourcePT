@@ -1079,6 +1079,12 @@ REMIXAPI remixapi_ErrorCode REMIXAPI_CALL remixapi_UpdateHostVolumeEXT(remixapi_
                        bytes);
 }
 
+// The runtime's own answer is that it has the function; here it is the result.
+REMIXAPI remixapi_ErrorCode REMIXAPI_CALL remixapi_SpriteLinearAddSupportedEXT(void) {
+  GUARD_EXPORT(kExportSpriteLinearAdd);
+  return REMIXAPI_ERROR_CODE_SUCCESS;
+}
+
 // Per-frame getters answered from the shared header (see proto::Header): the
 // value as of the last Present the host executed, never a round trip.
 REMIXAPI remixapi_ErrorCode REMIXAPI_CALL remixapi_GetHostPassesEnabledEXT(remixapi_Bool *enabled) {

@@ -49,6 +49,7 @@ EXPORTS
   remixapi_SetUIState
   remixapi_SetVisibilityPartitionEXT
   remixapi_Shutdown
+  remixapi_SpriteLinearAddSupportedEXT
   remixapi_Startup
   remixapi_SubmitHostPassesEXT
   remixapi_SubmitUIDrawList

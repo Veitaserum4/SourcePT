@@ -246,7 +246,10 @@ bool Host::loadRuntime() {
                                   ? kExportHostPasses
                                   : 0u) |
                              (m_updateVolume ? kExportHostVolume : 0u) |
-                             (m_passStats ? kExportHostPassStatistics : 0u);
+                             (m_passStats ? kExportHostPassStatistics : 0u) |
+                             (proc<PFN_remixapi_SpriteLinearAddSupportedEXT>(m_lib, "remixapi_SpriteLinearAddSupportedEXT")
+                                  ? kExportSpriteLinearAdd
+                                  : 0u);
   m_header->hostPassStatsResult.store(m_passStats ? REMIXAPI_ERROR_CODE_NOT_INITIALIZED
                                                   : REMIXAPI_ERROR_CODE_FEATURE_UNAVAILABLE);
   m_configureMods = proc<decltype(m_configureMods)>(m_lib, "remixapi_ConfigureUSDModsEXT");

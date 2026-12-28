@@ -1561,7 +1561,7 @@ bool currentFloat(const char *name, float &out) {
   return false;
 }
 
-bool currentVector(const char *name, float out[3]) {
+static bool currentComponents(const char *name, float *out, int components) {
   const Entry *e = g_uses & kUseParams ? g_currentEntry : nullptr;
   if (!e)
     return false;
@@ -1570,13 +1570,16 @@ bool currentVector(const char *name, float out[3]) {
     if (!var || varType(var) != kTypeVector)
       continue;
     const float *v = g_varVec(var);
-    if (!std::isfinite(v[0]) || !std::isfinite(v[1]) || !std::isfinite(v[2]))
+    if (!std::all_of(v, v + components, [](float c) { return std::isfinite(c); }))
       return false;
-    std::copy_n(v, 3, out);
+    std::copy_n(v, components, out);
     return true;
   }
   return false;
 }
+
+bool currentVector(const char *name, float out[3]) { return currentComponents(name, out, 3); }
+bool currentVector4(const char *name, float out[4]) { return currentComponents(name, out, 4); }
 
 void describeCurrent(FILE *out, const char *indent) {
   const Entry *e = g_currentEntry;
