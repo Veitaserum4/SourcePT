@@ -2364,6 +2364,9 @@ std::unordered_map<uint64_t, uint32_t> g_keptWorldTextures;
 int g_overlays = 0;
 // Categories l4d2-rtx applies to the draws that follow (onMarker "body").
 uint32_t g_markerCategories = 0;
+// Depth of primary-hidden draws (onMarker "primary_hidden": visible in
+// reflections, bounces, and shadows, hidden from the primary camera).
+int g_primaryHidden = 0;
 // Portal 2 (portal2.h): depth of the engine's portal views' DrawWorldLists
 // (onMarker "portal_view"; their world is the BSP's: every draw in there is
 // dropped), and the placements of this frame's portal views (their view
@@ -2464,6 +2467,7 @@ struct Instance {
   bool skinned = false;     // a skinned model's draw (bones may still be dropped: single-bone models are rigid)
   bool modelLayer = false;  // a layer the proxy adds to a model (an eye's iris): of the model whatever its transform
   bool playerModel = false; // drawn with the player's own materials (Portal 2: Chell, the gun in her hands)
+  bool primaryHidden = false; // hidden from the primary camera (onMarker "primary_hidden")
   bool deforming = false;   // its mesh is refreshed in place every frame (g_flexMeshes): never the static world
   uint64_t builtFrame = ~0ull; // a deforming mesh's last refresh (diagnostics)
   uint32_t primitives = 0, firstIndex = 0; // the draw's primitive count and first index (a screen view's dedupe)
@@ -4724,7 +4728,7 @@ void probeShaderDraw(const Draw &d, const engine_materials::Shading &taken) {
           int(taken.mode), taken.base.c_str(), d.numVertices, d.primCount);
   if (d.psConstants) {
     fprintf(out, "   ps");
-    for (int r = 0; r < 4; ++r)
+    for (int r = 0; r < 16; ++r)
       fprintf(out, " c%d=(%.3g %.3g %.3g %.3g)", r, d.psConstants[r * 4], d.psConstants[r * 4 + 1],
               d.psConstants[r * 4 + 2], d.psConstants[r * 4 + 3]);
     fprintf(out, "\n");
@@ -4946,9 +4950,8 @@ bool startRemix() {
   // Before SDL wraps the window in Startup: the game's own window procedure.
   const auto gameProc = reinterpret_cast<WNDPROC>(GetWindowLongPtrW(g_gameWindow, GWLP_WNDPROC));
 #ifdef PROXY_GAME_GMOD
-  // Subscribed Workshop content packages unpack their mods first: Startup
-  // already reads the mods directory.
-  proxy::workshop::finish();
+  // Workshop content must be ready before Startup scans the mods directory.
+  proxy::workshop::finish(lib);
 #endif
   diag::stage("OpenRemix: Startup (window %p): Vulkan device and swapchain", static_cast<void *>(g_gameWindow));
   if (const auto status = g_api.Startup(&startup); status != REMIXAPI_ERROR_CODE_SUCCESS) {
@@ -9237,8 +9240,9 @@ void onDraw(const Draw &d) {
     categories &= ~uint32_t(REMIXAPI_INSTANCE_CATEGORY_BIT_THIRD_PERSON_PLAYER_BODY |
                             REMIXAPI_INSTANCE_CATEGORY_BIT_THIRD_PERSON_PLAYER_MODEL);
 #endif
-  if (categories & (REMIXAPI_INSTANCE_CATEGORY_BIT_THIRD_PERSON_PLAYER_BODY |
-                    REMIXAPI_INSTANCE_CATEGORY_BIT_THIRD_PERSON_PLAYER_MODEL)) {
+  if (g_primaryHidden == 0 &&
+      (categories & (REMIXAPI_INSTANCE_CATEGORY_BIT_THIRD_PERSON_PLAYER_BODY |
+                     REMIXAPI_INSTANCE_CATEGORY_BIT_THIRD_PERSON_PLAYER_MODEL))) {
     // l4d2-rtx's player body for first-person shadows. The runtime has no
     // shadow-only instances yet, so keep it out of view.
     ++g_stats.playerBody;
@@ -9605,7 +9609,15 @@ void onDraw(const Draw &d) {
     }
   }
   if (g_worldLists > 0 && bsp::active()) {
-    if (!d.blend && !ps.dynamic) {
+    // The map's water comes blended where the shader fades it out at its
+    // shores ($depth_feather, always on in Portal 2's): kept, that opaque
+    // sheet of its flow map lay in the plane of the traced water, and which of
+    // the two a ray met changed by the frame.
+    const bool water = d.blend && bound.known && nameStarts(bound.shader, "water") &&
+                       bsp::providesWater(engine_materials::currentName());
+    if ((!d.blend && !ps.dynamic) || water) {
+      if (water)
+        probeShaderDraw(d, {}); // the map's own, not shaded here
       ++g_stats.bspDropped;
       return;
     }
@@ -10133,6 +10145,7 @@ void onDraw(const Draw &d) {
 
   Instance inst;
   inst.mesh = mesh;
+  inst.primaryHidden = g_primaryHidden > 0;
   // (Not of a mesh named by its contents of the frame: a deforming model's.)
   inst.meshKey = transientDraw || dynamicModel || flex != 0 ? 0 : hash;
   // A rigid mesh's bone (buildMesh: 1 | bone << kRigidBoneShift).
@@ -10271,6 +10284,9 @@ void onDraw(const Draw &d) {
     inst.material = glass;
     ++g_stats.refractGlassDraws;
   }
+  // The Black shader samples nothing: what sampler 0 holds is another draw's.
+  if (const remixapi_MaterialHandle black = bound.known ? bsp::blackMaterial(bound.shader) : nullptr)
+    inst.material = black;
   if (g_canvasMaterial)
     inst.material = g_canvasMaterial;
   if (!d.texture0 && shading.mode != engine_materials::Shading::Lit)
@@ -10788,7 +10804,7 @@ void onDraw(const Draw &d) {
 #endif
   g_instances.push_back(inst);
   // The mesh's outline hull (g_builtHull): the same draw, for the camera only.
-  if (hullMesh && !inst.rasterOnly) {
+  if (hullMesh && !inst.rasterOnly && !inst.primaryHidden) {
     Instance outline = inst;
     outline.mesh = hullMesh;
     outline.cameraOnly = true;
@@ -10982,7 +10998,11 @@ void shutdown() {
     return;
   g_ready = false;
   remix_ui::uninstall();
-  g_api.Shutdown();
+  if (g_api.Shutdown() == REMIXAPI_ERROR_CODE_SUCCESS) {
+#ifdef PROXY_GAME_GMOD
+    proxy::workshop::shutdown();
+#endif
+  }
 }
 
 void applyTargetPixels();
@@ -11355,6 +11375,7 @@ void discardFrame() {
   if (!g_ready)
     return;
   g_instances.clear();
+  g_primaryHidden = 0;
   g_stencilGroups.clear();
   g_stencilCurrent.clear();
   g_stencilMasksAssigned = false;
@@ -12483,7 +12504,7 @@ void onPresent() {
       // the CPU has world-space vertices and no transform, and as part of the
       // static set it was drawn a frame behind its body.)
       const bool isStatic = staticWorld && role == Role::Main && inst.persistent && !inst.deforming &&
-                            inst.bones.empty() &&
+                            !inst.primaryHidden && inst.bones.empty() &&
                             !inst.blend.alphaBlendEnabled && !inst.categories &&
                             std::memcmp(inst.transform, identityTransform, sizeof(identityTransform)) == 0;
       // Additive draws (destination factor ONE: glows, lens flares, sparks)
@@ -12522,7 +12543,7 @@ void onPresent() {
       // screen's rays and bounces do (the runtime's camera rays of a screen
       // include reflection-only instances; its paint, an eye's iris, coats
       // only reflection-only receivers).
-      if (role == Role::Screen || portalBody)
+      if (role == Role::Screen || portalBody || inst.primaryHidden)
         info.categoryFlags |= REMIXAPI_INSTANCE_CATEGORY_BIT_THIRD_PERSON_PLAYER_BODY;
       if (role == Role::ViewModel && rasterViewModel)
         info.categoryFlags |= REMIXAPI_INSTANCE_CATEGORY_BIT_VIEW_MODEL;
@@ -13299,6 +13320,7 @@ void onPresent() {
                 sfm_hold::views.size(), sfm_hold::transient.size());
 #endif
   g_instances.clear();
+  g_primaryHidden = 0;
   for (const auto &group : g_stencilGroups) {
     g_stats.haloGroups += group.halo && group.fill;
     g_stats.maskGroups += group.mask != 0;
@@ -16447,6 +16469,8 @@ bool onMarker(const char *text) {
     g_markerCategories = std::atoi(v) ? REMIXAPI_INSTANCE_CATEGORY_BIT_THIRD_PERSON_PLAYER_MODEL |
                                             REMIXAPI_INSTANCE_CATEGORY_BIT_THIRD_PERSON_PLAYER_BODY
                                       : 0;
+  else if (const char *v = argument("primary_hidden"))
+    depth(g_primaryHidden, v);
   else if (const char *v = argument("lights"))
     engine_lights::activate(uint32_t(std::strtoul(v, nullptr, 10)));
   else if (const char *v = argument("brushes"))

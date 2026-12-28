@@ -80,8 +80,9 @@ struct Client {
   // the engine through (IVEngineClient *).
   uintptr_t leafSystemVtable = 0, buildRenderablesList = 0, enginePointer = 0;
   const char *renderablesFailure = "not looked for";
-  // CViewRender::ViewDrawScene's AddViewToScene call for the refraction view
-  // of reflective glass: becomes a nop.
+  // CViewRender::ViewDrawScene's AddViewToScene calls for the reflection and
+  // refraction views of reflective glass: both become nops.
+  Patch reflectionView;
   Patch refractionView;
   const char *mirrorsFailure = "not looked for";
 };

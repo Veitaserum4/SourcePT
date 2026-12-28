@@ -7,6 +7,10 @@
 //   sourcept.RemoveLight(id)
 //   sourcept.ClearLights()
 //   sourcept.LightCount()
+//   sourcept.GetSkyState()              NUMOS sky state table (available, enabled, light, lightDirection, ...), or nil
+//   sourcept.IsSkyEnabled()             true when NUMOS sky rendered last frame
+//   sourcept.SetSkyLights(lights)       sets NUMOS sun/moon directions ({ sun = Vector, moon = Vector, moonPhase = n }), or nil to restore time of day
+//   sourcept.SetSkySun(dir)             sets NUMOS sun direction (Vector toward the sun), or nil to restore time of day
 //
 // id: a number or a string. light: a table,
 //   type        one of LightTypes ("sphere")
@@ -35,6 +39,39 @@
 
 #include "api_lights.h"
 #include "diag.h"
+#include "engine_hooks.h"
+#include "game.h"
+
+#include <remix/remix_c.h>
+#if __has_include(<remix/remix_sky_ext.h>)
+#include <remix/remix_sky_ext.h>
+#else
+#define REMIXAPI_SKY_LIGHTS_SUN_EXT 0x1u
+#define REMIXAPI_SKY_LIGHTS_MOON_EXT 0x2u
+typedef struct remixapi_SkyLightsEXT {
+  uint32_t structSize;
+  uint32_t version;
+  uint32_t flags;
+  float sunDirection[3];
+  float moonDirection[3];
+  float moonPhase;
+} remixapi_SkyLightsEXT;
+typedef struct remixapi_SkyStateEXT {
+  uint32_t structSize;
+  uint32_t version;
+  uint32_t flags;
+  uint32_t light;
+  float lightDirection[3];
+  float timeOfDayHours;
+  float weatherTransition;
+  float cloudCoverage;
+  float precipitation;
+  float reserved;
+  char weatherPreset[32];
+} remixapi_SkyStateEXT;
+typedef remixapi_ErrorCode(REMIXAPI_PTR *PFN_remixapi_SetSkyLightsEXT)(const remixapi_SkyLightsEXT *lights);
+typedef remixapi_ErrorCode(REMIXAPI_PTR *PFN_remixapi_GetSkyStateEXT)(remixapi_SkyStateEXT *state);
+#endif
 
 #include <windows.h>
 
@@ -49,7 +86,7 @@ struct lua_State;
 using lua_CFunction = int (*)(lua_State *);
 constexpr int kGlobals = -10002; // LUA_GLOBALSINDEX
 constexpr int kTypeNil = 0, kTypeString = 4;
-constexpr double kVersion = 1;
+constexpr double kVersion = 2;
 
 struct Api {
   int (*gettop)(lua_State *);
@@ -70,7 +107,33 @@ struct Api {
 void *g_shared = nullptr; // ILuaShared
 std::atomic<uint32_t> g_registered{0};
 std::atomic<int> g_state{0}; // 0 not tried, 1 ready, -1 unavailable
+std::atomic<bool> g_skyLightsSet{false};
 char g_error[200] = {};
+
+PFN_remixapi_GetSkyStateEXT skyStateFn() {
+  static PFN_remixapi_GetSkyStateEXT fn = nullptr;
+  if (!fn) {
+    if (HMODULE m = game::runtimeModule())
+      fn = reinterpret_cast<PFN_remixapi_GetSkyStateEXT>(GetProcAddress(m, "remixapi_GetSkyStateEXT"));
+  }
+  return fn;
+}
+
+PFN_remixapi_SetSkyLightsEXT skyLightsFn() {
+  static PFN_remixapi_SetSkyLightsEXT fn = nullptr;
+  if (!fn) {
+    if (HMODULE m = game::runtimeModule())
+      fn = reinterpret_cast<PFN_remixapi_SetSkyLightsEXT>(GetProcAddress(m, "remixapi_SetSkyLightsEXT"));
+  }
+  return fn;
+}
+
+void clearSkyLights() {
+  if (!g_skyLightsSet.exchange(false))
+    return;
+  if (auto fn = skyLightsFn())
+    fn(nullptr);
+}
 
 // The script side of the table: SetLight's table in SetLightRaw's terms.
 const char kScript[] = R"lua(
@@ -100,6 +163,43 @@ function st.SetLight(id, t)
     (cone < 180 or focus > 0) and 1 or 0, cone, t.coneSoftness or 0, focus, t.volumetric or 1, t.yaw or 0)
 end
 function st.RemoveLight(id) rawRemove(key(id)) end
+local rawSkyState, rawSkyLights = st.GetSkyStateRaw, st.SetSkyLightsRaw
+function st.GetSkyState()
+  local available, enabled, light, lx, ly, lz, tod, trans, cloud, precip, preset = rawSkyState()
+  if available == nil then return nil end
+  return {
+    available = available,
+    enabled = enabled,
+    light = light,
+    lightDirection = Vector(lx, ly, lz),
+    timeOfDayHours = tod,
+    weatherTransition = trans,
+    cloudCoverage = cloud,
+    precipitation = precip,
+    weatherPreset = preset,
+  }
+end
+function st.IsSkyEnabled()
+  local _, enabled = rawSkyState()
+  return enabled == true
+end
+function st.SetSkyLights(t)
+  if not t then return rawSkyLights(0) end
+  local flags = 0
+  local s, m = t.sun, t.moon
+  if s then flags = flags + 1 else s = zero end
+  if m then flags = flags + 2 else m = zero end
+  if flags == 0 then return rawSkyLights(0) end
+  return rawSkyLights(flags, s.x, s.y, s.z, m.x, m.y, m.z, t.moonPhase or -1)
+end
+function st.SetSkySun(dir)
+  if not dir then return rawSkyLights(0) end
+  return rawSkyLights(1, dir.x, dir.y, dir.z, 0, 0, 0, -1)
+end
+local rawPrimaryHidden = st.SetPrimaryHiddenRaw
+function st.SetPrimaryHidden(enable)
+  rawPrimaryHidden(enable and 1 or 0)
+end
 )lua";
 
 uint64_t lightId(lua_State *L, int index) { return static_cast<uint64_t>(static_cast<int64_t>(g_lua.tonumber(L, index))); }
@@ -161,6 +261,71 @@ int lightCount(lua_State *L) {
   return 1;
 }
 
+int getSkyStateRaw(lua_State *L) {
+  auto fn = skyStateFn();
+  if (!fn)
+    return 0;
+  remixapi_SkyStateEXT state = {};
+  state.structSize = sizeof(state);
+  state.version = 1;
+  if (fn(&state) != REMIXAPI_ERROR_CODE_SUCCESS)
+    return 0;
+  state.weatherPreset[sizeof(state.weatherPreset) - 1] = '\0';
+  g_lua.pushboolean(L, (state.flags & 1u) != 0);
+  g_lua.pushboolean(L, (state.flags & 2u) != 0);
+  g_lua.pushnumber(L, state.light);
+  g_lua.pushnumber(L, state.lightDirection[0]);
+  g_lua.pushnumber(L, state.lightDirection[1]);
+  g_lua.pushnumber(L, state.lightDirection[2]);
+  g_lua.pushnumber(L, state.timeOfDayHours);
+  g_lua.pushnumber(L, state.weatherTransition);
+  g_lua.pushnumber(L, state.cloudCoverage);
+  g_lua.pushnumber(L, state.precipitation);
+  g_lua.pushstring(L, state.weatherPreset);
+  return 11;
+}
+
+int setSkyLightsRaw(lua_State *L) {
+  auto fn = skyLightsFn();
+  if (!fn) {
+    g_lua.pushboolean(L, 0);
+    return 1;
+  }
+  const uint32_t flags = g_lua.gettop(L) >= 1 ? static_cast<uint32_t>(g_lua.tonumber(L, 1)) : 0u;
+  if (flags == 0) {
+    const bool ok = fn(nullptr) == REMIXAPI_ERROR_CODE_SUCCESS;
+    if (ok)
+      g_skyLightsSet = false;
+    g_lua.pushboolean(L, ok);
+    return 1;
+  }
+  bool ok = false;
+  if (g_lua.gettop(L) >= 8) {
+    remixapi_SkyLightsEXT lights = {};
+    lights.structSize = sizeof(lights);
+    lights.version = 1;
+    lights.flags = flags & (REMIXAPI_SKY_LIGHTS_SUN_EXT | REMIXAPI_SKY_LIGHTS_MOON_EXT);
+    lights.sunDirection[0] = static_cast<float>(g_lua.tonumber(L, 2));
+    lights.sunDirection[1] = static_cast<float>(g_lua.tonumber(L, 3));
+    lights.sunDirection[2] = static_cast<float>(g_lua.tonumber(L, 4));
+    lights.moonDirection[0] = static_cast<float>(g_lua.tonumber(L, 5));
+    lights.moonDirection[1] = static_cast<float>(g_lua.tonumber(L, 6));
+    lights.moonDirection[2] = static_cast<float>(g_lua.tonumber(L, 7));
+    lights.moonPhase = static_cast<float>(g_lua.tonumber(L, 8));
+    ok = fn(&lights) == REMIXAPI_ERROR_CODE_SUCCESS;
+    if (ok)
+      g_skyLightsSet = true;
+  }
+  g_lua.pushboolean(L, ok);
+  return 1;
+}
+
+int setPrimaryHiddenRaw(lua_State *L) {
+  const bool on = g_lua.gettop(L) >= 1 && g_lua.tonumber(L, 1) != 0;
+  engine::marker(on ? "openremix:primary_hidden 1" : "openremix:primary_hidden 0");
+  return 0;
+}
+
 // Run in the client's state each view: makes the table where there is none
 // (a new state: a map was loaded).
 int registerTable(lua_State *L) {
@@ -171,7 +336,8 @@ int registerTable(lua_State *L) {
   if (present)
     return 0;
   api_lights::clear(); // the last state's
-  g_lua.createtable(L, 0, 8);
+  clearSkyLights();
+  g_lua.createtable(L, 0, 14);
   const auto function = [&](const char *name, lua_CFunction f) {
     g_lua.pushcclosure(L, f, 0);
     g_lua.setfield(L, -2, name);
@@ -180,6 +346,9 @@ int registerTable(lua_State *L) {
   function("RemoveLightRaw", removeLightRaw);
   function("ClearLights", clearLights);
   function("LightCount", lightCount);
+  function("GetSkyStateRaw", getSkyStateRaw);
+  function("SetSkyLightsRaw", setSkyLightsRaw);
+  function("SetPrimaryHiddenRaw", setPrimaryHiddenRaw);
   g_lua.pushnumber(L, kVersion);
   g_lua.setfield(L, -2, "Version");
   g_lua.setfield(L, kGlobals, "sourcept");
@@ -242,6 +411,7 @@ void poll() {
   if (!lua) {
     if (api_lights::count())
       api_lights::clear();
+    clearSkyLights();
     return;
   }
   // ILuaBase slot 32: PushCFunction(lua_CFunction); slot 10: Call(args, results).
@@ -252,9 +422,10 @@ void poll() {
 
 void dumpStatistics(FILE *out) {
   const int state = g_state.load();
-  fprintf(out, "Lua (the sourcept table): %s, registered in %u states%s%s\n",
+  fprintf(out, "Lua (the sourcept table): %s, registered in %u states%s%s; sky API %s/%s (sun override %s)\n",
           state > 0 ? "ready" : state < 0 ? "unavailable" : "not tried", g_registered.load(),
-          g_error[0] ? "; script error: " : "", g_error);
+          g_error[0] ? "; script error: " : "", g_error, skyStateFn() ? "state" : "no-state",
+          skyLightsFn() ? "lights" : "no-lights", g_skyLightsSet.load() ? "on" : "off");
 }
 
 } // namespace proxy::gmod_lua

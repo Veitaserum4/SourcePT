@@ -20,6 +20,13 @@ has: sphere (a spot light with a cone), rect, disk, cylinder, distant and dome.
 The lights exist only for players running SourcePT. On a server every such player sees them; others see the
 handles and no light.
 
+## NUMOS sky
+
+- When NUMOS sky is enabled, the map's `env_sun` sprite is turned off (and restores it if NUMOS sky is
+  turned off).
+- While NUMOS sky is enabled, Garry's Mod's Sun Editor (`edit_sun`) also moves the NUMOS sky sun; removing the
+  editor hands sun control back to NUMOS time of day/sun elevation and rotation.
+
 ## For scripts
 
 The wrapper puts a `sourcept` table in the client's Lua state (`src/gmod_lua.cpp` lists its fields):

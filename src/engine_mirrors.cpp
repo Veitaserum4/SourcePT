@@ -13,15 +13,25 @@
 // scene mirrored through the glass's plane, into _rt_WaterReflection) and a
 // CRefractiveGlassView (the scene behind it, into _rt_WaterRefraction), each
 // through AddViewToScene (the render executor's slot 0, which draws it then
-// and there). The reflection stays: the local player's model is drawn only in
-// it, and the proxy takes it from there for the mirror (a reflection-only
-// instance). The refraction's AddViewToScene call becomes a 5-byte nop: that
-// view is set up and released as before, never drawn. The call is found in
-// the running build by gmod_build.cpp (its mirrors()).
+// and there). Both AddViewToScene calls become 5-byte nops: the glass is path
+// traced as a mirror (bsp::mirrorMaterial) and the local player's model is
+// drawn generally for all PSRs, so neither engine glass view is needed. Both
+// calls are found in the running build by gmod_build.cpp (its mirrors()).
 namespace proxy::engine_mirrors {
 namespace {
 
 const char *g_state = "not installed";
+
+bool applyPatch(const pe::Module &module, const gmod_build::Patch &patch) {
+  uint8_t *const call = module.at<uint8_t>(patch.rva);
+  DWORD old;
+  if (!VirtualProtect(call, patch.size, PAGE_EXECUTE_READWRITE, &old))
+    return false;
+  std::memcpy(call, patch.patched, patch.size);
+  VirtualProtect(call, patch.size, old, &old);
+  FlushInstructionCache(GetCurrentProcess(), call, patch.size);
+  return true;
+}
 
 } // namespace
 
@@ -48,17 +58,11 @@ void install() {
     g_state = build->mirrorsFailure; // the glass views are kept
     return;
   }
-  const gmod_build::Patch &patch = build->refractionView;
-  uint8_t *const call = build->module.at<uint8_t>(patch.rva);
-  DWORD old;
-  if (!VirtualProtect(call, patch.size, PAGE_EXECUTE_READWRITE, &old)) {
+  if (!applyPatch(build->module, build->reflectionView) || !applyPatch(build->module, build->refractionView)) {
     g_state = "cannot make the code writable";
     return;
   }
-  std::memcpy(call, patch.patched, patch.size);
-  VirtualProtect(call, patch.size, old, &old);
-  FlushInstructionCache(GetCurrentProcess(), call, patch.size);
-  g_state = "refraction view skipped (path-traced mirrors; the reflection view draws the player's model)";
+  g_state = "reflection and refraction views skipped (path-traced mirrors)";
 }
 
 void dumpStatistics(FILE *out) { fprintf(out, "== Engine reflective glass views: %s\n", g_state); }

@@ -880,6 +880,10 @@ struct Material {
   bool renderTarget = false; // shows one of the engine's targets (_rt_Camera: a func_monitor's screen)
   float waterColor[3] = {}, waterDistance = 0;
   float waterFogEnd = 0; // fades as Source's water fog over this (0: absorbs)
+  // Water whose normal map moves along a $flowmap (0: none): the normal map's
+  // texture coordinates per world unit, the flow map's per mesh UV. Its faces
+  // get materials of their own (flowMapping).
+  float flowNormalScale = 0, flowWorldScale = 0;
   uint8_t alphaRef = 179;
   MaterialRef ref;
   bool resolved = false;
@@ -1578,7 +1582,7 @@ std::string cstring(const std::vector<uint8_t> &b, size_t at) {
   return std::string(p, strnlen(p, b.size() - at));
 }
 
-int materialByName(const std::string &name, bool brush = false);
+int materialByName(const std::string &name, bool brush = false, const float (*flow)[3] = nullptr);
 int litMaterial(int material);
 } // namespace
 int areaAt(const float p[3]);
@@ -1691,8 +1695,15 @@ bool loadPropModel(const std::string &path, int skin, PropModel &out, bool lit =
           break;
         }
       }
+      // No such material: the engine draws the part with its error material,
+      // and the rest of the model is built here. (The whole model was left to
+      // the engine for it: Portal 2's hanging_stair_exit, whose two slivers
+      // of a greygrid the game does not ship.)
       if (!found) {
-        complete = false;
+        out.engineParts = true;
+        out.engineMaterials.push_back(lower(textures[texture]) + " (no such material)");
+        out.missingBakeOccluders = true;
+        g_world.liveMaterials.insert("___error");
         continue;
       }
       // UnlitTwoTexture (a lab monitor's screen in Portal's maps: text times
@@ -2439,9 +2450,91 @@ bool additiveGlass(const std::string &materialName, const KeyValues &kv, refract
   return true;
 }
 
-int materialByName(const std::string &name, bool brush) {
+// Source's Black shader (Portal 2's far walls, models/props_hub/
+// glados_chamber_dest01): black whatever lights it, only the fog over it. It
+// has no texture: as a surface without one it was the runtime's default white.
+bool blackShader(const std::string &shader) { return shader == "black" || shader.rfind("black_", 0) == 0; }
+remixapi_MaterialHandle createBlack(const std::string &key) {
+  remixapi_MaterialInfoOpaqueEXT opaque = {};
+  opaque.sType = REMIXAPI_STRUCT_TYPE_MATERIAL_INFO_OPAQUE_EXT;
+  opaque.albedoConstant = {0, 0, 0};
+  opaque.opacityConstant = 1;
+  opaque.roughnessConstant = 1;
+  opaque.alphaTestType = 7;
+  remixapi_MaterialInfo info = {};
+  info.sType = REMIXAPI_STRUCT_TYPE_MATERIAL_INFO;
+  info.pNext = &opaque;
+  info.hash = XXH3_64bits(key.data(), key.size()) | 1;
+  info.filterMode = 1;
+  info.wrapModeU = info.wrapModeV = 1;
+  remixapi_MaterialHandle handle = nullptr;
+  if (!g_world.api || g_world.api->CreateMaterial(&info, &handle) != REMIXAPI_ERROR_CODE_SUCCESS)
+    return nullptr;
+  return handle;
+}
+
+// The texture coordinates of a $flowmap water's face: Source's Water shader
+// samples the normal map by the world's x and y, the flow map by the face's
+// own coordinates. The mesh carries the first (the tangents and the waves'
+// directions follow them), and `flow` takes them to the second: the texture
+// vectors solved on the face's plane. (An upright face, a fall, has its own
+// width and height in place of x and y, which do not vary along it.)
+struct FlowMapping {
+  float axes[2][3];
+  float flow[2][3];
+};
+bool flowMapping(const Material &m, const float normal[3], const float point[3], const TexInfo &ti, float width,
+                 float height, FlowMapping &out) {
+  if (!(m.flowNormalScale > 0))
+    return false;
+  float u[3] = {1, 0, 0}, v[3] = {0, -1, 0};
+  if (std::fabs(normal[2]) < 0.5f) {
+    const float length = std::hypot(normal[0], normal[1]);
+    u[0] = -normal[1] / length;
+    u[1] = normal[0] / length;
+    v[1] = 0;
+    v[2] = -1;
+  }
+  for (int k = 0; k < 3; ++k) {
+    out.axes[0][k] = u[k] * m.flowNormalScale;
+    out.axes[1][k] = v[k] * m.flowNormalScale;
+  }
+  auto cross = [](const float a[3], const float b[3], float c[3]) {
+    c[0] = a[1] * b[2] - a[2] * b[1];
+    c[1] = a[2] * b[0] - a[0] * b[2];
+    c[2] = a[0] * b[1] - a[1] * b[0];
+  };
+  float byU[3], byV[3], byN[3];
+  cross(out.axes[1], normal, byU);
+  cross(normal, out.axes[0], byV);
+  cross(out.axes[0], out.axes[1], byN);
+  const float det = dot(out.axes[0], byU);
+  if (!(std::fabs(det) > 1e-12f))
+    return false;
+  const float size[2] = {width, height};
+  for (int r = 0; r < 2; ++r) {
+    const float scale = m.flowWorldScale / size[r];
+    out.flow[r][0] = dot(ti.textureVecs[r], byU) / det * scale;
+    out.flow[r][1] = dot(ti.textureVecs[r], byV) / det * scale;
+    // (The flow map repeats: its whole turns are left out.)
+    const float offset = (ti.textureVecs[r][3] + dot(ti.textureVecs[r], byN) / det * dot(normal, point)) * scale;
+    out.flow[r][2] = offset - std::floor(offset);
+    // One material for the faces of one texture alignment (its bytes are the
+    // key: no negative zeros).
+    for (int k = 0; k < 3; ++k) {
+      const float steps = k < 2 ? 65536.f : 4096.f;
+      out.flow[r][k] = std::round(out.flow[r][k] * steps) / steps + 0.f;
+    }
+  }
+  return true;
+}
+
+// flow: a $flowmap water's material for faces of this mapping (flowMapping).
+int materialByName(const std::string &name, bool brush, const float (*flow)[3]) {
   const std::string key = lower(name);
-  const std::string cacheKey = brush ? "\x01" + key : key;
+  std::string cacheKey = brush ? "\x01" + key : key;
+  if (flow)
+    cacheKey.append("\x03").append(reinterpret_cast<const char *>(flow), 6 * sizeof(float));
   if (auto it = g_world.materialIndex.find(cacheKey); it != g_world.materialIndex.end())
     return it->second;
   int &slot = g_world.materialIndex[cacheKey];
@@ -2515,7 +2608,8 @@ int materialByName(const std::string &name, bool brush) {
     // Its $normalmap, sampled as the Water shader samples it: animated by an
     // AnimatedTexture proxy, moved by a TextureScroll proxy on $bumptransform,
     // and with $scroll1 set ("multi-texture") averaged with two more scrolling
-    // samples ($scroll1, $scroll2; not with a $flowmap, which Source prefers).
+    // samples ($scroll1, $scroll2; not with a $flowmap, which Source prefers:
+    // `flowing` below).
     const auto &proxies = kv.blocks["proxies"];
     auto proxy = [&](const char *key) {
       const auto it = proxies.find(key);
@@ -2537,7 +2631,9 @@ int materialByName(const std::string &name, bool brush) {
     scroll.sType = REMIXAPI_STRUCT_TYPE_MATERIAL_NORMAL_SCROLL_EXT;
     scroll.pNext = &encoding;
     scroll.layers = 1;
-    wchar_t normalPath[32];
+    remixapi_MaterialNormalFlowEXT flowing = {};
+    flowing.sType = REMIXAPI_STRUCT_TYPE_MATERIAL_NORMAL_FLOW_EXT;
+    wchar_t normalPath[32], flowPath[32], noisePath[32];
     if (normal) {
       if (proxy("texturescroll.texturescrollvar") == "$bumptransform") {
         const float rate = float(std::atof(proxy("texturescroll.texturescrollrate").c_str()));
@@ -2563,6 +2659,39 @@ int materialByName(const std::string &name, bool brush) {
       }
       opaque.pNext = &scroll;
       swprintf(normalPath, 32, L"0x%llX", static_cast<unsigned long long>(normal->hash));
+      // A $flowmap: two samples of the normal map moving along it in turns
+      // (remixapi_MaterialNormalFlowEXT), with the shader's own constants. The
+      // parameters without a known default are in every such material.
+      auto number = [&](const char *key, float otherwise) {
+        const auto it = kv.values.find(key);
+        return it == kv.values.end() ? otherwise : float(std::atof(it->second.c_str()));
+      };
+      const float normalSize = number("$flow_normaluvscale", 0), worldSize = number("$flow_worlduvscale", 0),
+                  interval = number("$flow_timeintervalinseconds", 0);
+      SurfaceNormal *flowMap = nullptr, *noise = nullptr;
+      if (kv.values.count("$flowmap") && kv.values.count("$flow_noise_texture") && normalSize > 0 && worldSize > 0 &&
+          interval > 0) {
+        flowMap = surfaceNormal(lower(kv.values["$flowmap"]), 0);
+        noise = surfaceNormal(lower(kv.values["$flow_noise_texture"]), 0);
+      }
+      if (flowMap && noise) {
+        m.flowNormalScale = 1 / normalSize;
+        m.flowWorldScale = 1 / worldSize;
+        if (flow) {
+          swprintf(flowPath, 32, L"0x%llX", static_cast<unsigned long long>(flowMap->hash));
+          swprintf(noisePath, 32, L"0x%llX", static_cast<unsigned long long>(noise->hash));
+          flowing.pNext = &encoding;
+          flowing.flowTexture = flowPath;
+          flowing.noiseTexture = noisePath;
+          std::copy_n(flow[0], 3, flowing.flowU);
+          std::copy_n(flow[1], 3, flowing.flowV);
+          flowing.noiseScale = number("$flow_noise_scale", 0) * normalSize; // from world units
+          flowing.rate = g_world.options.freezeAnimation ? 0 : number("$flow_timescale", 1) / (2 * interval);
+          flowing.distance = number("$flow_uvscrolldistance", 0);
+          flowing.strength = number("$flow_bumpstrength", 1);
+          opaque.pNext = &flowing;
+        }
+      }
     }
     static const bool translucentWater = [] {
       char v[8] = {};
@@ -2613,7 +2742,7 @@ int materialByName(const std::string &name, bool brush) {
     info.pNext = translucentWater ? static_cast<void *>(&boundary) : &opaque;
     if (normal)
       info.normalTexture = normalPath;
-    info.hash = XXH3_64bits(key.data(), key.size()) | 1;
+    info.hash = (flow ? XXH3_64bits(cacheKey.data(), cacheKey.size()) : XXH3_64bits(key.data(), key.size())) | 1;
     info.filterMode = 1;
     info.wrapModeU = info.wrapModeV = 1;
     if (g_world.api && g_world.api->CreateMaterial(&info, &m.ref.handle) == REMIXAPI_ERROR_CODE_SUCCESS) {
@@ -2630,6 +2759,14 @@ int materialByName(const std::string &name, bool brush) {
     std::memcpy(m.waterColor, &translucent.transmittanceColor, sizeof(m.waterColor));
     m.waterDistance = translucent.transmittanceMeasurementDistance;
     m.waterFogEnd = translucentWater && fogWater ? std::max(fogEnd, 1.0f) : 0;
+    slot = int(g_world.materials.size());
+    g_world.materials.push_back(std::move(m));
+    return slot;
+  }
+  if (blackShader(kv.shader)) {
+    m.noCull = std::atoi(kv.values["$nocull"].c_str()) != 0;
+    m.ref.handle = createBlack(cacheKey);
+    m.resolved = m.owned = m.ref.handle != nullptr;
     slot = int(g_world.materials.size());
     g_world.materials.push_back(std::move(m));
     return slot;
@@ -5055,13 +5192,25 @@ bool build(const Bsp &bsp) {
       ++g_world.waterDownFaces;
     } else if (face.dispInfo < 0) {
       g_world.layers.brushFaces += secondLayer(m, false).present;
-      Geometry &g = groupFor(centroid, sky, m, skyboxFace, 0);
+      // A $flowmap water's face: the world's coordinates, and the material of
+      // its texture alignment.
+      FlowMapping mapping;
+      int surface = m;
+      const auto [mappingWidth, mappingHeight] = mappingSize(td);
+      const bool flowing = flowMapping(g_world.materials[size_t(m)], normal, corners[0].data(), ti, float(mappingWidth),
+                                       float(mappingHeight), mapping);
+      if (flowing)
+        surface = materialByName(std::string(g_world.materials[size_t(m)].name), true, mapping.flow);
+      Geometry &g = groupFor(centroid, sky, surface, skyboxFace, 0);
       const uint32_t base = uint32_t(g.vertices.size());
       const size_t firstIndex = g.indices.size();
       for (size_t e = 0; e < corners.size(); ++e) {
         // Use the flat face plane normal (smoothed VRAD vertex normals can bend
         // reflections on flat brush walls).
         g.vertices.push_back(vertex(corners[e].data(), normal, ti, td));
+        if (flowing)
+          for (int k = 0; k < 2; ++k)
+            g.vertices.back().texcoord[k] = dot(mapping.axes[k], corners[e].data());
       }
       g_world.cull.sideFaces += face.side != 0;
       ++(winding < 0 ? g_world.cull.clockwise : winding > 0 ? g_world.cull.counterClockwise : g_world.cull.degenerate);
@@ -7236,6 +7385,21 @@ bool mirrorsOn() { return mirrorsEnabled(); }
 bool leftToEngine(const char *materialName) {
   return materialName && *materialName && !g_world.liveMaterials.empty() &&
          g_world.liveMaterials.count(lower(materialName)) != 0;
+}
+
+bool providesWater(const char *materialName) {
+  if (!g_active || !materialName || !*materialName)
+    return false;
+  const auto it = g_world.materialIndex.find("\x01" + lower(materialName)); // (as the map's faces name it)
+  return it != g_world.materialIndex.end() && it->second >= 0 && g_world.materials[size_t(it->second)].waterBody &&
+         g_world.materials[size_t(it->second)].resolved;
+}
+
+remixapi_MaterialHandle blackMaterial(const char *shader) {
+  if (!shader || !g_world.api || !blackShader(lower(shader)))
+    return nullptr;
+  static const remixapi_MaterialHandle black = createBlack("black shader"); // for the process
+  return black;
 }
 
 bool waterBottomMaterial(const char *materialName) {

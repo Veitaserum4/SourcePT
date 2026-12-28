@@ -263,6 +263,14 @@ remixapi_MaterialHandle refractMaterial(const char *materialName);
 // below. (The engine keeps no such parameter on a LightmappedGeneric one, so
 // the file is read; once per name.) Render thread.
 bool waterBottomMaterial(const char *materialName);
+// Whether a material (as the material system names it) is one the map's own
+// water faces have here: a translucent body in place of the engine's draws of
+// them. Render thread.
+bool providesWater(const char *materialName);
+// The black surface of Source's Black shader, for an engine draw with it
+// (`shader`: the bound material's); null for other shaders, and before a map
+// is read. Render thread.
+remixapi_MaterialHandle blackMaterial(const char *shader);
 // The rate (texture coordinates a second) at which a material's TextureScroll
 // proxy moves the texture transform `variable` ("$texture2transform"), by its
 // VMT. False without one. (A fast one wraps between frames: not measurable

@@ -1,4 +1,5 @@
 #pragma once
+#include <cstdint>
 #include <string>
 #include <vector>
 
@@ -8,9 +9,9 @@
 // docs/PACKAGE_FORMAT.md; map PBR remasters ship this way). The item's .gma
 // holds native/manifest.json and, under native/root/, the files to place:
 // rtx-remix/mods/<mod>/... and garrysmod/addons/<add-on>/.... GMod refuses
-// to mount such an archive and OpenRemix reads mods from a directory, so the
-// proxy unpacks each file where it is read: the mods into the mods directory
-// startRemix configures, the add-ons into garrysmod/addons.
+// to mount such an archive. The proxy places the add-ons and mod stages
+// where they are read. With a texture reader, OpenRemix can stream DDS
+// files from the verified archive. Older runtimes get loose textures too.
 //
 // Only items an account on this computer subscribed to count (Steam's
 // appworkshop_4000.acf names a subscriber), less the ones switched off in
@@ -30,19 +31,30 @@
 // (OPENREMIX_PROXY=0, no runtime DLL, or a runtime that failed to start), the
 // add-on folders of packages that require Remix are left out of GMod's
 // searches of garrysmod/addons. OPENREMIX_PROXY_WORKSHOP=0 turns all of it
-// off; with OPENREMIX_PROXY_MODS=0 the mods placed before stay as they are.
+// off. OPENREMIX_PROXY_WORKSHOP_TEXTURES=0 restores the loose textures.
+// With OPENREMIX_PROXY_MODS=0 the mods placed before stay as they are.
 namespace proxy::workshop {
 
 // The first CreateInterface, in the game (gmod_win64.exe beside garrysmod/).
 // `runtime`: the proxy is on and its runtime is there; `modsDir`: where the
 // runtime reads mods (empty: none). With a runtime it finds the packages and
 // places their add-on folders before it returns, ahead of GMod mounting
-// garrysmod/addons, and unpacks their mods on a thread.
+// garrysmod/addons.
 void begin(bool runtime, const std::wstring &modsDir);
-// startRemix, before the runtime starts (its Startup reads the mods
-// directory): waits for that thread while it makes progress. A start with
-// nothing new only compares sizes and times.
-void finish();
+// Optional remixapi_SetTextureReaderEXT v1 (Win64). Keep builds against
+// earlier OpenRemix headers working. The runtime copies the descriptor.
+struct TextureReader {
+  uint32_t structSize, version;
+  void *userData;
+  uint64_t (*read)(void *, const char *, uint64_t, void *, uint64_t);
+  uint64_t cacheKey;
+};
+using SetTextureReader = int (*)(const TextureReader *);
+// startRemix, before Startup reads the mods directory. Only a successful
+// registration in this runtime lets the worker omit loose copies.
+void finish(void *runtime);
+// After the runtime has stopped its texture workers.
+void shutdown();
 // startRemix failed: the session has no runtime from now on.
 void runtimeFailed();
 
@@ -53,6 +65,7 @@ struct Options {
   std::wstring statePath; // the record of what was placed
   std::wstring steamapps; // empty: the game's library, else Steam's libraryfolders.vdf
   std::wstring steamRoot; // empty: HKCU\Software\Valve\Steam SteamPath
+  SetTextureReader setTextureReader = nullptr;
 };
 void deploy(const Options &options);
 // The add-on folders a session without a runtime hides, as recorded.

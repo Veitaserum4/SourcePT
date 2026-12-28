@@ -284,6 +284,12 @@ test('Source loose and VPK relative model paths', source_fs_test,
 test('Source default content roots without optional game mounts', source_fs_test,
   args: [meson.current_build_dir() / 'source-fs-default-readback', 'without-mounts'])
 
+workshop_test = executable('workshop-content-test', 'tests/workshop_content.cpp', 'src/workshop_content.cpp',
+  cpp_args: cpp_args, dependencies: bcrypt_dep,
+  include_directories: include_directories('src'), link_args: link_args)
+test('Workshop archive reads, migration and legacy fallback', workshop_test,
+  args: [meson.current_build_dir() / 'workshop-fixtures'])
+
 # A diagnostic map host: reads installed content without injecting into the game.
 executable('bsp-replay', 'tools/bsp_replay.cpp', 'tools/replay_settings.cpp', 'tools/replay_timing.cpp', 'tools/probe_receivers.cpp',
   'tools/replay_sky.cpp', 'src/bake_sky_cache.cpp',

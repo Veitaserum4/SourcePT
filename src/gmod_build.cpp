@@ -496,9 +496,15 @@ const char *mirrors(Client &c) {
     refractive = vtable && relative(m, at + 3) == vtable;
   if (!refractive)
     return "the view drawn there is not a CRefractiveGlassView";
-  // and the reflection's AddViewToScene (kept); new CRefractiveGlassView (0x148 bytes)
-  if (!any(m, site - 0x280, site, "48 8B 01 FF 10 B9 48 01 00 00"))
+  // and the reflection's AddViewToScene; new CRefractiveGlassView (0x148 bytes)
+  const uintptr_t reflectionSite = pe::findNext(m, site - 0x280, site, "48 8B 01 FF 10 B9 48 01 00 00");
+  if (!reflectionSite)
     return "the reflection view's AddViewToScene call not found";
+  Patch &reflPatch = c.reflectionView;
+  reflPatch.rva = reflectionSite;
+  reflPatch.size = 5;
+  copy(reflPatch.original, m, reflectionSite, 5);
+  std::memcpy(reflPatch.patched, kNop5, 5);
   Patch &patch = c.refractionView;
   patch.rva = site + 8;
   patch.size = 5;

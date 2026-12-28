@@ -1,4 +1,8 @@
+#ifndef _WIN32_WINNT
+#define _WIN32_WINNT 0x0602 // FILE_ID_INFO. A failed identity query disables the verification cache.
+#endif
 #include "workshop_content.h"
+#include "workshop_usdz.h"
 
 #include "d3d_hooks.h"
 #include "diag.h"
@@ -18,7 +22,9 @@
 #include <list>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <set>
+#include <shared_mutex>
 #include <string>
 #include <utility>
 #include <vector>
@@ -37,6 +43,8 @@ constexpr uint64_t kDiskMargin = uint64_t(512) << 20;
 
 // Bytes read or written while placing: finish() waits while this moves.
 std::atomic<uint64_t> g_progress{0};
+constexpr ULONGLONG kStall = 2 * 60 * 1000;
+std::atomic<bool> g_stopping{false};
 
 void say(const char *fmt, ...) {
   char text[900];
@@ -355,11 +363,7 @@ private:
   bool failed_ = false;
 };
 
-std::string hashFile(const std::wstring &path) {
-  HANDLE f = CreateFileW(longPath(path).c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
-                         FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
-  if (f == INVALID_HANDLE_VALUE)
-    return {};
+std::string hashHandle(HANDLE f) {
   Sha256 sha;
   std::vector<uint8_t> buffer(size_t(1) << 20);
   bool ok = sha.ok();
@@ -369,8 +373,17 @@ std::string hashFile(const std::wstring &path) {
       break;
     g_progress += got;
   }
-  CloseHandle(f);
   return ok ? sha.hex() : std::string();
+}
+
+std::string hashFile(const std::wstring &path) {
+  HANDLE f = CreateFileW(longPath(path).c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+                         FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
+  if (f == INVALID_HANDLE_VALUE)
+    return {};
+  const auto result = hashHandle(f);
+  CloseHandle(f);
+  return result;
 }
 
 bool lowerHex64(const std::string &s) {
@@ -992,7 +1005,7 @@ struct Root {
 struct Package {
   std::string item, id, version, manifest; // manifest: the SHA-256 of manifest.json
   bool requiresRemix = false;              // its add-ons only make sense with a runtime
-  std::wstring archivePath;
+  std::shared_ptr<void> source; // same read-only handle from indexing through texture streaming
   Archive archive;
   std::vector<Root> roots;
 };
@@ -1199,16 +1212,14 @@ Read readPackage(const std::string &item, const std::wstring &path, Package &p, 
     return Read::Invalid;
   }
   p.item = item;
-  p.archivePath = path;
+  p.source.reset(f, CloseHandle);
   std::string manifest;
   bool io = false;
   if (!readArchive(f, p.archive, why, io)) {
-    CloseHandle(f);
     return io ? Read::Invalid : Read::Unreadable;
   }
   const auto found = p.archive.byName.find(kManifestPath);
   if (found == p.archive.byName.end()) {
-    CloseHandle(f);
     return Read::NotPackage;
   }
   const Member &m = p.archive.members[found->second];
@@ -1226,7 +1237,6 @@ Read readPackage(const std::string &item, const std::wstring &path, Package &p, 
     if (!ok)
       why = "its manifest could not be read";
   }
-  CloseHandle(f);
   if (!ok)
     return Read::Invalid;
   Sha256 sha;
@@ -1259,6 +1269,7 @@ struct RootRecord {
   std::string item, package, version, manifest;
   bool requiresRemix = false, createOnly = false;
   std::vector<FileRecord> files;
+  std::string verified; // cache key only. No paths, offsets or ownership are recovered from it.
 };
 
 struct ScanRecord {
@@ -1295,6 +1306,7 @@ bool addonRoot(const std::string &path) { return startsWith(fold(path), kAddonsP
 //   scan <item> <size> <time> <0|1>    the item's archive when it was last read
 //   root <path> <target> <item> <package> <version> <manifest SHA-256> <flags>
 //   file <path below the root> <size> <time> <SHA-256>    of the root above
+//   verified <SHA-256>   identity of the archive and verified ranges, ignored by older proxies
 // A target inside the game root is kept relative to it, so an install moved
 // or copied with its record still names its own folders. Flags:
 // requires-remix, create-only (none in an older record).
@@ -1353,6 +1365,8 @@ struct State {
         } else {
           ++dropped;
         }
+      } else if (f[0] == "verified" && root && f.size() == 2 && lowerHex64(f[1])) {
+        root->verified = f[1];
       } else if (f[0] == "file" && root && f.size() == 5 && (f[1].empty() || !pathProblem(f[1])) && number(f[2]) &&
                  number(f[3]) && lowerHex64(f[4])) {
         root->files.push_back(
@@ -1381,6 +1395,8 @@ struct State {
         flags += flags.empty() ? "create-only" : ",create-only";
       text += "root\t" + root.path + "\t" + narrow(t.size() > base.size() + 1 && overlaps(t, base) ? t.substr(base.size() + 1) : t) +
               "\t" + root.item + "\t" + root.package + "\t" + root.version + "\t" + root.manifest + "\t" + flags + "\n";
+      if (!root.verified.empty())
+        text += "verified\t" + root.verified + "\n";
       for (const FileRecord &file : root.files) {
         snprintf(digits, sizeof(digits), "\t%llu\t%llu\t", (unsigned long long)file.size, (unsigned long long)file.time);
         text += "file\t" + file.path + digits + file.sha256 + "\n";
@@ -1539,6 +1555,161 @@ std::wstring findLibrary(const Options &o, std::string &how) {
 
 // ---------------------------------------------------------------- placing
 
+std::wstring textureKey(std::wstring path) {
+  std::replace(path.begin(), path.end(), L'/', L'\\');
+  path = upper(std::move(path));
+  if (path.compare(0, 8, L"\\\\?\\UNC\\") == 0)
+    return L"\\\\" + path.substr(8);
+  if (path.compare(0, 4, L"\\\\?\\") == 0)
+    path.erase(0, 4);
+  return path;
+}
+
+struct Range {
+  std::shared_ptr<void> source;
+  uint64_t offset, size;
+
+  bool read(uint64_t at, void *data, uint64_t bytes) const {
+    if (!bytes || bytes > MAXDWORD || at > size || bytes > size - at)
+      return false;
+    // An explicit position for every read, including concurrent mip requests.
+    // The source is opened synchronously, so the stack OVERLAPPED lives long enough.
+    OVERLAPPED pos{};
+    pos.Offset = DWORD(offset + at);
+    pos.OffsetHigh = DWORD((offset + at) >> 32);
+    DWORD got = 0;
+    return ReadFile(source.get(), data, DWORD(bytes), &got, &pos) && got == bytes;
+  }
+};
+
+using Textures = std::map<std::wstring, Range>;
+struct TextureStore {
+  std::shared_mutex mutex;
+  Textures files;
+
+  static uint64_t read(void *context, const char *utf8, uint64_t at, void *out, uint64_t bytes) noexcept {
+    try {
+      if (!utf8)
+        return 0;
+      const auto key = textureKey(widen(utf8));
+      auto &store = *static_cast<TextureStore *>(context);
+      std::shared_lock lock(store.mutex);
+      const auto found = store.files.find(key);
+      if (found == store.files.end())
+        return 0;
+      const Range &file = found->second;
+      if (!out)
+        return file.size;
+      return file.read(at, out, bytes) ? bytes : 0;
+    } catch (...) {
+      return 0;
+    }
+  }
+};
+
+TextureStore g_textures;
+
+bool textureContainer(const std::string &name) {
+  return startsWith(name, "textures-") && endsWith(name, ".usdz") && name.size() > 14 &&
+         number(name.substr(9, name.size() - 14));
+}
+
+// Only whole, ordinary DDS files, or the numbered texture-only containers in
+// a mod's top directory. Register the inner paths the USD stage actually names.
+bool indexTextures(Textures &result, const std::wstring &path, const std::string &relative, const Range &range) {
+  constexpr uint64_t maxTexture = uint64_t(512) << 20; // OpenRemix's decoder
+  if (endsWith(relative, ".dds") && range.size && range.size <= maxTexture) {
+    result.insert_or_assign(textureKey(path), range);
+    return true;
+  }
+  if (!textureContainer(relative))
+    return false;
+  const auto folder = parentOf(path);
+  Textures nested;
+  const auto read = [&](uint64_t at, void *data, size_t size) { return range.read(at, data, size); };
+  const auto add = [&](const std::string &name, uint64_t offset, uint64_t size) {
+    if (pathProblem(name))
+      return false;
+    if (fold(name) == relative.substr(0, relative.size() - 1) + "a")
+      return true; // the small descriptive USD layer of the same name
+    if (!endsWith(fold(name), ".dds") || !size || size > maxTexture)
+      return false;
+    return nested.emplace(textureKey(below(folder, name)), Range{range.source, range.offset + offset, size}).second;
+  };
+  if (!storedTextures(range.size, read, add) || nested.empty())
+    return false;
+  result.merge(nested); // A directly listed DDS takes precedence.
+  return true;
+}
+
+// A hit skips hashing only. Selection, the GMAD directory, the manifest and
+// every range are rebuilt from the open archive even on unchanged starts.
+std::string verificationKey(const Package &p, const std::vector<const File *> &files) {
+  FILE_ID_INFO id{};
+  FILE_BASIC_INFO times{};
+  LARGE_INTEGER size{};
+  const HANDLE f = p.source.get();
+  if (!GetFileInformationByHandleEx(f, FileIdInfo, &id, sizeof(id)) || !id.VolumeSerialNumber ||
+      !std::any_of(std::begin(id.FileId.Identifier), std::end(id.FileId.Identifier), [](BYTE b) { return b != 0; }) ||
+      !GetFileInformationByHandleEx(f, FileBasicInfo, &times, sizeof(times)) || !times.CreationTime.QuadPart ||
+      !times.ChangeTime.QuadPart || !times.LastWriteTime.QuadPart || !GetFileSizeEx(f, &size))
+    return {};
+  Sha256 key;
+  key.update(&id, sizeof(id));
+  key.update(&size, sizeof(size));
+  key.update(&times.CreationTime, sizeof(times.CreationTime));
+  key.update(&times.LastWriteTime, sizeof(times.LastWriteTime));
+  key.update(&times.ChangeTime, sizeof(times.ChangeTime));
+  key.update(p.manifest.data(), p.manifest.size());
+  for (const File *file : files) {
+    const Member &m = p.archive.members[file->member];
+    key.update(&m.offset, sizeof(m.offset));
+    key.update(&m.size, sizeof(m.size));
+    key.update(file->sha256.data(), file->sha256.size());
+  }
+  return key.hex();
+}
+
+// Pin the file being checked. Do not follow a link out of a managed mod
+// either to remove a duplicate or to index a player's own texture pack.
+Range looseTexture(const std::wstring &path, bool owned) {
+  const HANDLE f = CreateFileW(longPath(path).c_str(), GENERIC_READ | (owned ? DELETE : 0),
+                               FILE_SHARE_READ | (owned ? 0 : FILE_SHARE_DELETE), nullptr, OPEN_EXISTING,
+                               FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+  if (f == INVALID_HANDLE_VALUE)
+    return {};
+  const std::shared_ptr<void> file(f, CloseHandle);
+  BY_HANDLE_FILE_INFORMATION info{};
+  std::wstring actual(32768, L'\0');
+  const DWORD length = GetFinalPathNameByHandleW(f, actual.data(), DWORD(actual.size()), FILE_NAME_NORMALIZED);
+  if (!length || length >= actual.size() || !GetFileInformationByHandle(f, &info) ||
+      (info.dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY)))
+    return {};
+  actual.resize(length);
+  if (textureKey(actual) != textureKey(path))
+    return {};
+  return {file, 0, uint64_t(info.nFileSizeHigh) << 32 | info.nFileSizeLow};
+}
+
+// Retire only the exact handle that matched the previous record.
+enum class Retire { Removed, Edited, Retry };
+Retire removeChecked(HANDLE f) {
+  FILE_DISPOSITION_INFO disposition{TRUE};
+  return !g_stopping && SetFileInformationByHandle(f, FileDispositionInfo, &disposition, sizeof(disposition))
+             ? Retire::Removed
+             : Retire::Retry;
+}
+
+Retire retireDuplicate(const std::wstring &path, const FileRecord &old) {
+  const Range file = looseTexture(path, true);
+  if (!file.source)
+    return Retire::Retry;
+  const std::string digest = hashHandle(file.source.get());
+  if (digest.empty())
+    return Retire::Retry;
+  return digest == old.sha256 ? removeChecked(file.source.get()) : Retire::Edited;
+}
+
 struct Planned {
   const Package *package;
   const Root *root;
@@ -1550,50 +1721,57 @@ struct Planned {
 // in place. Written through to the disk (about 15% slower than cached, a
 // flush per file doubles the time), so a power cut cannot leave one whose
 // size and time match the record but not its contents. On failure `temp` is
-// gone.
+// gone. With an empty destination do the identical check without a copy.
 bool extract(HANDLE archive, const Member &m, const std::wstring &temp, const std::string &sha256,
              std::vector<uint8_t> &buffer, std::string &why) {
-  if (!makeDirectories(parentOf(temp))) {
+  if (!temp.empty() && !makeDirectories(parentOf(temp))) {
     why = "its folder could not be made (error " + std::to_string(GetLastError()) + ")";
     return false;
   }
-  HANDLE out = CreateFileW(longPath(temp).c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
-                           FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN | FILE_FLAG_WRITE_THROUGH, nullptr);
+  HANDLE out = temp.empty() ? nullptr :
+      CreateFileW(longPath(temp).c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
+                  FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN | FILE_FLAG_WRITE_THROUGH, nullptr);
   if (out == INVALID_HANDLE_VALUE) {
     why = "error " + std::to_string(GetLastError()) + " making it";
     return false;
   }
-  LARGE_INTEGER at;
-  at.QuadPart = LONGLONG(m.offset);
   Sha256 sha;
   std::string failure;
   if (!sha.ok())
     failure = "SHA-256 is not available (bcrypt.dll)";
-  else if (!SetFilePointerEx(archive, at, nullptr, FILE_BEGIN))
-    failure = "error " + std::to_string(GetLastError()) + " reading the archive";
   for (uint64_t left = m.size; failure.empty() && left;) {
     const DWORD chunk = DWORD(std::min<uint64_t>(left, buffer.size()));
     DWORD got = 0, wrote = 0;
-    if (!ReadFile(archive, buffer.data(), chunk, &got, nullptr)) {
+    // After a stall an earlier root might already be streaming from this handle.
+    OVERLAPPED pos{};
+    const uint64_t offset = m.offset + (m.size - left);
+    pos.Offset = DWORD(offset);
+    pos.OffsetHigh = DWORD(offset >> 32);
+    if (g_stopping) {
+      failure = "the session has ended";
+    } else if (!ReadFile(archive, buffer.data(), chunk, &got, &pos)) {
       failure = "error " + std::to_string(GetLastError()) + " reading the archive";
     } else if (got != chunk) {
       failure = "the archive is shorter than its index (changed since it was read?)";
-    } else if (sha.update(buffer.data(), got), !WriteFile(out, buffer.data(), got, &wrote, nullptr)) {
+    } else if (out && !WriteFile(out, buffer.data(), got, &wrote, nullptr)) {
       failure = "error " + std::to_string(GetLastError()) + " writing it";
-    } else if (wrote != got) {
+    } else if (out && wrote != got) {
       failure = "a short write";
     } else {
+      sha.update(buffer.data(), got);
       left -= got;
       g_progress += got;
     }
   }
-  CloseHandle(out);
+  if (out)
+    CloseHandle(out);
   if (failure.empty() && sha.hex() != sha256)
     failure = "its SHA-256 differs from the manifest's";
   if (failure.empty())
     return true;
   why = failure;
-  DeleteFileW(longPath(temp).c_str());
+  if (out)
+    DeleteFileW(longPath(temp).c_str());
   return false;
 }
 
@@ -1660,11 +1838,22 @@ public:
 
   // Steam's records, the packages and where each of their roots goes.
   void prepare() {
-    // One game at a time places packages, until it is done with them (two
-    // -multirun clients would each write the record from their own copy):
-    // the other places nothing.
-    lock_ = CreateFileW(longPath(o_.statePath + L".lock").c_str(), GENERIC_WRITE | DELETE, 0, nullptr, OPEN_ALWAYS,
-                        FILE_ATTRIBUTE_NORMAL | FILE_FLAG_DELETE_ON_CLOSE, nullptr);
+    // A second -multirun client needs its own reader. Wait for the current
+    // deployer to finish before taking a fresh snapshot of the record.
+    ULONGLONG changed = GetTickCount64();
+    auto last = status(o_.statePath);
+    for (;;) {
+      lock_ = CreateFileW(longPath(o_.statePath + L".lock").c_str(), GENERIC_WRITE | DELETE, 0, nullptr, OPEN_ALWAYS,
+                          FILE_ATTRIBUTE_NORMAL | FILE_FLAG_DELETE_ON_CLOSE, nullptr);
+      if (lock_ != INVALID_HANDLE_VALUE || GetLastError() != ERROR_SHARING_VIOLATION ||
+          GetTickCount64() - changed >= kStall)
+        break;
+      Sleep(100);
+      const auto current = status(o_.statePath);
+      if (last.time != current.time || last.size != current.size)
+        changed = GetTickCount64();
+      last = current;
+    }
     if (lock_ == INVALID_HANDLE_VALUE) {
       const DWORD error = GetLastError();
       if (error == ERROR_SHARING_VIOLATION)
@@ -1816,6 +2005,32 @@ public:
 
   // Add-on folders, before GMod mounts garrysmod/addons.
   void addons() { apply(true); }
+  void enableTextures(SetTextureReader install) {
+    if (!install || !ready_ || o_.modsDir.empty())
+      return;
+    Sha256 key;
+    bool mods = false;
+    for (const Planned &p : plan_)
+      if (!p.root->addon && !p.root->createOnly) {
+        key.update(p.package->manifest.data(), p.package->manifest.size());
+        for (const auto &file : p.root->files)
+          if (textureContainer(fold(file.path))) {
+            const auto loose = status(below(p.target, file.path));
+            key.update(&loose.time, sizeof(loose.time));
+            key.update(&loose.size, sizeof(loose.size));
+          }
+        mods = true;
+      }
+    if (!mods)
+      return;
+    const auto digest = key.hex();
+    if (digest.empty())
+      return;
+    TextureReader reader{sizeof(reader), 1, &g_textures, &TextureStore::read,
+                         std::strtoull(digest.substr(0, 16).c_str(), nullptr, 16)};
+    textures_ = install(&reader) == 0;
+    say("OpenRemix texture reader %s", textures_ ? "ready" : "declined: unpacking textures");
+  }
   // Remix mods, before the runtime reads the mods directory. Without one the
   // mods placed before stay as they are.
   void mods() {
@@ -1831,7 +2046,7 @@ private:
   std::vector<std::wstring> kept_;
   std::wstring backup_; // this start's backup folder
   HANDLE lock_ = INVALID_HANDLE_VALUE;
-  bool ready_ = false;
+  bool ready_ = false, textures_ = false;
 
   bool save() {
     if (state_.save(o_.statePath))
@@ -1864,7 +2079,7 @@ private:
         save();
     }
     for (const Planned &p : plan_)
-      if (p.root->addon == addons)
+      if (!g_stopping && p.root->addon == addons)
         place(p);
   }
 
@@ -1992,14 +2207,52 @@ private:
       bool backup;
     };
     std::vector<Job> jobs;
+    std::vector<const File *> direct;
+    std::map<const File *, std::shared_ptr<void>> checkedContainers;
+    Textures textures;
     size_t current = 0, stayed = 0;
-    uint64_t bytes = 0;
+    uint64_t bytes = 0, inPlace = 0;
     std::string firstStayed;
     for (const File &file : root.files) {
       const std::wstring path = below(p.target, file.path);
       const std::string key = fold(file.path);
       const auto found = placed.find(key);
       const bool recorded = found != placed.end();
+      const bool modRoot = std::count(root.path.begin(), root.path.end(), '/') == 2;
+      const bool container = modRoot && textureContainer(key);
+      if (textures_ && !root.addon && !root.createOnly) {
+        const Member &m = package.archive.members[file.member];
+        // A container must belong to the entire mod root. A root naming
+        // just one file cannot supply any of its siblings.
+        const auto relative = modRoot ? key : fold(m.name);
+        // Loose DDS files already win in OpenRemix. It has no USDZ index,
+        // so provide any edited or unowned container from its own handle.
+        Range loose{};
+        if (container && status(path).exists) {
+          loose = looseTexture(path, recorded);
+          const auto digest = recorded && loose.source ? hashHandle(loose.source.get()) : std::string();
+          if (!recorded || digest != found->second.sha256) {
+            if (recorded && !digest.empty()) {
+              placed.erase(found);
+              dirty = true;
+            }
+            if (!loose.source)
+              loose = looseTexture(path, false);
+            if (!loose.source || !indexTextures(textures, path, key, loose))
+              say("%s: cannot read loose texture archive %s", label.c_str(), file.path.c_str());
+            if (!stayed++)
+              firstStayed = file.path;
+            continue;
+          }
+        }
+        if (indexTextures(textures, path, relative, {package.source, m.offset, m.size})) {
+          if (loose.source)
+            checkedContainers.emplace(&file, loose.source);
+          direct.push_back(&file);
+          inPlace += m.size;
+          continue;
+        }
+      }
       Status s;
       if (recorded && unchanged(path, found->second, s)) {
         if (found->second.time != s.time) {
@@ -2016,6 +2269,12 @@ private:
           s = status(path);
         if (!s.exists) {
           jobs.push_back({&file, path, {}, false});
+        } else if (!recorded && !root.addon && (container || endsWith(fold(file.path.empty() ? root.path : file.path), ".dds"))) {
+          // A loose override added while this texture was served by the
+          // archive remains the player's, including on a legacy runtime.
+          if (!stayed++)
+            firstStayed = file.path;
+          continue;
         } else if (!s.directory && s.size == file.size && hashFile(path) == file.sha256) {
           placed[key] = {file.path, s.size, s.time, file.sha256}; // already the package's
           dirty = true;
@@ -2035,7 +2294,7 @@ private:
       }
       bytes += file.size;
     }
-    if (!record && jobs.empty()) {
+    if (!record && jobs.empty() && direct.empty()) {
       say("%s: nothing to place (folders where its files go)", label.c_str());
       return;
     }
@@ -2048,35 +2307,40 @@ private:
         firstFailure = what;
     };
     const ULONGLONG started = GetTickCount64();
-    if (!jobs.empty()) {
+    const std::string verified = direct.empty() ? std::string() : verificationKey(package, direct);
+    const bool cached = record && !verified.empty() && record->verified == verified;
+    if (!jobs.empty() || !direct.empty()) {
       // Room for the new files beside the old ones.
       std::wstring existing = p.target;
       while (!existing.empty() && !status(existing).exists)
         existing = parentOf(existing);
       ULARGE_INTEGER available = {};
-      if (GetDiskFreeSpaceExW(longPath(existing + L"\\").c_str(), &available, nullptr, nullptr) &&
+      if (!jobs.empty() && GetDiskFreeSpaceExW(longPath(existing + L"\\").c_str(), &available, nullptr, nullptr) &&
           available.QuadPart < bytes + kDiskMargin) {
         say("%s: not placed: it needs %s, and the drive has %s free", label.c_str(), gib(bytes).c_str(),
             gib(available.QuadPart).c_str());
         commit(record, placed, dirty);
         return;
       }
-      HANDLE archive = CreateFileW(longPath(package.archivePath).c_str(), GENERIC_READ,
-                                   FILE_SHARE_READ | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
-                                   FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
-      if (archive == INVALID_HANDLE_VALUE) {
-        say("%s: not placed: its archive could not be opened (error %lu)", label.c_str(), GetLastError());
-        commit(record, placed, dirty);
-        return;
+      const HANDLE archive = package.source.get();
+      std::vector<uint8_t> buffer(jobs.empty() && cached ? 0 : size_t(4) << 20);
+      // A failed hash must not expose a new stage or retire any old files.
+      if (!cached) {
+        for (const File *file : direct) {
+          std::string why;
+          if (!extract(archive, package.archive.members[file->member], {}, file->sha256, buffer, why)) {
+            say("%s: not placed: %s: %s", label.c_str(), file->path.c_str(), why.c_str());
+            return;
+          }
+        }
       }
       if (!record) {
         // The folder is the proxy's from here on, once the record says so.
         state_.roots.push_back(
-            {root.path, p.target, package.item, package.id, {}, {}, package.requiresRemix, root.createOnly, {}});
+            {root.path, p.target, package.item, package.id, {}, {}, package.requiresRemix, root.createOnly, {}, {}});
         record = &state_.roots.back();
         if (!save()) {
           state_.roots.pop_back();
-          CloseHandle(archive);
           say("%s: not placed: the record could not be written", label.c_str());
           return;
         }
@@ -2084,8 +2348,8 @@ private:
       // Every new file is written and checked beside its place first (what a
       // start cut short left there goes): a version goes in whole or not at
       // all. Then each is put in place, the entry files last.
-      removeEmptyFolders(p.target);
-      std::vector<uint8_t> buffer(size_t(4) << 20);
+      if (!jobs.empty())
+        removeEmptyFolders(p.target);
       for (size_t i = 0; i < jobs.size() && !failed; ++i) {
         std::string why;
         const std::wstring temp = parentOf(jobs[i].path) + L"\\" + temporaryName(i);
@@ -2094,7 +2358,6 @@ private:
         else
           fail(jobs[i].file->path + ": " + why);
       }
-      CloseHandle(archive);
       for (Job &job : jobs) {
         if (job.temp.empty())
           continue;
@@ -2116,6 +2379,42 @@ private:
       }
     }
 
+    if (!failed && !g_stopping && !textures.empty()) {
+      {
+        std::unique_lock lock(g_textures.mutex);
+        g_textures.files.merge(textures);
+      }
+      // The record describes physical files only. A downgrade or a runtime
+      // without the callback will see the missing files and restore them.
+      size_t retired = 0;
+      for (const File *file : direct) {
+        if (g_stopping)
+          break;
+        const auto old = placed.find(fold(file->path));
+        if (old == placed.end())
+          continue;
+        const auto path = below(p.target, file->path);
+        if (status(path).exists) {
+          const auto checked = checkedContainers.find(file);
+          const auto result = checked != checkedContainers.end() ? removeChecked(checked->second.get())
+                                                                  : retireDuplicate(path, old->second);
+          if (result == Retire::Retry) {
+            ++undeletable;
+            continue;
+          }
+          if (result == Retire::Removed)
+            ++retired;
+        }
+        placed.erase(old);
+        dirty = true;
+      }
+      say("%s: %zu members (%s) read in place, %s, %zu duplicate copies retired", label.c_str(), direct.size(),
+          gib(inPlace).c_str(), cached ? "already verified" : "verified", retired);
+    }
+    if (!failed && record->verified != verified) {
+      record->verified = verified;
+      dirty = true;
+    }
     // The files this version no longer has go once it is in place (a changed
     // replace-owned one into the backup). One that cannot stays recorded, to
     // be tried again at the next start.
@@ -2148,7 +2447,7 @@ private:
     }
     commit(record, placed, dirty);
     // Nothing of it placed: no claim or empty folders left behind.
-    if (placed.empty() && removeEmptyFolders(p.target)) {
+    if (placed.empty() && direct.empty() && removeEmptyFolders(p.target)) {
       removeEmptyParents(*record);
       state_.roots.remove_if([&](const RootRecord &r) { return &r == record; });
       save();
@@ -2167,7 +2466,7 @@ private:
     if (stayed)
       line += ", " + std::to_string(stayed) + " changed or not the proxy's stay (first: " + firstStayed + ")";
     if (undeletable)
-      line += ", " + std::to_string(undeletable) + " it no longer has could not be removed (tried again)";
+      line += ", " + std::to_string(undeletable) + " loose files could not be removed (tried again)";
     if (failed)
       line += ", FAILED (" + firstFailure + "): tried again at the next start";
     say("%s", line.c_str());
@@ -2329,9 +2628,8 @@ void hideRtxOnly() {
 
 // ---------------------------------------------------------------- the session
 
-HANDLE g_thread = nullptr;
-// No progress for this long and the runtime starts without the mods.
-constexpr ULONGLONG kStall = 2 * 60 * 1000;
+std::unique_ptr<Deployer> g_pending;
+HANDLE g_lateWorker = nullptr; // a stalled deployment, still owned until shutdown
 
 DWORD WINAPI modsThread(void *deployer) {
   std::unique_ptr<Deployer> d(static_cast<Deployer *>(deployer));
@@ -2394,11 +2692,7 @@ void begin(bool runtime, const std::wstring &modsDir) {
           "mods placed before stay as they are");
       return;
     }
-    g_thread = CreateThread(nullptr, 0, modsThread, d.get(), 0, nullptr);
-    if (g_thread)
-      d.release(); // the thread's now
-    else
-      modsThread(d.release());
+    g_pending = std::move(d);
   } catch (const std::exception &e) {
     say("failed: %s", e.what());
   } catch (...) {
@@ -2406,26 +2700,39 @@ void begin(bool runtime, const std::wstring &modsDir) {
   }
 }
 
-void finish() {
-  if (!g_thread)
+void finish(void *runtime) {
+  auto d = std::move(g_pending);
+  if (!d)
     return;
+  auto install = proc<SetTextureReader>(static_cast<HMODULE>(runtime), "remixapi_SetTextureReaderEXT");
+  wchar_t mode[8] = {};
+  if (GetEnvironmentVariableW(L"OPENREMIX_PROXY_WORKSHOP_TEXTURES", mode, 8) && mode[0] == L'0')
+    install = nullptr;
+  if (!install)
+    say("texture reader unavailable or disabled: unpacking textures");
+  d->enableTextures(install);
+  const HANDLE thread = CreateThread(nullptr, 0, modsThread, d.get(), 0, nullptr);
+  if (!thread) {
+    modsThread(d.release());
+    return;
+  }
+  d.release();
   const ULONGLONG started = GetTickCount64();
-  if (WaitForSingleObject(g_thread, 500) == WAIT_TIMEOUT) {
+  if (WaitForSingleObject(thread, 500) == WAIT_TIMEOUT) {
     // The game's window thread waits (a first unpack of a remaster takes a
     // while): no "Not Responding" ghost offering to end the game meanwhile.
     DisableProcessWindowsGhosting();
     say("waiting for the mods to be unpacked");
     uint64_t seen = g_progress;
     ULONGLONG moved = GetTickCount64(), told = moved;
-    while (WaitForSingleObject(g_thread, 1000) == WAIT_TIMEOUT) {
+    while (WaitForSingleObject(thread, 1000) == WAIT_TIMEOUT) {
       const ULONGLONG now = GetTickCount64();
       if (const uint64_t progress = g_progress; progress != seen) {
         seen = progress;
         moved = now;
       } else if (now - moved >= kStall) {
         say("no progress for %llu s: the runtime starts without waiting", (unsigned long long)(kStall / 1000));
-        CloseHandle(g_thread);
-        g_thread = nullptr;
+        g_lateWorker = thread;
         return;
       }
       if (now - told >= 10000) {
@@ -2435,12 +2742,26 @@ void finish() {
     }
     say("waited %.1f s", double(GetTickCount64() - started) / 1000.0);
   }
-  CloseHandle(g_thread);
-  g_thread = nullptr;
+  CloseHandle(thread);
+}
+
+void shutdown() {
+  if (g_lateWorker) {
+    g_stopping = true;
+    CancelSynchronousIo(g_lateWorker);
+    WaitForSingleObject(g_lateWorker, INFINITE);
+    CloseHandle(g_lateWorker);
+    g_lateWorker = nullptr;
+    g_stopping = false;
+  }
+  std::unique_lock lock(g_textures.mutex);
+  g_textures.files.clear();
 }
 
 void runtimeFailed() {
   try {
+    g_pending.reset();
+    shutdown();
     hideRtxOnly();
   } catch (...) {
   }
@@ -2454,6 +2775,7 @@ void deploy(const Options &options) {
   Deployer d(o);
   d.prepare();
   d.addons();
+  d.enableTextures(o.setTextureReader);
   d.mods();
 }
 

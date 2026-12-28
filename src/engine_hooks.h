@@ -11,4 +11,7 @@ namespace proxy::engine {
 // repeatedly; returns whether they are in place).
 bool install();
 
+// Sends an ordered PIX marker through IMatRenderContext::SetPIXMarker.
+void marker(const char *text);
+
 } // namespace proxy::engine
